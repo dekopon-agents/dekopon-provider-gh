@@ -1,7 +1,7 @@
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, CredentialStore, IdentityDirectory, InMemoryAuditLog,
-    InvocationRequest, PolicyEngine, PolicyWorld,
+    ConstraintCatalog, ConstraintSet, IdentityDirectory, InMemoryAuditLog, InvocationRequest,
+    PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, PlaintextHosts, Streams,
@@ -124,7 +124,6 @@ async fn broker_for(
             provider: "gh".parse().expect("provider"),
             effect: EffectKind::ExternalWrite,
             risk,
-            credential: None,
             default_secret_use: None,
             route: CapabilityRoute::Generic,
             constraints,
@@ -136,14 +135,15 @@ async fn broker_for(
         "broker-test".parse().expect("principal"),
         PolicyEngine::new(&policy, &world).expect("policy"),
         catalog,
-        CredentialStore::empty(),
         IdentityDirectory::new([
             (
-                "slack.t0123abc.ucontentwriter".parse().expect("subject"),
+                "drn:slack:user:t0123abc:ucontentwriter"
+                    .parse()
+                    .expect("subject"),
                 "content-writer".parse().expect("principal"),
             ),
             (
-                "slack.t0123abc.uother".parse().expect("subject"),
+                "drn:slack:user:t0123abc:uother".parse().expect("subject"),
                 "other".parse().expect("principal"),
             ),
         ])
@@ -178,12 +178,12 @@ async fn invoke_for(
     )
     .expect("context");
     let subject = match principal {
-        "content-writer" => "slack.t0123abc.ucontentwriter",
-        "other" => "slack.t0123abc.uother",
+        "content-writer" => "drn:slack:user:t0123abc:ucontentwriter",
+        "other" => "drn:slack:user:t0123abc:uother",
         _ => panic!("unknown fixture principal"),
     };
     let attestation = Attestation::for_subject(
-        subject.parse().expect("subject"),
+        dekopon_core::AttestedSubject::one(subject.parse().expect("subject")).expect("one subject"),
         agent.parse().expect("agent"),
     )
     .bound_to("content-write-test".parse().expect("invocation"));

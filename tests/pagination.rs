@@ -255,12 +255,12 @@ async fn run(case: Case) -> Result<(), Box<dyn std::error::Error>> {
             );
             match (case, *failure.error) {
                 (Case::Oversized, BrokerHostError::HostCallRejected { reason, .. }) => {
-                    assert_eq!(
+                    assert!(matches!(
                         reason,
                         dekopon_broker_host::HostCallRejection::Http(
-                            dekopon_http_host::PolicyViolation::ByteLimit
+                            dekopon_http_host::PolicyViolation::ByteLimit(Some(_))
                         )
-                    );
+                    ));
                 }
                 (
                     Case::Requests | Case::Budget,

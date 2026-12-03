@@ -52,7 +52,12 @@ async fn invoke(
     let request = RequestEnvelope::invoke(
         Some(
             Attestation::for_subject(
-                "slack.t0123abc.ucontentwriter".parse().expect("subject"),
+                dekopon_core::AttestedSubject::one(
+                    "drn:slack:user:t0123abc:ucontentwriter"
+                        .parse()
+                        .expect("subject"),
+                )
+                .expect("one subject"),
                 "content-writer".parse().expect("agent"),
             )
             .bound_to("content-smoke".parse().expect("invocation")),
