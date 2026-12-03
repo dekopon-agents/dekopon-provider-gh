@@ -14,7 +14,7 @@ fn each_example_capability_has_one_github_app_binding_and_a_valid_cedar_policy()
             include_str!("../examples/pr-enqueue/policies.cedar"),
             "queue-writer",
             &["gh.pull-request.enqueue"][..],
-            "drn:com.xrl:secret:prod:github/org",
+            "drn:secret:github/org",
         ),
         (
             include_str!("../examples/pins/constraints.yaml"),
@@ -22,7 +22,7 @@ fn each_example_capability_has_one_github_app_binding_and_a_valid_cedar_policy()
             include_str!("../examples/pins/policies.cedar"),
             "pin-writer",
             &["gh.pin.update", "gh.pin.merge"][..],
-            "drn:com.xrl:secret:prod:github/xrl",
+            "drn:secret:github/xrl",
         ),
     ] {
         let constraints = yaml(constraints);
@@ -54,7 +54,6 @@ fn each_example_capability_has_one_github_app_binding_and_a_valid_cedar_policy()
             set["effect"] = json!("external-write");
             set["risk"] = json!(dekopon_core::RiskLevel::High);
             let set: ConstraintSet = serde_json::from_value(set).expect("valid broker constraints");
-            assert!(set.credential.is_none());
             let default = set.default_secret_use.expect("explicit source");
             assert_eq!(default.drn.as_str(), expected_source);
             let mut bindings = map["secrets"]

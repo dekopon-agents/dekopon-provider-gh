@@ -1163,9 +1163,10 @@ fn component_invalid_typed_selection_refuses_before_settings_grant()
             .settings(json!({"baseUrl":5}))
             .call("gh.repo.read", input)?;
         assert_eq!(output.status, 2, "{extra}");
-        assert_eq!(
-            output.stderr,
-            "the input does not match the capability's input schema\n"
+        assert!(
+            output.stderr.starts_with("invalid input:"),
+            "{}",
+            output.stderr
         );
         assert!(output.stdout.is_empty());
         assert!(output.http_calls.is_empty());
@@ -1195,9 +1196,10 @@ fn component_self_read_invalid_input_refuses_before_settings_grant()
             .settings(json!({"baseUrl":5}))
             .call("gh.user-self.read", input.clone())?;
         assert_eq!(output.status, 2, "{input}");
-        assert_eq!(
-            output.stderr,
-            "the input does not match the capability's input schema\n"
+        assert!(
+            output.stderr.starts_with("invalid input:"),
+            "{}",
+            output.stderr
         );
         assert!(output.stdout.is_empty());
         assert!(output.http_calls.is_empty());

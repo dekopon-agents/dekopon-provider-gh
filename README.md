@@ -34,6 +34,10 @@ Every supported operation maps to exactly one `gh.*` capability. The rewrite is 
 `gh.pull-request.read --number 7` takes. Naming a capability the caller was not granted produces a
 denial, not an escalation.
 
+`gh --secret drn:secret:github/example repo view owner/repo` proposes an alternate
+broker-managed credential. The broker must authorize its use; omitting the option keeps
+the configured default. The provider never receives credential bytes.
+
 `--body-file -` and `gh workflow run --json` consume piped input. Proposal records only a
 marker; the authorized invocation reads at most 4 KiB of UTF-8 from stdin before any HTTP call.
 Nothing piped is a usage error rather than an empty comment. `gh api` accepts only four named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches/BRANCH`,

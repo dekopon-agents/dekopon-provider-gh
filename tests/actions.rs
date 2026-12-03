@@ -1961,7 +1961,7 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-0/10")], b"xx"),
-            dekopon_http_host::PolicyViolation::ByteLimit,
+            dekopon_http_host::PolicyViolation::ByteLimit(None),
             5,
         ),
     ] {
