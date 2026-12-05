@@ -316,7 +316,7 @@ versions and the build asserts its own reproducibility:
 
 ```console
 rustup toolchain install 1.98.1 --profile minimal
-cargo install wasm-tools --version 1.259.0 --locked
+cargo install wasm-tools --version 1.264.0 --locked
 ../provider-workflows/build.sh
 ```
 
@@ -546,7 +546,7 @@ method.
 | `gh.cache.list` | read-only | GET | 11 | Actions: Read |
 | `gh.cache.delete` | external-write | GET, DELETE | 31 | Actions: Write |
 
-The provider and isolated fixture use published Dekopon 0.64.0 dependencies.
+The provider and isolated fixture use published Dekopon 0.106.0 dependencies.
 The SDK supports up to 64 capabilities; this provider exports 45.
 
 Batch 4b recorded four authenticated GETs against `dekopon-agents/gh-parity-scratch`

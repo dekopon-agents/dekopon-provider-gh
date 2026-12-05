@@ -24,12 +24,13 @@ DEKOPON_PROVIDER_COMPONENT="$PWD/gh-provider.wasm" cargo test --locked --test co
 ```
 
 The first command uses HttpScript and the production component. The second exercises the real
-0.64.0 broker request-policy seam, with a local fake GitHub and the same policy text, substituting
+0.106.0 broker request-policy seam, with a local fake GitHub and the same policy text, substituting
 only the loopback host and `/gh` prefix. An isolated test component emits malformed/opaque bodies;
 its raw-request inputs and implementation are absent from the production artifact. Denied cases assert
 zero egress; the admitted request asserts its exact URI/body and one egress.
 
-The daemon smoke uses only a local fake and a temporary synthetic bearer credential, deleted
+The standalone daemon smoke keeps its 0.64.0 wire protocol and exercises compatibility with
+that daemon. It uses only a local fake and a temporary synthetic bearer credential, deleted
 after the owned daemon exits:
 
 ```console

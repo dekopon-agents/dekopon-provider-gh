@@ -1,8 +1,8 @@
-use dekopon_broker_protocol::{
+use dekopon_broker_protocol_legacy::{
     Attestation, BrokerResponse, DescriptorStream, FrameLimits, InvocationRequest, RequestEnvelope,
     ResponseEnvelope, StreamDescriptors,
 };
-use dekopon_capability::InvocationOutcome;
+use dekopon_capability_legacy::{InvocationOutcome, InvocationResult};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -34,10 +34,7 @@ impl Drop for Runtime {
     }
 }
 
-async fn invoke(
-    socket: &std::path::Path,
-    value: Value,
-) -> (dekopon_capability::InvocationResult, Vec<u8>) {
+async fn invoke(socket: &std::path::Path, value: Value) -> (InvocationResult, Vec<u8>) {
     let mut stream = DescriptorStream::new(
         tokio::net::UnixStream::connect(socket)
             .await
