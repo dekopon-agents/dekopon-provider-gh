@@ -1961,12 +1961,18 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-0/10")], b"xx"),
-            dekopon_http_host::PolicyViolation::ByteLimit,
+            dekopon_http_host::PolicyViolation::ByteLimit(None),
             5,
         ),
     ] {
         let call = log_call(scripts, storage_script, input.clone());
-        assert_eq!(call.rejection, Some(violation));
+        match (call.rejection, violation) {
+            (
+                Some(dekopon_http_host::PolicyViolation::ByteLimit(_)),
+                dekopon_http_host::PolicyViolation::ByteLimit(_),
+            ) => {}
+            (actual, expected) => assert_eq!(actual, Some(expected)),
+        }
         assert_eq!(call.output, Value::Null);
         assert_eq!(call.requests.len(), requests);
         assert!(
