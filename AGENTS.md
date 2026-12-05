@@ -40,7 +40,7 @@ cargo clippy --locked --package dekopon-gh-provider --lib --target wasm32-unknow
 DEKOPON_PROVIDER_COMPONENT="$PWD/gh-provider.wasm" cargo test --locked --workspace
 ```
 
-Pins are exact (`rust-toolchain.toml`, wasm-tools 1.259.0) because `build.sh` asserts
+Pins are exact (`rust-toolchain.toml`, wasm-tools 1.264.0) because `build.sh` asserts
 reproducible bytes. Nothing in the suite contacts GitHub. The foundation component tests build an isolated GraphQL
 fixture with the same pinned Rust and wasm-tools; its lock is also gated by cargo deny in CI.
 The fixture uses a test-build-only cfg, not a Cargo feature; its capability is never exported by the production build.
