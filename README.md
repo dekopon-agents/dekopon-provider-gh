@@ -174,6 +174,12 @@ providers:
 
 ### Credentials and authentication status
 
+Pass `gh --secret drn:secret:github/example repo view OWNER/REPO` to propose a specific
+broker-bound Bearer credential. Omit `--secret` to use the configured default. The broker
+authorizes explicit secret use and injects the credential; the DRN is a name, not a token.
+The chosen credential must have a matching binding and grant.
+
+
 Create a [personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
 in GitHub Settings → Developer settings → Personal access tokens. For a fine-grained PAT, select
 its resource owner, expiration, and only the repositories the provider should reach; grant the
