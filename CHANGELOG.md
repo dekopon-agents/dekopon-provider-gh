@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-05
+
+### Added
+
+- Select a broker-authorized GitHub credential with `gh --secret DRN`, retaining the configured default when omitted.
+
 ## [0.13.1] - 2026-11-20
 
 ### Fixed
