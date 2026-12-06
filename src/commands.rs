@@ -24,6 +24,7 @@ use clap::{
     self, Arg, ArgAction, ArgGroup, ArgMatches, Command, CommandFactory, FromArgMatches, Parser,
 };
 use dekopon_provider_sdk::provider::{Proposal, Usage};
+use dekopon_provider_sdk::{SecretDrn, SecretUseProposal};
 use serde_json::{Map, Value, json};
 
 use crate::ids;
@@ -127,9 +128,14 @@ pub(crate) fn propose(args: GhArgs, stdin_piped: bool) -> Result<Proposal<crate:
     if let Some(refusal) = crate::unavailable::refusal(&args.0) {
         return Err(refusal);
     }
+    let secret = args.0.get_one::<SecretDrn>("secret").cloned();
     let (capability, input) =
         dispatch(args.0, stdin_piped).map_err(|error| Usage::new(error.message().to_owned()))?;
-    Ok(crate::typed::proposal(capability, input))
+    let proposal = crate::typed::proposal(capability, input);
+    Ok(match secret {
+        Some(secret) => proposal.with_secret_use(SecretUseProposal::HttpBearer { secret }),
+        None => proposal,
+    })
 }
 
 /// A usage failure the shell reports to the model verbatim.
@@ -151,6 +157,9 @@ fn tree() -> Command {
 
 fn supported_tree() -> Command {
     Command::new("gh")
+        .arg(Arg::new("secret").long("secret").value_name("DRN").global(true)
+            .value_parser(clap::value_parser!(SecretDrn))
+            .help("Select a broker-authorized secret DRN; omit to use the default"))
         .about("Narrow GitHub operations, each mapping to exactly one gh.* capability")
         .before_help(API_HELP)
         .version(env!("CARGO_PKG_VERSION"))
@@ -1114,6 +1123,52 @@ fn parse_repo(value: &str) -> Result<(String, String), ProviderError> {
 #[cfg(test)]
 mod tests {
     use dekopon_provider_sdk::CommandRunOutcome;
+
+    #[test]
+    fn secret_override_is_proposed_without_changing_the_capability_input() {
+        let outcome = |args: &[&str]| -> CommandRunOutcome {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            serde_json::from_str(&dekopon_provider_sdk::__typed_run_command::<crate::Gh>(
+                &args, false,
+            ))
+            .unwrap()
+        };
+        let CommandRunOutcome::Proposed {
+            capability: a,
+            input: x,
+            secret_use: None,
+        } = outcome(&["repo", "view", "org/repo"])
+        else {
+            panic!("default proposal")
+        };
+        let CommandRunOutcome::Proposed {
+            capability: b,
+            input: y,
+            secret_use: Some(secret),
+        } = outcome(&[
+            "--secret",
+            "drn:secret:github/labs",
+            "repo",
+            "view",
+            "org/repo",
+        ])
+        else {
+            panic!("explicit proposal")
+        };
+        assert_eq!(a, b);
+        assert_eq!(x, y);
+        assert_eq!(
+            secret,
+            dekopon_provider_sdk::SecretUseProposal::HttpBearer {
+                secret: "drn:secret:github/labs".parse().unwrap()
+            }
+        );
+        assert!(matches!(
+            outcome(&["--secret", "invalid", "repo", "view", "org/repo"]),
+            CommandRunOutcome::Rendered { status: 2, .. }
+        ));
+    }
+
     use dekopon_provider_sdk::provider;
     use serde_json::{Value, json};
 
