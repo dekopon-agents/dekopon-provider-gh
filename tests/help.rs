@@ -219,9 +219,9 @@ fn non_help_usage_and_refusal_selection_remain_unchanged_in_the_real_component()
     for (argv, usage) in [
         (
             vec!["auth", "git-credential", "--definitely-a-typo"],
-            "Usage: gh auth git-credential",
+            "Usage: gh auth git-credential [OPTIONS]",
         ),
-        (vec!["bogus"], "Usage: gh <COMMAND>"),
+        (vec!["bogus"], "Usage: gh [OPTIONS] <COMMAND>"),
         (
             vec!["pr", "view", "--web"],
             "Usage: gh pr view [OPTIONS] --repo <OWNER/REPO> <NUMBER>",
