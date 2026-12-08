@@ -158,11 +158,12 @@ fn run(
         if subject.comments.nodes.len() > 100 {
             return Err(invalid_response());
         }
+        let viewer = data.viewer.login.as_str();
+        let app = viewer.strip_suffix("[bot]").unwrap_or(viewer);
         let comment = subject.comments.nodes.into_iter().rev().find(|comment| {
-            comment
-                .author
-                .as_ref()
-                .is_some_and(|author| author.login.eq_ignore_ascii_case(&data.viewer.login))
+            comment.author.as_ref().is_some_and(|author| {
+                author.login.eq_ignore_ascii_case(viewer) || author.login.eq_ignore_ascii_case(app)
+            })
         });
         if let Some(comment) = comment {
             node_id(&comment.id)?;
@@ -233,4 +234,121 @@ fn run(
         "request-ceiling",
         "comment lookup exceeded ten requests",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testutil::{json_response, scripted, step};
+    use dekopon_provider_sdk::provider::Request;
+    use serde_json::{Value, json};
+
+    fn graphql(request: &Request) -> Value {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.uri, "https://api.github.com/graphql");
+        serde_json::from_slice(&request.body).expect("graphql body")
+    }
+
+    fn lookup(authors: &[(&str, &str)]) -> Value {
+        let nodes: Vec<Value> = authors
+            .iter()
+            .map(|(id, login)| json!({"id": id, "author": {"login": login}}))
+            .collect();
+        json!({"data": {"viewer": {"login": "ville[bot]"}, "repository": {"issueOrPullRequest": {
+            "id": "I_subject",
+            "comments": {"nodes": nodes, "pageInfo": {"hasPreviousPage": false, "startCursor": null}}
+        }}}})
+    }
+
+    fn expect_lookup(request: &Request) {
+        let body = graphql(request);
+        assert!(
+            body["query"]
+                .as_str()
+                .expect("query")
+                .starts_with("query LastIssueComment(")
+        );
+        assert_eq!(
+            body["variables"],
+            json!({"owner":"octo","name":"hello","number":7,"before":null})
+        );
+    }
+
+    #[test]
+    fn an_app_viewer_edits_its_own_last_comment_instead_of_creating() {
+        let output = crate::invoke_with(
+            &crate::ids::ISSUE_COMMENT_EDIT_OR_CREATE.parse().expect("capability"),
+            json!({"owner":"octo","repo":"hello","number":7,"body":"status: green"}),
+            scripted(vec![
+                step(expect_lookup, json_response(200, &lookup(&[("A", "ville"), ("B", "someone")]))),
+                step(
+                    |request| {
+                        let body = graphql(request);
+                        assert!(body["query"].as_str().expect("query").starts_with("mutation EditIssueComment("));
+                        assert_eq!(body["variables"], json!({"id":"A","body":"status: green"}));
+                    },
+                    json_response(200, &json!({"data": {"updateIssueComment": {"issueComment": {"id": "A", "url": "https://github.com/octo/hello/issues/7#issuecomment-1"}}}})),
+                ),
+            ]),
+        )
+        .expect("edits the app's comment");
+        assert_eq!(output["commentId"], "A");
+    }
+
+    #[test]
+    fn an_app_viewer_never_edits_another_authors_comment() {
+        let output = crate::invoke_with(
+            &crate::ids::ISSUE_COMMENT_EDIT_OR_CREATE.parse().expect("capability"),
+            json!({"owner":"octo","repo":"hello","number":7,"body":"status: green"}),
+            scripted(vec![
+                step(expect_lookup, json_response(200, &lookup(&[("A", "someone"), ("B", "ville-fan")]))),
+                step(
+                    |request| {
+                        let body = graphql(request);
+                        assert!(body["query"].as_str().expect("query").starts_with("mutation CreateIssueComment("));
+                        assert_eq!(body["variables"], json!({"id":"I_subject","body":"status: green"}));
+                    },
+                    json_response(200, &json!({"data": {"addComment": {"commentEdge": {"node": {"id": "C", "url": "https://github.com/octo/hello/issues/7#issuecomment-3"}}}}})),
+                ),
+            ]),
+        )
+        .expect("creates a new comment");
+        assert_eq!(output["commentId"], "C");
+    }
+
+    #[test]
+    fn delete_last_deletes_the_apps_own_comment() {
+        let output = crate::invoke_with(
+            &crate::ids::ISSUE_COMMENT_DELETE
+                .parse()
+                .expect("capability"),
+            json!({"owner":"octo","repo":"hello","number":7}),
+            scripted(vec![
+                step(
+                    expect_lookup,
+                    json_response(200, &lookup(&[("A", "ville"), ("B", "someone")])),
+                ),
+                step(
+                    |request| {
+                        let body = graphql(request);
+                        assert!(
+                            body["query"]
+                                .as_str()
+                                .expect("query")
+                                .starts_with("mutation DeleteIssueComment(")
+                        );
+                        assert_eq!(body["variables"], json!({"id":"A"}));
+                    },
+                    json_response(
+                        200,
+                        &json!({"data": {"deleteIssueComment": {"clientMutationId": null}}}),
+                    ),
+                ),
+            ]),
+        )
+        .expect("deletes the app's comment");
+        assert_eq!(
+            output,
+            json!({"commentId":"A","issueNumber":7,"deleted":true})
+        );
+    }
 }
