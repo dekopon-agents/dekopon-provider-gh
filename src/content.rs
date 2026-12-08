@@ -108,7 +108,7 @@ pub(crate) fn read(
 
 fn project_directory(path: &str, value: Value, cli: bool) -> Result<Value, ProviderError> {
     let raw = serde_json::from_value::<Vec<RawEntry>>(value).map_err(|_| invalid_response())?;
-    let truncated = raw.len() > MAX_DIR_ENTRIES;
+    let truncated = raw.len() >= MAX_DIR_ENTRIES;
     let entries = raw
         .into_iter()
         .take(MAX_DIR_ENTRIES)
@@ -178,8 +178,18 @@ pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, ProviderError> {
 
 /// Decodes a file body and re-projects it bounded: UTF-8 text when valid, base64 otherwise.
 fn project_file(content: RawContent, cli: bool) -> Result<Value, ProviderError> {
-    if content.encoding.as_deref() != Some("base64") {
-        return Err(invalid_response());
+    match content.encoding.as_deref() {
+        Some("base64") => {}
+        Some("none") => {
+            return Err(ProviderError::new(
+                "invalid-response",
+                format!(
+                    "gh: file is {} bytes, over GitHub's 1 MB contents API limit",
+                    content.size.unwrap_or_default()
+                ),
+            ));
+        }
+        _ => return Err(invalid_response()),
     }
     let raw = content.content.ok_or_else(invalid_response)?;
     let bytes = decode_base64(&raw)?;
@@ -451,6 +461,100 @@ mod tests {
         assert_eq!(output["entries"].as_array().expect("entries").len(), 3);
         assert_eq!(output["entries"][1]["name"], "file-1.rs");
         assert_eq!(output["entriesTruncated"], false);
+    }
+
+    fn listing(count: usize, cli: bool) -> serde_json::Value {
+        use std::{cell::Cell, rc::Rc};
+        let entries = (0..count)
+            .map(|index| json!({"name": format!("m{index}.rb"), "type": "file", "size": 1, "sha": format!("s{index}")}))
+            .collect::<Vec<_>>();
+        let seen = Rc::new(Cell::new(0));
+        let checked = Rc::clone(&seen);
+        let output = invoke_with(
+            &capability("gh.content.read"),
+            json!({"owner": "octo", "repo": "hello", "path": "db/migrate", "_cli": cli}),
+            scripted(vec![step(
+                move |request| {
+                    assert_eq!(request.method, "GET");
+                    assert_eq!(
+                        request.uri,
+                        "https://api.github.com/repos/octo/hello/contents/db/migrate"
+                    );
+                    checked.set(checked.get() + 1);
+                },
+                json_response(200, &json!(entries)),
+            )]),
+        )
+        .expect("directory read succeeds");
+        assert_eq!(seen.get(), 1);
+        output
+    }
+
+    #[test]
+    fn directory_listings_keep_every_entry_up_to_githubs_cap() {
+        let output = listing(201, false);
+        assert_eq!(output["entries"].as_array().expect("entries").len(), 201);
+        assert_eq!(output["entries"][200]["name"], "m200.rb");
+        assert_eq!(output["entriesTruncated"], false);
+    }
+
+    #[test]
+    fn a_listing_at_githubs_cap_never_renders_as_complete() {
+        let marker =
+            "[dekopon: listing stops at 1000 entries; GitHub lists at most 1000 per directory]\n";
+        let input = json!({"_cliKind": "read-dir"});
+        let full = listing(1000, true);
+        assert_eq!(full["entriesTruncated"], true);
+        let text = crate::output::render("gh.content.read", &input, &full, "")
+            .expect("text read-dir renders");
+        assert!(text.ends_with(&format!("m999.rb\tfile\t1\n{marker}")));
+        assert_eq!(text.lines().count(), 1001);
+        let error = crate::output::render("gh.content.read", &input, &full, "name")
+            .expect_err("JSON cannot carry the marker");
+        assert_eq!(error.code(), "incomplete-results");
+        assert_eq!(
+            error.message(),
+            "listing stops at 1000 entries; GitHub lists at most 1000 per directory"
+        );
+
+        let short = listing(999, true);
+        let text = crate::output::render("gh.content.read", &input, &short, "")
+            .expect("short listing renders");
+        assert!(!text.contains("[dekopon:"));
+        crate::output::render("gh.content.read", &input, &short, "name")
+            .expect("short listing selects as JSON");
+    }
+
+    #[test]
+    fn files_over_the_contents_limit_name_their_size() {
+        use std::{cell::Cell, rc::Rc};
+        let seen = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&seen);
+        let error = invoke_with(
+            &capability("gh.content.read"),
+            json!({"owner": "octo", "repo": "hello", "path": "swagger.json", "_cli": true}),
+            scripted(vec![step(
+                move |request| {
+                    counted.set(counted.get() + 1);
+                    assert_eq!(request.method, "GET");
+                    assert_eq!(
+                        request.uri,
+                        "https://api.github.com/repos/octo/hello/contents/swagger.json"
+                    );
+                },
+                json_response(
+                    200,
+                    &json!({"type":"file","path":"swagger.json","sha":"abc","size":4381165,"encoding":"none","content":""}),
+                ),
+            )]),
+        )
+        .expect_err("a file over the contents limit has no body");
+        assert_eq!(error.code(), "invalid-response");
+        assert_eq!(
+            error.message(),
+            "gh: file is 4381165 bytes, over GitHub's 1 MB contents API limit"
+        );
+        assert_eq!(seen.get(), 1);
     }
 
     #[test]
