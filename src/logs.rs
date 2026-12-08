@@ -753,6 +753,7 @@ pub(crate) fn execute(
         .ok_or_else(crate::invalid_response)?;
     let selected = jobs
         .iter()
+        .filter(|job| job["conclusion"] != "skipped")
         .filter(|job| {
             input.mode == Mode::All
                 || job["conclusion"] == "failure"

@@ -511,7 +511,7 @@ pub(crate) fn list(
         |run| {
             let row = run_row(run, None, None)?;
             let workflow = positive(run, "workflow_id")?;
-            let eligible = if input.all {
+            let eligible = if input.all || input.workflow.is_some() {
                 true
             } else {
                 match states.get(&workflow) {

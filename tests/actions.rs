@@ -1127,6 +1127,29 @@ async fn caller_limits_including_the_default_are_notes_and_stop_before_the_next_
     }
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn an_explicitly_selected_disabled_workflow_lists_its_runs_without_all() {
+    let mut run = run_body(2);
+    run["workflow_id"] = json!(10);
+    let (status, error, out) = invoke(
+        "gh.run.list",
+        json!({"owner":"octo","repo":"hello","workflow":"old.yml"}),
+        vec![
+            get(ROOT, json!({"id":42})),
+            workflows(),
+            get(
+                &format!("{ROOT}/actions/workflows/10/runs?page=1&per_page=100"),
+                json!({"total_count":1,"workflow_runs":[run]}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(status, 0, "{error}");
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(v["coverage"]["incomplete"], false);
+    assert_eq!(v["requestsUsed"], 3);
+}
+#[tokio::test(flavor = "multi_thread")]
 async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplete() {
     for (failure, only_disabled) in [(false, false), (true, false), (true, true)] {
         let mut disabled = run_body(2);
@@ -1772,6 +1795,59 @@ async fn each_log_argv_reads_canonical_metadata_then_one_signed_download_without
         assert_eq!(job["text"], "line one\nline two\n");
         assert_eq!(job["continuation"], Value::Null);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_job_in_an_all_jobs_log_read_sends_no_log_request_and_does_not_stop_collection() {
+    let mut skipped = job_body(2, false);
+    skipped["id"] = json!(12);
+    skipped["conclusion"] = json!("skipped");
+    skipped["steps"] = json!([]);
+    let scripts = vec![
+        api_json(json!({"id":42})),
+        api_json(run_body(2)),
+        api_json(json!({"total_count":2,"jobs":[skipped, job_body(2, false)]})),
+        redirect(SIGNED),
+    ];
+    let call = log_call(
+        scripts,
+        storage(200, &[], b"line one\n"),
+        json!({"owner":"octo","repo":"hello","runId":7,"mode":"all"}),
+    );
+    assert_eq!(call.status, 0, "{}", call.stderr);
+    let uris = call.guest_uris();
+    assert!(!uris.iter().any(|uri| uri.contains("/actions/jobs/12/logs")));
+    assert_eq!(uris.iter().filter(|uri| uri.ends_with("/logs")).count(), 1);
+    assert_eq!(uris.iter().filter(|uri| *uri == LOGS).count(), 1);
+    assert_eq!(call.output["selectedJobs"], 1);
+    assert_eq!(call.output["collectionComplete"], true);
+    assert_eq!(call.output["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(call.job()["jobId"], 11);
+    assert_eq!(call.job()["outcome"], "complete");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_job_selected_by_id_sends_no_log_request_and_exits_zero_with_no_job_rows() {
+    let mut skipped = job_body(2, false);
+    skipped["id"] = json!(12);
+    skipped["conclusion"] = json!("skipped");
+    skipped["steps"] = json!([]);
+    let scripts = vec![
+        api_json(json!({"id":42})),
+        api_json(run_body(2)),
+        api_json(skipped),
+        redirect(SIGNED),
+    ];
+    let call = log_call(
+        scripts,
+        storage(200, &[], b""),
+        json!({"owner":"octo","repo":"hello","runId":7,"mode":"all","job":12}),
+    );
+    assert_eq!(call.status, 0, "{}", call.stderr);
+    assert!(!call.guest_uris().iter().any(|uri| uri.ends_with("/logs")));
+    assert_eq!(call.requests.len(), 3);
+    assert_eq!(call.output["selectedJobs"], 0);
+    assert_eq!(call.output["jobs"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
