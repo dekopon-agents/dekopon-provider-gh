@@ -541,15 +541,29 @@ pub(crate) fn diff(
             input.number,
         ),
     )?;
-    let response = send_get(
-        send,
+    let accept = if input.patch {
+        "application/vnd.github.patch"
+    } else {
+        ACCEPT_DIFF
+    };
+    let response = send(crate::github_request(
+        dekopon_provider_sdk::provider::method::GET,
         uri,
-        if input.patch {
-            "application/vnd.github.patch"
-        } else {
-            ACCEPT_DIFF
-        },
-    )?;
+        accept,
+    )?)
+    .map_err(|_| crate::http_failed())?;
+    if response.status == 406 {
+        return Err(ProviderError::new(
+            "diff-too-large",
+            format!(
+                "GitHub will not render this diff (over 300 files or 20,000 lines); list files with gh pr view {} -R {}/{} --json files",
+                input.number, input.owner, input.repo
+            ),
+        ));
+    }
+    if response.status != 200 {
+        return Err(crate::status_error(&response));
+    }
     let text = core::str::from_utf8(&response.body).map_err(|_| invalid_response())?;
     let transformed;
     let text = if input.name_only || !patterns.is_empty() {
@@ -1209,6 +1223,89 @@ mod tests {
 
         assert_eq!(output["diff"], "diff --git a/x b/x\n");
         assert_eq!(output["diffTruncated"], false);
+    }
+
+    #[test]
+    fn head_filter_keeps_only_pulls_from_that_branch() {
+        let mut kept = pull_body(7, "open", false, false);
+        kept["head"]["ref"] = json!("topic");
+        kept["id"] = json!(7);
+        let mut dropped = pull_body(8, "open", false, false);
+        dropped["head"]["ref"] = json!("other");
+        dropped["id"] = json!(8);
+        let mut cased = pull_body(9, "open", false, false);
+        cased["head"]["ref"] = json!("Topic");
+        cased["id"] = json!(9);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let output = invoke_with(
+            &capability("gh.pull-request.list"),
+            json!({"owner":"octo","repo":"hello","head":"topic","_cli":"number","_cliLimit":30}),
+            counted_script(
+                vec![step(
+                    |request| {
+                        assert_eq!(request.method, "GET");
+                        assert_eq!(
+                            request.uri,
+                            "https://api.github.com/repos/octo/hello/pulls?state=open&head=topic&page=1&per_page=100"
+                        );
+                    },
+                    json_response(200, &json!([kept, dropped, cased])),
+                )],
+                std::rc::Rc::clone(&calls),
+            ),
+        )
+        .expect("head-filtered list succeeds");
+        assert_eq!(calls.get(), 1);
+        let rows = output["pullRequests"].as_array().expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["number"], 7);
+    }
+
+    #[test]
+    fn a_406_diff_names_the_size_refusal_and_the_files_fallback() {
+        use dekopon_provider_sdk::provider::Failure;
+        for (input, accept) in [
+            (
+                json!({"owner":"octo","repo":"hello","number":7}),
+                &b"application/vnd.github.diff"[..],
+            ),
+            (
+                json!({"owner":"octo","repo":"hello","number":7,"nameOnly":true}),
+                &b"application/vnd.github.diff"[..],
+            ),
+            (
+                json!({"owner":"octo","repo":"hello","number":7,"patch":true}),
+                &b"application/vnd.github.patch"[..],
+            ),
+        ] {
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let error = invoke_with(
+                &capability("gh.pull-request.diff"),
+                input,
+                counted_script(
+                    vec![step(
+                        move |request| {
+                            assert_eq!(request.method, "GET");
+                            assert_eq!(accept_of(request), accept);
+                            assert_eq!(request.uri, "https://api.github.com/repos/octo/hello/pulls/7");
+                        },
+                        json_response(
+                            406,
+                            &json!({"message":"Sorry, the diff exceeded the maximum number of files (300). Consider using 'List pull requests files' API or locally cloning the repository instead.","errors":[{"resource":"PullRequest","field":"diff","code":"too_large"}]}),
+                        ),
+                    )],
+                    std::rc::Rc::clone(&calls),
+                ),
+            )
+            .expect_err("an oversized diff is not a diff");
+            assert_eq!(calls.get(), 1);
+            assert_eq!(error.code(), "diff-too-large");
+            assert_eq!(Failure::code(&error).status().get(), 3);
+            assert_eq!(
+                error.message(),
+                "GitHub will not render this diff (over 300 files or 20,000 lines); list files with gh pr view 7 -R octo/hello --json files"
+            );
+        }
     }
 
     fn checks_steps(

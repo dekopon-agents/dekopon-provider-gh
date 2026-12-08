@@ -141,6 +141,7 @@ pub(crate) fn run(
         numeric_milestone.is_some()
     } else {
         !pr || state == "merged"
+            || input.head.is_some()
             || input.draft.is_some()
             || input.author.is_some()
             || input.assignee.is_some()
@@ -159,6 +160,13 @@ pub(crate) fn run(
         }
         if !search && pr {
             if state == "merged" && raw["merged_at"].is_null() && raw["merged"] != true {
+                return Ok(None);
+            }
+            if input
+                .head
+                .as_deref()
+                .is_some_and(|head| raw["head"]["ref"].as_str() != Some(head))
+            {
                 return Ok(None);
             }
             if input.draft.is_some_and(|draft| raw["draft"] != draft) {

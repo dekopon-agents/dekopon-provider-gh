@@ -106,9 +106,8 @@ impl Failure for ProviderError {
             "checks-empty" => Code::new("checks-empty").exiting(1),
             "unauthorized" | "forbidden" | "not-found" | "unprocessable" | "rate-limited"
             | "unexpected-status" | "invalid-response" | "http-failed" | "invalid-request"
-            | "request-ceiling" | "incomplete-results" | "index-ceiling" | "graphql-error" => {
-                Code::new(code).exiting(3)
-            }
+            | "request-ceiling" | "incomplete-results" | "index-ceiling" | "graphql-error"
+            | "diff-too-large" => Code::new(code).exiting(3),
             "unknown-capability" => Code::UNKNOWN_CAPABILITY,
             "actions-conflict" => Code::new("actions-conflict").exiting(3),
             "merge-conflict" => Code::new("merge-conflict"),

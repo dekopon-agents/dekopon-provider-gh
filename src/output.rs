@@ -2,6 +2,9 @@ use serde_json::{Map, Value, json};
 
 use crate::error::ProviderError;
 
+const DIR_CAP_SENTENCE: &str =
+    "listing stops at 1000 entries; GitHub lists at most 1000 per directory";
+
 pub(crate) const PR: &str = "assignees,author,baseRefName,baseRefOid,body,closedAt,createdAt,headRefName,headRefOid,isDraft,labels,mergedAt,number,state,title,updatedAt,url";
 pub(crate) const ISSUE: &str =
     "assignees,author,body,closedAt,createdAt,labels,number,state,title,updatedAt,url";
@@ -193,6 +196,10 @@ pub(crate) fn render(
     if list && !source.is_array() {
         return Err(crate::invalid_response());
     }
+    let cut_listing = id == "gh.content.read" && list && value["entriesTruncated"] == true;
+    if cut_listing && !selection.is_empty() {
+        return Err(ProviderError::new("incomplete-results", DIR_CAP_SENTENCE));
+    }
     if !selection.is_empty() {
         return serde_json::to_string(&select(source, selection, list))
             .map(|text| format!("{text}\n"))
@@ -269,6 +276,9 @@ pub(crate) fn render(
                 output.push('\n');
             }
         }
+    }
+    if cut_listing {
+        output.push_str(&format!("[dekopon: {DIR_CAP_SENTENCE}]\n"));
     }
     Ok(output)
 }
