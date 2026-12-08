@@ -1816,6 +1816,9 @@ async fn a_skipped_job_in_an_all_jobs_log_read_sends_no_log_request_and_does_not
     );
     assert_eq!(call.status, 0, "{}", call.stderr);
     let uris = call.guest_uris();
+    let mut expected = metadata_uris(None, "/actions/runs/7/attempts/2/jobs?page=1&per_page=100");
+    expected.push(LOGS.to_owned());
+    assert_eq!(uris[..expected.len()], expected[..]);
     assert!(!uris.iter().any(|uri| uri.contains("/actions/jobs/12/logs")));
     assert_eq!(uris.iter().filter(|uri| uri.ends_with("/logs")).count(), 1);
     assert_eq!(uris.iter().filter(|uri| *uri == LOGS).count(), 1);
@@ -1844,6 +1847,7 @@ async fn a_skipped_job_selected_by_id_sends_no_log_request_and_exits_zero_with_n
         json!({"owner":"octo","repo":"hello","runId":7,"mode":"all","job":12}),
     );
     assert_eq!(call.status, 0, "{}", call.stderr);
+    assert_eq!(call.guest_uris(), metadata_uris(None, "/actions/jobs/12"));
     assert!(!call.guest_uris().iter().any(|uri| uri.ends_with("/logs")));
     assert_eq!(call.requests.len(), 3);
     assert_eq!(call.output["selectedJobs"], 0);
