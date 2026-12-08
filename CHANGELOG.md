@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-08
+
+### Fixed
+
+- `gh run view --log` skips jobs GitHub skipped instead of failing at the first one.
+- `gh run list -w` lists the runs of a disabled workflow it names.
+- `gh repo read-dir` lists up to GitHub's 1,000 entries and marks a listing GitHub may have cut, instead of silently stopping at 200.
+- `gh pr list --head` filters by head branch instead of returning every open pull request.
+- `gh pr diff` names GitHub's oversized-diff refusal and the files fallback instead of an unexpected status.
+- `gh repo read-file` names the size of a file over GitHub's 1 MB contents limit instead of reporting an invalid resource.
+- `gh issue comment --edit-last` and `--delete-last` find comments written by a GitHub App credential, so `--create-if-none` no longer posts a duplicate every run.
+- `gh search code` quotes a multi-word query so it matches as a phrase, and `gh api` accepts a leading slash on the route.
+- serde_json 1.0.157 clears RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 in the provider and fixture locks.
+
 ## [0.14.0] - 2026-12-05
 
 ### Added
