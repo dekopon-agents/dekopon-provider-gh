@@ -883,13 +883,13 @@ fn dispatch(
                 crate::validate_login(owner).map_err(|_| usage("gh search: invalid owner"))?;
                 input.insert("owner".into(), Value::String(owner.clone()));
             }
-            let query = matches
+            let keywords = matches
                 .get_many::<String>("query")
                 .into_iter()
                 .flatten()
                 .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" ");
+                .collect::<Vec<_>>();
+            let query = keywords.join(" ");
             if (query.is_empty() && !crate::qualifiers::has_flags(&command, matches))
                 || query.len() > 512
                 || query.chars().any(char::is_control)
@@ -903,6 +903,17 @@ fn dispatch(
             {
                 return Err(usage("gh search: query cannot change the structural scope"));
             }
+            let query = keywords
+                .iter()
+                .map(|keyword| {
+                    if keyword.contains(char::is_whitespace) && !keyword.contains('"') {
+                        format!("\"{keyword}\"")
+                    } else {
+                        (*keyword).to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             input.insert("query".into(), Value::String(query));
             if matches!(verb, "prs" | "issues") {
                 insert_text(&mut input, "state", matches.get_one::<String>("state"));
@@ -968,6 +979,7 @@ fn dispatch(
 
 fn api_route(matches: &ArgMatches) -> Result<(&'static str, Value), ProviderError> {
     let route = matches.get_one::<String>("route").expect("required route");
+    let route = route.strip_prefix('/').unwrap_or(route);
     let parts: Vec<_> = route.splitn(5, '/').collect();
     let (id, input) = match parts.as_slice() {
         ["user"] => (ids::USER_SELF_READ, serde_json::json!({})),
@@ -1944,6 +1956,44 @@ mod tests {
         ]);
         assert_eq!(id, "gh.pull-request.read");
         assert_eq!(input["_cliOutput"], "files,latestReviews");
+    }
+
+    #[test]
+    fn search_keywords_with_spaces_are_sent_as_one_quoted_term() {
+        assert_eq!(
+            dispatch(&["search", "code", "fn parse_config", "-R", "o/r"]).1["query"],
+            "\"fn parse_config\""
+        );
+        assert_eq!(
+            dispatch(&["search", "code", "fn", "parse_config", "-R", "o/r"]).1["query"],
+            "fn parse_config"
+        );
+        assert_eq!(
+            dispatch(&["search", "issues", "\"exact\"", "-R", "o/r"]).1["query"],
+            "\"exact\""
+        );
+        for words in [
+            &["search", "code", "x repo:other/r", "-R", "o/r"][..],
+            &["search", "code", "a OR b", "-R", "o/r"],
+        ] {
+            assert_eq!(
+                refuse(words).message(),
+                "gh search: query cannot change the structural scope"
+            );
+        }
+    }
+
+    #[test]
+    fn api_routes_accept_the_leading_slash_upstream_strips() {
+        assert_eq!(
+            dispatch(&["api", "/repos/o/r/commits/abc"]),
+            (
+                "gh.commit.read".to_owned(),
+                json!({"owner": "o", "repo": "r", "ref": "abc"})
+            )
+        );
+        assert_eq!(dispatch(&["api", "/user"]).0, "gh.user-self.read");
+        assert_eq!(refuse(&["api", "//user"]).code(), "usage");
     }
 
     #[test]
