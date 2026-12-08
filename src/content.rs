@@ -527,11 +527,15 @@ mod tests {
 
     #[test]
     fn files_over_the_contents_limit_name_their_size() {
+        use std::{cell::Cell, rc::Rc};
+        let seen = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&seen);
         let error = invoke_with(
             &capability("gh.content.read"),
             json!({"owner": "octo", "repo": "hello", "path": "swagger.json", "_cli": true}),
             scripted(vec![step(
-                |request| {
+                move |request| {
+                    counted.set(counted.get() + 1);
                     assert_eq!(request.method, "GET");
                     assert_eq!(
                         request.uri,
@@ -550,6 +554,7 @@ mod tests {
             error.message(),
             "gh: file is 4381165 bytes, over GitHub's 1 MB contents API limit"
         );
+        assert_eq!(seen.get(), 1);
     }
 
     #[test]
