@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-09
+
+### Changed
+
+- `gh run view --log-failed --log-cursor` pages carry twice as much log text, so a long failed job takes half as many calls.
+
 ## [0.14.1] - 2026-12-08
 
 ### Fixed
