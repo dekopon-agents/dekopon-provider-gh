@@ -487,7 +487,17 @@ fn render_window(
         return Err(Outcome::SourceChanged);
     }
     cursor.digest = inspection.digest;
-    let sequential = excerpt(source, cursor.next - cursor.start, length, budget / 2)?;
+    let sequential_budget = if previous.is_some() {
+        budget
+    } else {
+        budget / 2
+    };
+    let sequential = excerpt(
+        source,
+        cursor.next - cursor.start,
+        length,
+        sequential_budget,
+    )?;
     let mut text = sequential.text;
     let next = sequential.next_source_byte;
     let mut replacements = sequential.invalid_utf8_replacements;
@@ -918,6 +928,44 @@ mod tests {
             .unwrap();
             assert!([0, 2, 5].contains(&rendered.next_source_byte));
         }
+    }
+    #[test]
+    fn native_continuation_page_spends_the_whole_budget_on_the_log() {
+        let bytes = vec![b'x'; 65536];
+        let mut c = cursor(65536);
+        c.next = c.start + 3071;
+        c.digest = inspect(&mut |o, b| source(&bytes, o, b), 65536, &[])
+            .unwrap()
+            .digest;
+        let row = render_window(
+            &mut |o, b| source(&bytes, o, b),
+            c.clone(),
+            Some(&c),
+            &[],
+            6143,
+        )
+        .unwrap();
+        let next = row["nextSourceByte"].as_u64().unwrap();
+        assert!(next - 3071 >= 6000, "{next}");
+        assert!(serde_json::to_vec(&row).unwrap().len() < OUTPUT);
+    }
+    #[test]
+    fn native_continuation_page_of_escaped_characters_stays_under_output() {
+        let bytes = b"\"\\".repeat(32768);
+        let mut c = cursor(65536);
+        c.next = c.start + 1000;
+        c.digest = inspect(&mut |o, b| source(&bytes, o, b), 65536, &[])
+            .unwrap()
+            .digest;
+        let row = render_window(
+            &mut |o, b| source(&bytes, o, b),
+            c.clone(),
+            Some(&c),
+            &[],
+            6143,
+        )
+        .unwrap();
+        assert!(serde_json::to_vec(&row).unwrap().len() < OUTPUT);
     }
     #[test]
     fn native_changed_validators_and_short_or_excess_sources_never_succeed() {
