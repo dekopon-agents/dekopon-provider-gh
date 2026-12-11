@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-11
+
+### Added
+
+- Support all 46 upstream `gh pr view --json` fields, including pending user and team review requests. Selections with commit details, linked issues, projects or check rollups use the separately grantable `gh.pull-request.read-linked` capability.
+
 ## [0.14.2] - 2026-12-09
 
 ### Changed
