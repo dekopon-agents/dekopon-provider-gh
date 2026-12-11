@@ -1,0 +1,317 @@
+use std::collections::HashSet;
+use std::io::{Read, Write};
+
+use clap::ArgMatches;
+use dekopon_provider_sdk::provider::{self, endpoint::Base, method};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::{HttpError, ProviderError, Request, Response, invalid_input, invalid_response};
+
+const MAX_BODY: usize = 64 * 1024;
+pub(crate) const DESCRIPTION: &str = "Arbitrary GraphQL queries and mutations with full credential permissions. Bypasses per-feature read and write grants. Operation and repository checks pending IDEA-0254.";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GraphqlRequest {
+    query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    variables: Map<String, Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct Input {
+    query: Option<String>,
+    operation_name: Option<String>,
+    variables_json: Option<String>,
+    #[serde(rename = "_stdinGraphql")]
+    stdin_graphql: bool,
+    #[serde(rename = "_stdinQuery")]
+    stdin_query: bool,
+    paginate: bool,
+    slurp: bool,
+    silent: bool,
+}
+
+fn usage(message: &str) -> ProviderError {
+    ProviderError::new("usage", format!("gh api graphql: {message}"))
+}
+
+pub(crate) fn schema() -> Value {
+    let mut schema = crate::object_schema(
+        json!({
+            "query":{"type":"string","maxLength":MAX_BODY},
+            "operationName":{"type":"string"},
+            "variablesJson":{"type":"string","description":"JSON object of GraphQL variable values","maxLength":MAX_BODY},
+            "_stdinGraphql":{"type":"boolean","const":true},
+            "_stdinQuery":{"type":"boolean","const":true},
+            "paginate":{"type":"boolean"},
+            "slurp":{"type":"boolean"},
+            "silent":{"type":"boolean"}
+        }),
+        &[],
+    );
+    schema["oneOf"] =
+        json!([{"required":["query"]},{"required":["_stdinGraphql"]},{"required":["_stdinQuery"]}]);
+    schema
+}
+
+pub(crate) fn cli(matches: &ArgMatches, piped: bool) -> Result<Value, ProviderError> {
+    let mut body = json!({});
+    for flag in ["paginate", "slurp", "silent"] {
+        if matches.get_flag(flag) {
+            body[flag] = json!(true);
+        }
+    }
+    if let Some(file) = matches.get_one::<String>("input") {
+        if file != "-" || !piped {
+            return Err(usage("--input requires a JSON body piped to --input -"));
+        }
+        body["_stdinGraphql"] = json!(true);
+        return Ok(body);
+    }
+    let mut fields = json!({});
+    for kind in ["raw-field", "field"] {
+        for field in matches.get_many::<String>(kind).into_iter().flatten() {
+            if kind == "field" && field == "query=@-" {
+                if !piped || body.get("_stdinQuery").is_some() {
+                    return Err(usage("expected one piped document"));
+                }
+                body["_stdinQuery"] = json!(true);
+                continue;
+            }
+            let (key, value) = match field.split_once('=') {
+                Some((key, text)) => (key, Some(field_value(text, kind == "field")?)),
+                None if field.ends_with("[]") => (field.as_str(), None),
+                None => return Err(usage("expected KEY=VALUE")),
+            };
+            insert_field(&mut fields, key, value)?;
+        }
+    }
+    let fields = fields.as_object_mut().ok_or_else(invalid_input)?;
+    if let Some(query) = fields.remove("query") {
+        if !query.is_string() || body.get("_stdinQuery").is_some() {
+            return Err(usage("expected one GraphQL document"));
+        }
+        body["query"] = query;
+    } else if body.get("_stdinQuery").is_none() {
+        return Err(usage("supply -f query=DOCUMENT or --input -"));
+    }
+    if let Some(name) = fields.remove("operationName") {
+        body["operationName"] = name;
+    }
+    if !fields.is_empty() {
+        body["variablesJson"] = json!(serde_json::to_string(fields).map_err(|_| invalid_input())?);
+    }
+    Ok(body)
+}
+
+fn field_value(text: &str, typed: bool) -> Result<Value, ProviderError> {
+    if !typed {
+        return Ok(json!(text));
+    }
+    match text {
+        "true" => Ok(json!(true)),
+        "false" => Ok(json!(false)),
+        "null" => Ok(Value::Null),
+        _ if text.starts_with('@') || ["{owner}", "{repo}", "{branch}"].contains(&text) => Err(
+            usage("use explicit values or pipe a JSON body with --input -"),
+        ),
+        _ => Ok(text
+            .parse::<i64>()
+            .map_or_else(|_| json!(text), |n| json!(n))),
+    }
+}
+
+fn insert_field(root: &mut Value, key: &str, value: Option<Value>) -> Result<(), ProviderError> {
+    let mut parts = key.split('[');
+    let first = parts.next().ok_or_else(invalid_input)?;
+    let mut path = vec![first];
+    for part in parts {
+        path.push(
+            part.strip_suffix(']')
+                .ok_or_else(|| usage("invalid field path"))?,
+        );
+    }
+    if first.is_empty() || path.len() > 64 || path.iter().any(|p| p.contains(']')) {
+        return Err(usage("invalid field path"));
+    }
+    let mut dest = root;
+    for (index, part) in path.iter().enumerate() {
+        let next = path.get(index + 1);
+        if part.is_empty() {
+            let array = dest
+                .as_array_mut()
+                .ok_or_else(|| usage("expected an array"))?;
+            let Some(key) = next else {
+                if let Some(item) = value {
+                    array.push(item);
+                } else {
+                    array.clear();
+                }
+                return Ok(());
+            };
+            if array
+                .last()
+                .is_none_or(|v| v.get(*key).is_some_and(|old| !old.is_array()))
+            {
+                array.push(json!({}));
+            }
+            dest = array.last_mut().ok_or_else(invalid_input)?;
+        } else {
+            let map = dest
+                .as_object_mut()
+                .ok_or_else(|| usage("expected an object"))?;
+            let Some(next) = next else {
+                if map
+                    .insert((*part).into(), value.ok_or_else(invalid_input)?)
+                    .is_some()
+                {
+                    return Err(usage("duplicate field"));
+                }
+                return Ok(());
+            };
+            dest = map.entry(*part).or_insert_with(|| {
+                if next.is_empty() {
+                    json!([])
+                } else {
+                    json!({})
+                }
+            });
+        }
+    }
+    Err(invalid_input())
+}
+
+fn read_stdin() -> Result<Vec<u8>, ProviderError> {
+    let mut bytes = Vec::new();
+    provider::stdin()
+        .ok_or_else(|| usage("missing stdin"))?
+        .take(MAX_BODY as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid_input())?;
+    if bytes.len() > MAX_BODY {
+        return Err(usage("request exceeds 64 KiB"));
+    }
+    Ok(bytes)
+}
+
+impl Input {
+    fn payload(&mut self) -> Result<GraphqlRequest, ProviderError> {
+        if self.slurp && !self.paginate {
+            return Err(usage("--slurp requires --paginate"));
+        }
+        if self.stdin_graphql {
+            if self.paginate
+                || self.stdin_query
+                || self.query.is_some()
+                || self.operation_name.is_some()
+                || self.variables_json.is_some()
+            {
+                return Err(invalid_input());
+            }
+            return serde_json::from_slice(&read_stdin()?).map_err(|_| invalid_input());
+        }
+        let query = match (self.stdin_query, self.query.take()) {
+            (true, None) => String::from_utf8(read_stdin()?).map_err(|_| invalid_input())?,
+            (false, Some(text)) => text,
+            _ => return Err(invalid_input()),
+        };
+        let variables = match self.variables_json.as_deref() {
+            None => Map::new(),
+            Some(text) => serde_json::from_str(text).map_err(|_| invalid_input())?,
+        };
+        Ok(GraphqlRequest {
+            query,
+            variables,
+            operation_name: self.operation_name.take(),
+        })
+    }
+}
+
+fn page_info(data: &Value) -> Option<&Value> {
+    match data {
+        Value::Object(fields) => fields
+            .get("pageInfo")
+            .or_else(|| fields.values().find_map(page_info)),
+        Value::Array(items) => items.iter().find_map(page_info),
+        _ => None,
+    }
+}
+
+pub(crate) fn execute(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    out: &mut dyn Write,
+) -> Result<(), ProviderError> {
+    let mut options: Input = serde_json::from_value(input).map_err(|_| invalid_input())?;
+    let mut payload = options.payload()?;
+    let mut seen = HashSet::new();
+    let mut first = true;
+    loop {
+        let body = serde_json::to_value(&payload).map_err(|_| invalid_input())?;
+        let request =
+            crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
+        if request.body.len() > MAX_BODY {
+            return Err(usage("request exceeds 64 KiB"));
+        }
+        let response = send(request).map_err(|_| crate::http_failed())?;
+        if response.status != 200 {
+            return Err(crate::status_error(&response));
+        }
+        let envelope: Value = crate::decode(&response.body)?;
+        let errors = envelope
+            .get("errors")
+            .is_some_and(|e| !e.as_array().is_some_and(Vec::is_empty));
+        if !errors && envelope.get("data").is_none() {
+            return Err(invalid_response());
+        }
+        let next = if options.paginate && !errors {
+            page_info(&envelope["data"])
+        } else {
+            None
+        };
+        let cursor = match next {
+            Some(info) if info["hasNextPage"] == true => Some(
+                info["endCursor"]
+                    .as_str()
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(invalid_response)?,
+            ),
+            _ => None,
+        };
+        if !options.silent {
+            if options.slurp {
+                out.write_all(if first { b"[" } else { b"," })
+                    .map_err(|_| invalid_response())?;
+            }
+            out.write_all(&response.body)
+                .map_err(|_| invalid_response())?;
+            if options.slurp && cursor.is_none() {
+                out.write_all(b"]").map_err(|_| invalid_response())?;
+            }
+            out.write_all(b"\n").map_err(|_| invalid_response())?;
+        }
+        first = false;
+        if errors {
+            return Err(ProviderError::new(
+                "graphql-error",
+                "GitHub GraphQL reported an error",
+            ));
+        }
+        let Some(cursor) = cursor else { return Ok(()) };
+        if !seen.insert(cursor.to_owned())
+            || payload.variables.get("endCursor").and_then(Value::as_str) == Some(cursor)
+        {
+            return Err(ProviderError::new(
+                "incomplete-results",
+                "GitHub repeated a pagination cursor",
+            ));
+        }
+        payload.variables.insert("endCursor".into(), json!(cursor));
+    }
+}

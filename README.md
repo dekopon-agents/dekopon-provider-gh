@@ -2,10 +2,9 @@
 
 The GitHub provider for [Dekopon](https://github.com/dekopon-agents/dekopon), as a WebAssembly component.
 
-The provider exposes 46 purpose-specific capabilities and a separate opt-in GraphQL read grant.
-Granting `gh.graphql.read` gives the recipient read access across the bound GitHub credential’s
-visibility, including data covered by other read capabilities. Organization and repository
-scope enforcement for agent-written documents is pending IDEA-0254.
+The provider exposes 46 purpose-specific capabilities and one separate opt-in GraphQL grant.
+**Granting `gh.graphql.execute` allows agent-written queries and mutations with the full
+GraphQL permissions of the bound GitHub credential.** [Operator guidance](#agent-written-graphql)
 
 The component never sets `authorization`. The broker injects a destination-bound credential at the
 native HTTP boundary, where no guest can observe it.
@@ -106,35 +105,41 @@ flag declarations let clap resolve aliases, inherited options, values, shorthand
 separators before selecting a refusal. They expose no new capability inputs or HTTP authority.
 The component uses the standard SDK export and clap parser, with no second argv tokenizer.
 Supported upstream shorthands include `-F` for `--body-file`, review `-a/-c/-r`, merge `-m/-r/-s`,
-list `-s`, and PR-list `-A`, alongside `-R`, `-L`, and `-b`. The four finite `gh api` reads
+list `-s`, and PR-list `-A`, alongside `-R`, `-L`, and `-b`. The four finite `gh api` REST reads
 return bounded upstream JSON objects. Direct typed invocation retains JSON output; failures
 write to stderr with a nonzero status. Filter stdout with the shell's
 `jq` builtin.
 
 ## Agent-written GraphQL
 
-**Operator warning.** The opt-in, high-risk `gh.graphql.read` grant bypasses the provider’s
-per-feature read grants. GitHub credential visibility governs which objects and fields can be
-read, including across repositories and organizations. Provider-enforced read-only operation
-selection is available today. Semantic org/repo checks in Cedar await IDEA-0254.
+**Operator warning.** The high-risk `gh.graphql.execute` grant bypasses per-feature read and
+write grants, including the checks on the provider’s dedicated write commands. An agent can
+read and change any resource the bound credential can access through GitHub GraphQL. This includes
+operations across repositories and organizations. Semantic authorization of operations and
+targets is pending IDEA-0254.
 
-Bind the grant to a dedicated GitHub credential with the intended visibility. Allow one POST
-to the configured GitHub API host at `/graphql` and set response and output byte limits for
-the deployment. The broker authorizes the capability and applies its normal outbound request
-and credential controls. The provider parses the outgoing document and permits only a selected
-query. For documents with multiple named operations, pass `operationName`. A selected mutation,
-subscription, ambiguous selection, or syntax error fails before HTTP.
+The broker treats every invocation as an external write, including a query. It controls who
+can invoke the grant, the credential, HTTP destination and resource limits. Grant POST to the
+configured API host at `/graphql`. Size request counts for one POST per page. GitHub executes the
+agent’s document using the supplied variables and optional `operationName`.
 
 ```sh
 gh api graphql -f 'query=query($org:String!){ organization(login:$org){ login } }' -f org=octo
 echo '{"query":"{ viewer { login } }"}' | gh api graphql --input -
 ```
 
-Use `-f/--raw-field` for strings and `-F/--field` for scalar values (integer, boolean, null,
-or string). Use a piped JSON body with `--input -` for arrays and objects. Direct typed calls
-accept `query`, optional `operationName`, and optional `variablesJson` containing a serialized JSON
-object. Each invocation makes one request of at most 64 KiB and returns the GitHub JSON envelope
-on success. Pass a cursor as a variable for the next page. Upstream GraphQL errors fail the call.
+Use `-f/--raw-field` for strings and `-F/--field` for automatic integer, boolean and null
+conversion. Bracketed keys build objects and arrays. Pipe a document to `-F query=@-` or
+a JSON request to `--input -`. Direct typed calls accept `query`, optional `operationName`
+and optional `variablesJson` containing a serialized JSON object. Each request is limited to
+64 KiB. This environment takes explicit repository values and piped data. Use the shell's
+`jq` for filtering.
+
+For a paginated query, declare `$endCursor`, request `pageInfo { hasNextPage endCursor }` on
+one connection and use `--paginate`. This repeats the supplied operation once per page.
+`--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. GitHub GraphQL
+errors preserve the returned JSON envelope and cause a nonzero exit. A mutation may have
+taken effect even if the response reports an error.
 
 ## Capabilities
 
@@ -148,7 +153,7 @@ on success. Pass a cursor as a variable for the next page. Upstream GraphQL erro
 | `gh.cache.delete` | external-write |
 | `gh.actions.logs.read` | read-only |
 | `gh.auth.status` | read-only |
-| `gh.graphql.read` | read-only, high risk, credential-wide visibility |
+| `gh.graphql.execute` | external-write, high risk, credential-wide queries and mutations |
 | `gh.content.read` | read-only |
 | `gh.content.write` | external-write |
 | `gh.pull-request.list` / `.read` / `.read-linked` / `.diff` / `.status` | read-only |
@@ -275,9 +280,8 @@ kind. `gh auth status --active` (`-a`) is a no-op for the single broker-bound cr
 `{}` and plain `gh auth status` retain their existing full JSON response. The optional internal
 `_cliOutput` selection follows the existing command convention; it adds no HTTP authority.
 
-GraphQL requests use `POST` in `allowedMethods`. Fixed component-owned documents and typed
-variables constrain the requests because the HTTP grant authorizes POST for both queries and
-mutations. There are now forty-seven production capabilities.
+GraphQL requests use `POST` in `allowedMethods`. Purpose-specific commands use provider-owned
+documents. The `gh.graphql.execute` grant accepts caller-supplied documents. There are now forty-seven production capabilities.
 
 For fine-grained PATs and GitHub App installations, grant repository permissions for the
 capabilities you enable (Read unless marked Write):
@@ -285,6 +289,7 @@ capabilities you enable (Read unless marked Write):
 | Capability | Fine-grained permission |
 |---|---|
 | `gh.auth.status`, `gh.user.read`, `gh.user-self.read` | None (public endpoint / rate limit) |
+| `gh.graphql.execute` | All GraphQL reads and writes available to the credential |
 | `gh.run.cancel` | Actions: Write |
 | `gh.run.force-cancel` | Actions: Write |
 | `gh.run.rerun` | Actions: Write |

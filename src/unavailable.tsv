@@ -52,7 +52,7 @@ command	copilot	W12	remove:bool	pass-through
 flag	auth status	X3	hostname/h:value
 flag	auth status	X2	show-token/t:bool
 flag	auth status	X7	jq/q:value template:value
-flag	api	X1	hostname:value method/X:value header/H:value preview/p:value include/i:bool slurp:bool paginate:bool silent:bool template/t:value jq/q:value cache:value verbose:bool allow-escape-sequences:bool
+flag	api	X1	hostname:value method/X:value header/H:value preview/p:value include/i:bool template/t:value jq/q:value cache:value verbose:bool allow-escape-sequences:bool
 flag	codespace create	W5	web/w:bool
 flag	codespace create	W2	default-permissions:bool
 flag	codespace create	W6	status/s:bool

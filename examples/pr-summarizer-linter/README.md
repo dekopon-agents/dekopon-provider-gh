@@ -9,9 +9,10 @@ maps that Slack subject to the principal `maintainer`, checks Cedar policy, expo
 capabilities, injects a GitHub token bound to `api.github.com`, executes the `gh` WebAssembly
 component, and attributes decisions and effects to the authenticated person in structured telemetry. The token is never visible to the model, shell session, agent, or component that uses it.
 
-This example grants eight capabilities. Operators adding `gh.graphql.read` give the recipient
-credential-wide GitHub reads across feature, repository and organization boundaries. The provider
-enforces read-only operations. Semantic scope enforcement is pending IDEA-0254.
+This example grants eight capabilities. Adding `gh.graphql.execute` would allow arbitrary
+queries and mutations with the credential’s full GitHub GraphQL permissions. This bypasses
+per-feature read and write checks, including restrictions on submitting reviews. Semantic
+scope enforcement is pending IDEA-0254.
 [Grant behavior and example commands](../../README.md#agent-written-graphql)
 Upstream shorthands select the same grants: `gh pr review ... -c -b <text>` is equivalent to
 `--comment --body <text>`, and `-F -` reads a piped body. Unsupported upstream operations refuse
@@ -290,7 +291,7 @@ execution, and trusted attribution — not from trusting the summary.
 ## Related
 
 - [dekopon's Slack example](https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#slack) — app manifest, tokens, and Slack identifiers.
-- [the provider](../../README.md) — capability grants and the opt-in GraphQL read boundary.
+- [the provider](../../README.md) — capability grants and the opt-in GraphQL execution grant.
 - [`design.md`](https://github.com/dekopon-agents/dekopon/blob/main/docs/design.md) — how a message becomes a checked capability call.
 - [`dekopon-brokerd`](https://github.com/dekopon-agents/dekopon/blob/main/crates/dekopon-brokerd/README.md) — broker configuration and recovery.
 - [`security-model.md`](https://github.com/dekopon-agents/dekopon/blob/main/docs/security-model.md) — trust boundaries and limitations.

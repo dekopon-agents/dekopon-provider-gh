@@ -1227,7 +1227,7 @@ async fn graphql_cli_and_typed_calls_bind_the_read_selection_and_variables_to_on
     else {
         panic!("expected an opt-in GraphQL read proposal")
     };
-    assert_eq!(capability.as_str(), "gh.graphql.read");
+    assert_eq!(capability.as_str(), "gh.graphql.execute");
     let wire = json!({"query":query,"operationName":"Read","variables":{"org":"octo","n":2}});
     let response = json!({"data":{"organization":{"repositories":{"totalCount":4}}}});
     let step = exchange("/graphql", "POST", wire.clone(), response.clone());
@@ -1262,19 +1262,8 @@ async fn graphql_cli_and_typed_calls_bind_the_read_selection_and_variables_to_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn graphql_denies_non_queries_ambiguous_documents_and_invalid_bodies_before_http() {
-    let mixed = "query R { viewer { login } } mutation W { example }";
+async fn graphql_rejects_invalid_transport_inputs_and_surfaces_github_errors() {
     for body in [
-        json!({"query":"mutation { example }"}),
-        json!({"query":"subscription S { example }"}),
-        json!({"query":mixed,"operationName":"W"}),
-        json!({"query":mixed,"operationName":"Missing"}),
-        json!({"query":mixed}),
-        json!({"query":"query R { viewer { login } } mutation R { example }","operationName":"R"}),
-        json!({"query":"{ viewer } query R { viewer }","operationName":"R"}),
-        json!({"query":"{ viewer { login } } unexpected"}),
-        json!({"query":"type Query { value: Int }"}),
-        json!({"query":"fragment F on User { login }"}),
         json!({"query":"{ viewer { login } }","endpoint":"https://example.com/"}),
         json!({"query":" ".repeat(65536)}),
     ] {
@@ -1286,7 +1275,7 @@ async fn graphql_denies_non_queries_ambiguous_documents_and_invalid_bodies_befor
             ),
         ] {
             let (status, stderr, stdout) =
-                invoke_with_stdin("gh.graphql.read", request, vec![], stdin).await;
+                invoke_with_stdin("gh.graphql.execute", request, vec![], stdin).await;
             assert_ne!(status, 0, "unexpected success");
             assert!(!stderr.is_empty());
             assert!(stdout.is_empty());
@@ -1295,12 +1284,104 @@ async fn graphql_denies_non_queries_ambiguous_documents_and_invalid_bodies_befor
     let body = json!({"query":"{ viewer { login } }"});
     let bad_response = json!({"data":{"viewer":null},"errors":[{"message":"denied"}]});
     let (status, stderr, stdout) = invoke(
-        "gh.graphql.read",
+        "gh.graphql.execute",
         body.clone(),
-        vec![exchange("/graphql", "POST", body, bad_response)],
+        vec![exchange("/graphql", "POST", body, bad_response.clone())],
     )
     .await;
     assert_ne!(status, 0);
     assert!(stderr.contains("GraphQL"));
-    assert!(stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        bad_response
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_written_mutations_use_the_same_explicit_write_grant_with_nested_variables() {
+    let document = "query Read { viewer { login } } mutation Write($input:AddLabelsToLabelableInput!) { addLabelsToLabelable(input:$input) { clientMutationId } }";
+    let args = [
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={document}"),
+        "-f",
+        "operationName=Write",
+        "-f",
+        "input[labelableId]=TEST_PR",
+        "-f",
+        "input[labelIds][]=TEST_A",
+        "-f",
+        "input[labelIds][]=TEST_B",
+    ]
+    .map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &args, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a GraphQL execution proposal")
+    };
+    assert_eq!(capability.as_str(), "gh.graphql.execute");
+    let wire = json!({"query":document,"operationName":"Write","variables":{"input":{"labelableId":"TEST_PR","labelIds":["TEST_A","TEST_B"]}}});
+    let reply = json!({"data":{"addLabelsToLabelable":{"clientMutationId":null}}});
+    let step = exchange("/graphql", "POST", wire.clone(), reply.clone());
+    for (args, stdin) in [
+        (input, None),
+        (
+            json!({"query":document,"operationName":"Write","variablesJson":wire["variables"].to_string()}),
+            None,
+        ),
+        (
+            json!({"_stdinGraphql":true}),
+            Some(wire.to_string().into_bytes()),
+        ),
+    ] {
+        let (status, stderr, stdout) =
+            invoke_with_stdin(capability.as_str(), args, vec![step.clone()], stdin).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), reply);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_envelopes() {
+    let document = "query($endCursor:String) { viewer { repositories(first:2,after:$endCursor) { pageInfo { hasNextPage endCursor } } } }";
+    let args = ["api", "graphql", "-F", "query=@-", "--paginate", "--slurp"].map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &args, true)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a GraphQL execution proposal")
+    };
+    assert_eq!(capability.as_str(), "gh.graphql.execute");
+    let page = |more: bool| json!({"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":more,"endCursor":"cursor"}}}}});
+    let steps = vec![
+        exchange("/graphql", "POST", json!({"query":document}), page(true)),
+        exchange(
+            "/graphql",
+            "POST",
+            json!({"query":document,"variables":{"endCursor":"cursor"}}),
+            page(false),
+        ),
+    ];
+    let (status, stderr, stdout) = invoke_with_stdin(
+        capability.as_str(),
+        input,
+        steps,
+        Some(document.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!([page(true), page(false)])
+    );
 }

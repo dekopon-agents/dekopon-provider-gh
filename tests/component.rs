@@ -53,6 +53,7 @@ fn manifest_keeps_read_and_write_grants_independent() {
         "gh.pull-request.enqueue",
         "gh.pin.update",
         "gh.pin.merge",
+        "gh.graphql.execute",
         "gh.issue.comment",
         "gh.issue.comment-edit",
         "gh.issue.comment-delete",
@@ -65,6 +66,19 @@ fn manifest_keeps_read_and_write_grants_independent() {
         .map(|c| c.id.as_str())
         .collect();
     assert_eq!(actual, writes.into_iter().collect());
+    let graphql = manifest
+        .capabilities
+        .iter()
+        .find(|c| c.id.as_str() == "gh.graphql.execute")
+        .unwrap();
+    assert_eq!(graphql.risk, RiskLevel::High);
+    assert!(graphql.description.contains("mutations"));
+    assert!(
+        !manifest
+            .capabilities
+            .iter()
+            .any(|c| c.id.as_str() == "gh.graphql.read")
+    );
     let merge = manifest
         .capabilities
         .iter()

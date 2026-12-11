@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ids;
 
-const API_HELP: &str = "gh api supports opt-in read-only graphql and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
+const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
 
 /// Runs one `gh …` argv the way the upstream tool would.
 ///
@@ -166,10 +166,13 @@ fn supported_tree() -> Command {
         .subcommand_required(true)
         .subcommand(
             Command::new("api")
-                .about("Read a finite REST route or run credential-visible read-only GraphQL (org/repo scope ungoverned pending IDEA-0254)")
-                .arg(Arg::new("field").short('F').long("field").action(ArgAction::Append).value_name("KEY=VALUE").help("GraphQL scalar field with type conversion"))
+                .about("Read a finite REST route or run GraphQL queries and mutations with full credential permissions (operation and repo policy pending IDEA-0254)")
+                .arg(Arg::new("field").short('F').long("field").action(ArgAction::Append).value_name("KEY=VALUE").help("GraphQL field with type conversion"))
                 .arg(Arg::new("raw-field").short('f').long("raw-field").action(ArgAction::Append).value_name("KEY=VALUE").help("GraphQL string field"))
                 .arg(Arg::new("input").long("input").conflicts_with_all(["field","raw-field"]).value_name("-").help("Read piped GraphQL JSON"))
+                .arg(Arg::new("paginate").long("paginate").conflicts_with("input").action(ArgAction::SetTrue).help("Repeat the GraphQL operation with each endCursor"))
+                .arg(Arg::new("slurp").long("slurp").requires("paginate").action(ArgAction::SetTrue).help("Collect GraphQL pages into an array"))
+                .arg(Arg::new("silent").long("silent").action(ArgAction::SetTrue).help("Suppress response body"))
                 .arg(Arg::new("route").required(true).value_name("ROUTE")),
         )
         .subcommand(
@@ -991,10 +994,13 @@ fn api_route(matches: &ArgMatches, piped: bool) -> Result<(&'static str, Value),
     let route = matches.get_one::<String>("route").expect("required route");
     let route = route.strip_prefix('/').unwrap_or(route);
     if route == "graphql" {
-        return Ok((ids::GRAPHQL_READ, crate::graphql_read::cli(matches, piped)?));
+        return Ok((
+            ids::GRAPHQL_EXECUTE,
+            crate::graphql_api::cli(matches, piped)?,
+        ));
     }
-    for flag in ["raw-field", "field", "input"] {
-        if matches.contains_id(flag) {
+    for flag in ["raw-field", "field", "input", "paginate", "slurp", "silent"] {
+        if matches.value_source(flag) == Some(clap::parser::ValueSource::CommandLine) {
             return Err(usage(format!(
                 "gh api --{flag}: not available in this environment (by policy)"
             )));

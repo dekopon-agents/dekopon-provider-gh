@@ -1,7 +1,7 @@
 # Guidance for coding agents
 
 The GitHub provider for Dekopon: one Wasm component, forty-six narrow capabilities and one independently granted
-credential-visible GraphQL query capability. Foundation helpers add no production capability; batch 1 adds three issue-comment lifecycle capabilities; batch 4a adds two Actions reads; job logs add one separately granted Actions read; batch 4b adds eleven Actions write/workflow/cache capabilities. [README.md](README.md) is the design; read the section your change touches.
+credential-wide GraphQL execution capability. Foundation helpers add no production capability; batch 1 adds three issue-comment lifecycle capabilities; batch 4a adds two Actions reads; job logs add one separately granted Actions read; batch 4b adds eleven Actions write/workflow/cache capabilities. [README.md](README.md) is the design; read the section your change touches.
 
 ## Contract
 
@@ -21,7 +21,7 @@ credential-visible GraphQL query capability. Foundation helpers add no productio
   the native HTTP boundary; no capability input, output or error carries token bytes.
 - No capability input names the origin. `baseUrl` is an owner setting in `broker.yaml`, never a
   model-facing field.
-- A write stays narrow and SHA-pinned. A new capability gets its own id, its own manifest entry
+- Purpose-specific writes stay narrow and SHA-pinned. The separate high-risk `gh.graphql.execute` grant permits arbitrary GraphQL queries and mutations. A new capability gets its own id, its own manifest entry
   and its own grant; never widen an existing one into a passthrough.
 
 ## Build and verify

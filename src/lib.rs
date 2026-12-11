@@ -45,7 +45,7 @@ mod diff;
 mod enqueue;
 pub mod error;
 pub mod graphql;
-mod graphql_read;
+mod graphql_api;
 mod issue_comments;
 mod issues;
 mod list_filters;
@@ -188,7 +188,7 @@ pub(crate) mod ids {
     pub(crate) const BRANCH_READ: &str = "gh.branch.read";
     pub(crate) const COMMIT_READ: &str = "gh.commit.read";
     pub(crate) const USER_READ: &str = "gh.user.read";
-    pub(crate) const GRAPHQL_READ: &str = "gh.graphql.read";
+    pub(crate) const GRAPHQL_EXECUTE: &str = "gh.graphql.execute";
     pub(crate) const USER_SELF_READ: &str = "gh.user-self.read";
     pub(crate) const ISSUE_READ: &str = "gh.issue.read";
     pub(crate) const ISSUE_LIST: &str = "gh.issue.list";
@@ -251,7 +251,7 @@ impl Provider for Gh {
         typed::PinUpdate,
         typed::PinMerge,
         typed::UserRead,
-        typed::GraphqlRead,
+        typed::GraphqlExecute,
         typed::UserSelfRead,
         typed::AuthStatus,
     );
@@ -319,7 +319,6 @@ where
         ids::BRANCH_READ => repos::branch(input, base, send),
         ids::COMMIT_READ => repos::commit(input, base, send),
         ids::USER_READ => repos::user(input, base, send),
-        ids::GRAPHQL_READ => graphql_read::run(input, base, send),
         ids::USER_SELF_READ => repos::self_user(input, base, send),
         ids::AUTH_STATUS => auth::status(input, base, send),
         ids::ISSUE_READ => issues::read(input, base, send),
@@ -630,14 +629,12 @@ fn capabilities() -> Vec<ProviderCapability> {
                 &["number", "mergeMethod"],
             ),
         ),
-        ProviderCapability {
-            risk: RiskLevel::High,
-            ..read(
-                ids::GRAPHQL_READ,
-                graphql_read::DESCRIPTION,
-                graphql_read::schema(),
-            )
-        },
+        write(
+            ids::GRAPHQL_EXECUTE,
+            graphql_api::DESCRIPTION,
+            RiskLevel::High,
+            graphql_api::schema(),
+        ),
         read(
             ids::USER_SELF_READ,
             <typed::UserSelfRead as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
@@ -1931,6 +1928,7 @@ mod tests {
                 "gh.pull-request.enqueue",
                 "gh.pin.update",
                 "gh.pin.merge",
+                "gh.graphql.execute",
             ]
         );
 
@@ -1969,7 +1967,7 @@ mod tests {
                 "gh.pull-request.enqueue",
                 "gh.pin.update",
                 "gh.pin.merge",
-                "gh.graphql.read",
+                "gh.graphql.execute",
             ]
         );
     }
