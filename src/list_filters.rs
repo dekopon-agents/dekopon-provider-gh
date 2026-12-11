@@ -207,7 +207,8 @@ pub(crate) fn run(
         if pr && !search {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
-            return crate::pulls::cli_pull(&pull, &raw, fields).map(Some);
+            let row = crate::pulls::cli_pull(&pull, &raw, fields)?;
+            return crate::pr_triage::identify(row, &raw, fields).map(Some);
         }
         let issue = serde_json::from_value::<crate::issues::RawIssue>(raw.clone())
             .map_err(|_| invalid_response())?;
@@ -221,10 +222,11 @@ pub(crate) fn run(
             } else {
                 "OPEN"
             });
+            row = crate::pr_triage::identify(row, &raw, fields)?;
         }
         Ok(Some(row))
     };
-    let rows = if input.cli.is_some() {
+    let mut rows = if input.cli.is_some() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
@@ -261,6 +263,7 @@ pub(crate) fn run(
             .collect()
     };
     Ok(if pr {
+        crate::pr_triage::enrich(&mut rows, fields, &input.owner, &input.repo, base, send)?;
         json!({"pullRequests":rows})
     } else {
         json!({"issues":rows})

@@ -77,6 +77,27 @@ Profiles, reviews, comments and other PR-local fields can also require a POST to
 `/graphql` under `gh.pull-request.read`. File entries use gh’s `changeType` spelling.
 The provider retains its documented 3,000-file listing and text byte limits.
 
+For bulk triage, run `gh pr list -R OWNER/REPO --state open --limit 100 --json number,reviewRequests,reviews,reviewDecision`.
+
+| To find | Inspect |
+|---|---|
+| Outstanding user or team requests | `reviewRequests` lists logins and qualified team slugs. An empty array means no visible user or team request. |
+| PRs lacking a submitted human review | Look for a review with a submission time, a state other than `PENDING`, and an author of type `User`. The provider adds GitHub’s `author.__typename` to gh’s login. A null author on a submitted review leaves its identity unknown. |
+| PRs that still require approval | `reviewDecision` is GitHub’s aggregate. `REVIEW_REQUIRED` means approval is outstanding, `CHANGES_REQUESTED` records unresolved changes, and an empty string means GitHub returned no decision. |
+
+The list applies its usual filters, ordering and limit first, including for search-backed lists.
+Under `gh.pull-request.list` it then sends a fixed GraphQL document for up to eight selected PRs
+at once. Each active review or request connection advances by its own cursor, 25 entries at a
+time, up to 32 GraphQL requests per invocation. A denial, partial response, inconsistent count
+or exhausted request budget fails the command before it prints any rows.
+
+Operators can allow the existing list GETs and POST to `/graphql` under the list grant. A Cedar
+request policy can require `context.request.body.query` to equal the exact document, including
+its trailing newline, and constrain `context.request.body.variables.owner` and `.repo` to
+approved repositories. Other variables select PR numbers, connections and pagination cursors.
+Bulk triage needs only the list capability. Arbitrary `gh api graphql` would require a separate
+opt-in capability whose reach is bounded by the GitHub credential. [Fixed query document](src/pr_list_reviews.graphql)
+
 Selecting `commits`, `closingIssuesReferences`, `projectCards`, `projectItems` or
 `statusCheckRollup` proposes `gh.pull-request.read-linked` for the entire selection.
 Granting it authorizes PR metadata together with linked issue identities, project status,

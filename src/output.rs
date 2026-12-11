@@ -43,6 +43,7 @@ pub(crate) fn fields(area: &str, verb: &str) -> Option<String> {
     };
     let mut result = common.to_owned();
     match (area, verb) {
+        ("pr", "list") => result.push_str(",reviewRequests,reviews,reviewDecision"),
         ("pr", "view") => result.push_str(",files,reviews,latestReviews,comments,additions,autoMergeRequest,changedFiles,closed,closingIssuesReferences,commits,deletions,fullDatabaseId,headRepository,headRepositoryOwner,id,isCrossRepository,maintainerCanModify,mergeCommit,mergeStateStatus,mergeable,mergedBy,milestone,potentialMergeCommit,projectCards,projectItems,reactionGroups,reviewDecision,reviewRequests,statusCheckRollup"),
         ("issue", "view") => result.push_str(",comments"),
         _ => {}

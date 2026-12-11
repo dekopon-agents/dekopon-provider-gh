@@ -51,6 +51,7 @@ mod list_filters;
 mod logs;
 mod output;
 mod pins;
+mod pr_triage;
 mod pr_view;
 mod pulls;
 mod qualifiers;

@@ -348,7 +348,7 @@ fn reactions(v: &Value) -> Value {
     )
 }
 
-fn export(field: &str, v: &Value) -> Result<Value, ProviderError> {
+pub(super) fn export(field: &str, v: &Value) -> Result<Value, ProviderError> {
     match field {
         "author" => return Ok(actor(v)),
         "mergedBy" => return Ok(if v.is_null() { Value::Null } else { actor(v) }),

@@ -1,0 +1,88 @@
+query PullListReviews(
+  $owner: String!,
+  $repo: String!,
+  $decision: Boolean!,
+  $n0: Int!, $use0: Boolean!, $requests0: Boolean!, $reviews0: Boolean!, $q0: String, $r0: String,
+  $n1: Int!, $use1: Boolean!, $requests1: Boolean!, $reviews1: Boolean!, $q1: String, $r1: String,
+  $n2: Int!, $use2: Boolean!, $requests2: Boolean!, $reviews2: Boolean!, $q2: String, $r2: String,
+  $n3: Int!, $use3: Boolean!, $requests3: Boolean!, $reviews3: Boolean!, $q3: String, $r3: String,
+  $n4: Int!, $use4: Boolean!, $requests4: Boolean!, $reviews4: Boolean!, $q4: String, $r4: String,
+  $n5: Int!, $use5: Boolean!, $requests5: Boolean!, $reviews5: Boolean!, $q5: String, $r5: String,
+  $n6: Int!, $use6: Boolean!, $requests6: Boolean!, $reviews6: Boolean!, $q6: String, $r6: String,
+  $n7: Int!, $use7: Boolean!, $requests7: Boolean!, $reviews7: Boolean!, $q7: String, $r7: String
+) {
+  repository(owner: $owner, name: $repo) {
+    pr0: pullRequest(number: $n0) @include(if: $use0) {
+      ...Identity
+      reviewRequests(first: 25, after: $q0) @include(if: $requests0) { ...Requests }
+      reviews(first: 25, after: $r0) @include(if: $reviews0) { ...Reviews }
+    }
+    pr1: pullRequest(number: $n1) @include(if: $use1) {
+      ...Identity
+      reviewRequests(first: 25, after: $q1) @include(if: $requests1) { ...Requests }
+      reviews(first: 25, after: $r1) @include(if: $reviews1) { ...Reviews }
+    }
+    pr2: pullRequest(number: $n2) @include(if: $use2) {
+      ...Identity
+      reviewRequests(first: 25, after: $q2) @include(if: $requests2) { ...Requests }
+      reviews(first: 25, after: $r2) @include(if: $reviews2) { ...Reviews }
+    }
+    pr3: pullRequest(number: $n3) @include(if: $use3) {
+      ...Identity
+      reviewRequests(first: 25, after: $q3) @include(if: $requests3) { ...Requests }
+      reviews(first: 25, after: $r3) @include(if: $reviews3) { ...Reviews }
+    }
+    pr4: pullRequest(number: $n4) @include(if: $use4) {
+      ...Identity
+      reviewRequests(first: 25, after: $q4) @include(if: $requests4) { ...Requests }
+      reviews(first: 25, after: $r4) @include(if: $reviews4) { ...Reviews }
+    }
+    pr5: pullRequest(number: $n5) @include(if: $use5) {
+      ...Identity
+      reviewRequests(first: 25, after: $q5) @include(if: $requests5) { ...Requests }
+      reviews(first: 25, after: $r5) @include(if: $reviews5) { ...Reviews }
+    }
+    pr6: pullRequest(number: $n6) @include(if: $use6) {
+      ...Identity
+      reviewRequests(first: 25, after: $q6) @include(if: $requests6) { ...Requests }
+      reviews(first: 25, after: $r6) @include(if: $reviews6) { ...Reviews }
+    }
+    pr7: pullRequest(number: $n7) @include(if: $use7) {
+      ...Identity
+      reviewRequests(first: 25, after: $q7) @include(if: $requests7) { ...Requests }
+      reviews(first: 25, after: $r7) @include(if: $reviews7) { ...Reviews }
+    }
+  }
+}
+fragment Identity on PullRequest {
+  id
+  number
+  headRefOid
+  reviewDecision @include(if: $decision)
+}
+fragment Requests on ReviewRequestConnection {
+  totalCount
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    id
+    requestedReviewer {
+      __typename
+      ... on User { login }
+      ... on Team { name slug organization { login } }
+    }
+  }
+}
+fragment Reviews on PullRequestReviewConnection {
+  totalCount
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    id
+    author { __typename login }
+    authorAssociation
+    body
+    state
+    submittedAt
+    commit { oid }
+    reactionGroups { content users { totalCount } }
+  }
+}

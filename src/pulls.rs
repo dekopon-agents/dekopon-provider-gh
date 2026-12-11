@@ -456,7 +456,7 @@ pub(crate) fn list(
             StateFilter::Open | StateFilter::Closed | StateFilter::All => false,
         };
         let projection = crate::Projection::drops_rows_when(merged || input.author.is_some());
-        let items = crate::collect_pages(
+        let mut items = crate::collect_pages(
             send,
             base,
             &path,
@@ -478,9 +478,11 @@ pub(crate) fn list(
                 if !is_sha(&pull.head.sha) || !is_sha(&pull.base.sha) {
                     return Err(invalid_response());
                 }
-                cli_pull(&pull, &raw, fields).map(Some)
+                let row = cli_pull(&pull, &raw, fields)?;
+                Ok(Some(crate::pr_triage::identify(row, &raw, fields)?))
             },
         )?;
+        crate::pr_triage::enrich(&mut items, fields, &input.owner, &input.repo, base, send)?;
         return Ok(json!({"pullRequests": items}));
     }
     if input.cli_limit.is_some() {

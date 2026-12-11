@@ -13,8 +13,10 @@ The provider still exports forty-two production capabilities; this example grant
 Upstream shorthands select the same grants: `gh pr review ... -c -b <text>` is equivalent to
 `--comment --body <text>`, and `-F -` reads a piped body. Unsupported upstream operations refuse
 before HTTP; `gh --help` lists their reasons. `gh version`, `licenses`, `actions`, and
-`accessibility` are pure local output. Future GraphQL-backed reads need an explicit POST grant;
-this example's existing REST read grants stay GET-only.
+`accessibility` are pure local output. This example reviews a numbered PR. For a queue-wide reviewer, grant
+`gh.pull-request.list` with the list GETs and a POST to `/graphql` for the fixed review
+document. Pin that document and the repository variables in the list grant’s Cedar request
+policy. [Bulk review fields and request bounds](../../README.md)
 
 This workflow can submit COMMENT reviews, including optional line comments. It cannot approve, request changes, merge, or edit/delete issue comments. Those are separate `gh`
 capabilities absent from the catalog, policy, and broker constraint sets, and tests prove the
