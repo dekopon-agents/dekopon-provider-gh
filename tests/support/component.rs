@@ -99,11 +99,14 @@ pub async fn invoke_with_stdin(
         reader.read_to_end(&mut output).expect("stdout");
         output
     });
-    let stdin = stdin.map(|bytes| {
-        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdin pair");
-        std::io::Write::write_all(&mut writer, &bytes).expect("stdin bytes");
-        reader.into()
-    });
+    let (stdin, feed) = stdin
+        .map(|bytes| {
+            let (mut writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdin pair");
+            let feed =
+                tokio::task::spawn_blocking(move || std::io::Write::write_all(&mut writer, &bytes));
+            (Some(reader.into()), Some(feed))
+        })
+        .unwrap_or_default();
     let result = registry()
         .await
         .invoke_with_test_imports(
@@ -122,6 +125,11 @@ pub async fn invoke_with_stdin(
             }),
         )
         .await;
+    if let Some(feed) = feed
+        && let Err(error) = feed.await.expect("stdin writer joined")
+    {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
     let stdout = capture.await.expect("capture joined");
     server.finish().await;
     match result {

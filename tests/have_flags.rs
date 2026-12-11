@@ -1200,3 +1200,107 @@ async fn numeric_milestones_filter_search_results_by_number_without_title_qualif
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_cli_and_typed_calls_bind_the_read_selection_and_variables_to_one_post() {
+    let query = "query Read($org:String!,$n:Int!) { organization(login:$org){repositories(first:$n){totalCount}} } mutation Write { example }";
+    let words = [
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={query}"),
+        "-f",
+        "operationName=Read",
+        "-f",
+        "org=octo",
+        "-F",
+        "n=2",
+    ]
+    .map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &words, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected an opt-in GraphQL read proposal")
+    };
+    assert_eq!(capability.as_str(), "gh.graphql.read");
+    let wire = json!({"query":query,"operationName":"Read","variables":{"org":"octo","n":2}});
+    let response = json!({"data":{"organization":{"repositories":{"totalCount":4}}}});
+    let step = exchange("/graphql", "POST", wire.clone(), response.clone());
+    let piped_words = ["api", "graphql", "--input", "-"].map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        input: piped,
+        capability: piped_grant,
+        ..
+    } = registry()
+        .await
+        .run_command("gh", &piped_words, true)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a piped proposal")
+    };
+    assert_eq!(piped_grant, capability);
+    assert_eq!(piped, json!({"_stdinGraphql":true}));
+    for (request, stdin) in [
+        (input, None),
+        (
+            json!({"query":query,"operationName":"Read","variablesJson":r#"{"n":2,"org":"octo"}"#}),
+            None,
+        ),
+        (piped, Some(wire.to_string().into_bytes())),
+    ] {
+        let (status, stderr, stdout) =
+            invoke_with_stdin(capability.as_str(), request, vec![step.clone()], stdin).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), response);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_denies_non_queries_ambiguous_documents_and_invalid_bodies_before_http() {
+    let mixed = "query R { viewer { login } } mutation W { example }";
+    for body in [
+        json!({"query":"mutation { example }"}),
+        json!({"query":"subscription S { example }"}),
+        json!({"query":mixed,"operationName":"W"}),
+        json!({"query":mixed,"operationName":"Missing"}),
+        json!({"query":mixed}),
+        json!({"query":"query R { viewer { login } } mutation R { example }","operationName":"R"}),
+        json!({"query":"{ viewer } query R { viewer }","operationName":"R"}),
+        json!({"query":"{ viewer { login } } unexpected"}),
+        json!({"query":"type Query { value: Int }"}),
+        json!({"query":"fragment F on User { login }"}),
+        json!({"query":"{ viewer { login } }","endpoint":"https://example.com/"}),
+        json!({"query":" ".repeat(65536)}),
+    ] {
+        for (request, stdin) in [
+            (body.clone(), None),
+            (
+                json!({"_stdinGraphql":true}),
+                Some(body.to_string().into_bytes()),
+            ),
+        ] {
+            let (status, stderr, stdout) =
+                invoke_with_stdin("gh.graphql.read", request, vec![], stdin).await;
+            assert_ne!(status, 0, "unexpected success");
+            assert!(!stderr.is_empty());
+            assert!(stdout.is_empty());
+        }
+    }
+    let body = json!({"query":"{ viewer { login } }"});
+    let bad_response = json!({"data":{"viewer":null},"errors":[{"message":"denied"}]});
+    let (status, stderr, stdout) = invoke(
+        "gh.graphql.read",
+        body.clone(),
+        vec![exchange("/graphql", "POST", body, bad_response)],
+    )
+    .await;
+    assert_ne!(status, 0);
+    assert!(stderr.contains("GraphQL"));
+    assert!(stdout.is_empty());
+}

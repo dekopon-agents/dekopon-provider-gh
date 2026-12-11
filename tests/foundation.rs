@@ -957,7 +957,6 @@ fn upstream_shorthands_and_four_finite_routes_keep_their_typed_proposals_in_the_
         assert_eq!(input, expected);
     }
     for route in [
-        "graphql",
         "repos/octo/hello/pulls",
         "user?x=1",
         "https://other.example/user",

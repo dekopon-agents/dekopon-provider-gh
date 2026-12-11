@@ -426,6 +426,16 @@ capability!(
     RiskLevel::Low
 );
 capability!(
+    GraphqlRead,
+    GraphqlReadInput,
+    crate::ids::GRAPHQL_READ,
+    "graphql.read",
+    crate::graphql_read::DESCRIPTION,
+    crate::graphql_read::run,
+    EffectKind::ReadOnly,
+    RiskLevel::High
+);
+capability!(
     UserSelfRead,
     UserSelfReadInput,
     crate::ids::USER_SELF_READ,
@@ -583,6 +593,7 @@ pub(crate) fn proposal(id: &str, input: Value) -> Proposal<Gh> {
         "gh.branch.read" => Proposal::to::<BranchRead>(BranchReadInput(input)),
         "gh.commit.read" => Proposal::to::<CommitRead>(CommitReadInput(input)),
         "gh.user.read" => Proposal::to::<UserRead>(UserReadInput(input)),
+        crate::ids::GRAPHQL_READ => Proposal::to::<GraphqlRead>(GraphqlReadInput(input)),
         crate::ids::USER_SELF_READ => Proposal::to::<UserSelfRead>(UserSelfReadInput(input)),
         "gh.issue.read" => Proposal::to::<IssueRead>(IssueReadInput(input)),
         "gh.issue.list" => Proposal::to::<IssueList>(IssueListInput(input)),

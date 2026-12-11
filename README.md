@@ -2,10 +2,10 @@
 
 The GitHub provider for [Dekopon](https://github.com/dekopon-agents/dekopon), as a WebAssembly component.
 
-Forty-two narrow authentication, repository, pull-request, issue, and Actions capabilities with fixed request shapes, bounded
-output projections, and SHA-pinned review/merge writes. There is deliberately no arbitrary
-`gh api` passthrough: a path-level escape hatch would collapse per-capability policy into
-"everything the credential can reach".
+The provider exposes 46 purpose-specific capabilities and a separate opt-in GraphQL read grant.
+Granting `gh.graphql.read` gives the recipient read access across the bound GitHub credential’s
+visibility, including data covered by other read capabilities. Organization and repository
+scope enforcement for agent-written documents is pending IDEA-0254.
 
 The component never sets `authorization`. The broker injects a destination-bound credential at the
 native HTTP boundary, where no guest can observe it.
@@ -36,9 +36,9 @@ denial, not an escalation.
 
 `--body-file -` and `gh workflow run --json` consume piped input. Proposal records only a
 marker; the authorized invocation reads at most 4 KiB of UTF-8 from stdin before any HTTP call.
-Nothing piped is a usage error rather than an empty comment. `gh api` accepts only four named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches/BRANCH`,
+Nothing piped is a usage error rather than an empty comment. The REST form of `gh api` accepts four named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches/BRANCH`,
 `repos/OWNER/REPO/commits/REF`). `gh api user` requires the separate `gh.user-self.read` grant;
-`gh api users/LOGIN` requires `gh.user.read`. No arbitrary route or API flag is accepted.
+`gh api users/LOGIN` requires `gh.user.read`. REST paths and flags are constrained by the selected route.
 
 Supported `gh pr list/view`, `gh issue list/view`, `gh repo view/list/read-file/read-dir` commands
 accept closed, comma-separated `--json FIELDS`; bare, unknown and repeated fields refuse as usage.
@@ -111,6 +111,31 @@ return bounded upstream JSON objects. Direct typed invocation retains JSON outpu
 write to stderr with a nonzero status. Filter stdout with the shell's
 `jq` builtin.
 
+## Agent-written GraphQL
+
+**Operator warning.** The opt-in, high-risk `gh.graphql.read` grant bypasses the provider’s
+per-feature read grants. GitHub credential visibility governs which objects and fields can be
+read, including across repositories and organizations. Provider-enforced read-only operation
+selection is available today. Semantic org/repo checks in Cedar await IDEA-0254.
+
+Bind the grant to a dedicated GitHub credential with the intended visibility. Allow one POST
+to the configured GitHub API host at `/graphql` and set response and output byte limits for
+the deployment. The broker authorizes the capability and applies its normal outbound request
+and credential controls. The provider parses the outgoing document and permits only a selected
+query. For documents with multiple named operations, pass `operationName`. A selected mutation,
+subscription, ambiguous selection, or syntax error fails before HTTP.
+
+```sh
+gh api graphql -f 'query=query($org:String!){ organization(login:$org){ login } }' -f org=octo
+echo '{"query":"{ viewer { login } }"}' | gh api graphql --input -
+```
+
+Use `-f/--raw-field` for strings and `-F/--field` for scalar values (integer, boolean, null,
+or string). Use a piped JSON body with `--input -` for arrays and objects. Direct typed calls
+accept `query`, optional `operationName`, and optional `variablesJson` containing a serialized JSON
+object. Each invocation makes one request of at most 64 KiB and returns the GitHub JSON envelope
+on success. Pass a cursor as a variable for the next page. Upstream GraphQL errors fail the call.
+
 ## Capabilities
 
 | Capability | Effect |
@@ -123,6 +148,7 @@ write to stderr with a nonzero status. Filter stdout with the shell's
 | `gh.cache.delete` | external-write |
 | `gh.actions.logs.read` | read-only |
 | `gh.auth.status` | read-only |
+| `gh.graphql.read` | read-only, high risk, credential-wide visibility |
 | `gh.content.read` | read-only |
 | `gh.content.write` | external-write |
 | `gh.pull-request.list` / `.read` / `.read-linked` / `.diff` / `.status` | read-only |
@@ -171,7 +197,7 @@ mutation, the provider reports the permission or GraphQL error and stops.
 `pr checks --required`, `pr merge --author-email`, `repo view --branch` and
 `repo read-file --output` remain unbuilt: their implementations would exceed the corresponding
 base grant. Required checks retain the existing GraphQL-only refusal. Batch 2 merge modes,
-new commands, local uploads and arbitrary API access remain unavailable as before.
+new commands, local uploads and arbitrary REST routes remain unavailable.
 
 ## Using it
 
@@ -251,7 +277,7 @@ kind. `gh auth status --active` (`-a`) is a no-op for the single broker-bound cr
 
 GraphQL requests use `POST` in `allowedMethods`. Fixed component-owned documents and typed
 variables constrain the requests because the HTTP grant authorizes POST for both queries and
-mutations. There are now forty-six production capabilities.
+mutations. There are now forty-seven production capabilities.
 
 For fine-grained PATs and GitHub App installations, grant repository permissions for the
 capabilities you enable (Read unless marked Write):
@@ -571,7 +597,7 @@ method.
 | `gh.cache.delete` | external-write | GET, DELETE | 31 | Actions: Write |
 
 The provider and isolated fixture use published Dekopon 0.106.0 dependencies.
-The SDK supports up to 64 capabilities; this provider exports 46.
+The SDK supports up to 64 capabilities; this provider exports 47.
 
 Batch 4b recorded four authenticated GETs against `dekopon-agents/gh-parity-scratch`
 with cassette `4308b585`: repository, empty workflow/cache lists and a missing workflow
