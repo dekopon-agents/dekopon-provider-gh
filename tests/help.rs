@@ -113,7 +113,7 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
             "missing {group}: {root}"
         );
     }
-    assert!(root.contains("no raw API passthrough"));
+    assert!(root.contains("no raw REST passthrough"));
     for route in [
         "user",
         "users/LOGIN",

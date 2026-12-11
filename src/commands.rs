@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ids;
 
-const API_HELP: &str = "gh api accepts only user, users/LOGIN, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw API passthrough";
+const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
 
 /// Runs one `gh …` argv the way the upstream tool would.
 ///
@@ -166,7 +166,13 @@ fn supported_tree() -> Command {
         .subcommand_required(true)
         .subcommand(
             Command::new("api")
-                .about("Read one of four finite GitHub REST routes")
+                .about("Read a finite REST route or run GraphQL queries and mutations with full credential permissions (operation and repo policy pending IDEA-0254)")
+                .arg(Arg::new("field").short('F').long("field").action(ArgAction::Append).value_name("KEY=VALUE").help("GraphQL field with type conversion"))
+                .arg(Arg::new("raw-field").short('f').long("raw-field").action(ArgAction::Append).value_name("KEY=VALUE").help("GraphQL string field"))
+                .arg(Arg::new("input").long("input").conflicts_with_all(["field","raw-field"]).value_name("-").help("Read piped GraphQL JSON"))
+                .arg(Arg::new("paginate").long("paginate").conflicts_with("input").action(ArgAction::SetTrue).help("Repeat the GraphQL operation with each endCursor"))
+                .arg(Arg::new("slurp").long("slurp").requires("paginate").action(ArgAction::SetTrue).help("Collect GraphQL pages into an array"))
+                .arg(Arg::new("silent").long("silent").action(ArgAction::SetTrue).help("Suppress response body"))
                 .arg(Arg::new("route").required(true).value_name("ROUTE")),
         )
         .subcommand(
@@ -592,7 +598,7 @@ fn dispatch(
         .subcommand()
         .expect("the tree requires a subcommand");
     if area == "api" {
-        return api_route(area_matches);
+        return api_route(area_matches, stdin_piped);
     }
     let (verb, matches) = area_matches
         .subcommand()
@@ -984,9 +990,22 @@ fn dispatch(
     Ok((capability, Value::Object(input)))
 }
 
-fn api_route(matches: &ArgMatches) -> Result<(&'static str, Value), ProviderError> {
+fn api_route(matches: &ArgMatches, piped: bool) -> Result<(&'static str, Value), ProviderError> {
     let route = matches.get_one::<String>("route").expect("required route");
     let route = route.strip_prefix('/').unwrap_or(route);
+    if route == "graphql" {
+        return Ok((
+            ids::GRAPHQL_EXECUTE,
+            crate::graphql_api::cli(matches, piped)?,
+        ));
+    }
+    for flag in ["raw-field", "field", "input", "paginate", "slurp", "silent"] {
+        if matches.value_source(flag) == Some(clap::parser::ValueSource::CommandLine) {
+            return Err(usage(format!(
+                "gh api --{flag}: not available in this environment (by policy)"
+            )));
+        }
+    }
     let parts: Vec<_> = route.splitn(5, '/').collect();
     let (id, input) = match parts.as_slice() {
         ["user"] => (ids::USER_SELF_READ, serde_json::json!({})),
@@ -1594,7 +1613,7 @@ mod tests {
         let (stdout, _, _) = rendered(&["--help"]);
         assert!(stdout.contains("Narrow GitHub operations"), "{stdout:?}");
         assert!(stdout.contains("<COMMAND>\n"), "{stdout:?}");
-        assert!(stdout.contains("no raw API passthrough"), "{stdout:?}");
+        assert!(stdout.contains("no raw REST passthrough"), "{stdout:?}");
         let (stdout, _, _) = rendered(&["pr", "view", "-h"]);
         assert!(
             stdout.contains("\nUsage: gh pr view [OPTIONS] --repo <OWNER/REPO> <NUMBER>\n"),

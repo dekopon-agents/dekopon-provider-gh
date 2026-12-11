@@ -1200,3 +1200,188 @@ async fn numeric_milestones_filter_search_results_by_number_without_title_qualif
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_cli_and_typed_calls_bind_the_read_selection_and_variables_to_one_post() {
+    let query = "query Read($org:String!,$n:Int!) { organization(login:$org){repositories(first:$n){totalCount}} } mutation Write { example }";
+    let words = [
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={query}"),
+        "-f",
+        "operationName=Read",
+        "-f",
+        "org=octo",
+        "-F",
+        "n=2",
+    ]
+    .map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &words, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected an opt-in GraphQL read proposal")
+    };
+    assert_eq!(capability.as_str(), "gh.graphql.execute");
+    let wire = json!({"query":query,"operationName":"Read","variables":{"org":"octo","n":2}});
+    let response = json!({"data":{"organization":{"repositories":{"totalCount":4}}}});
+    let step = exchange("/graphql", "POST", wire.clone(), response.clone());
+    let piped_words = ["api", "graphql", "--input", "-"].map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        input: piped,
+        capability: piped_grant,
+        ..
+    } = registry()
+        .await
+        .run_command("gh", &piped_words, true)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a piped proposal")
+    };
+    assert_eq!(piped_grant, capability);
+    assert_eq!(piped, json!({"_stdinGraphql":true}));
+    for (request, stdin) in [
+        (input, None),
+        (
+            json!({"query":query,"operationName":"Read","variablesJson":r#"{"n":2,"org":"octo"}"#}),
+            None,
+        ),
+        (piped, Some(wire.to_string().into_bytes())),
+    ] {
+        let (status, stderr, stdout) =
+            invoke_with_stdin(capability.as_str(), request, vec![step.clone()], stdin).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), response);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_rejects_invalid_transport_inputs_and_surfaces_github_errors() {
+    for body in [
+        json!({"query":"{ viewer { login } }","endpoint":"https://example.com/"}),
+        json!({"query":" ".repeat(65536)}),
+    ] {
+        for (request, stdin) in [
+            (body.clone(), None),
+            (
+                json!({"_stdinGraphql":true}),
+                Some(body.to_string().into_bytes()),
+            ),
+        ] {
+            let (status, stderr, stdout) =
+                invoke_with_stdin("gh.graphql.execute", request, vec![], stdin).await;
+            assert_ne!(status, 0, "unexpected success");
+            assert!(!stderr.is_empty());
+            assert!(stdout.is_empty());
+        }
+    }
+    let body = json!({"query":"{ viewer { login } }"});
+    let bad_response = json!({"data":{"viewer":null},"errors":[{"message":"denied"}]});
+    let (status, stderr, stdout) = invoke(
+        "gh.graphql.execute",
+        body.clone(),
+        vec![exchange("/graphql", "POST", body, bad_response.clone())],
+    )
+    .await;
+    assert_ne!(status, 0);
+    assert!(stderr.contains("GraphQL"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        bad_response
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_written_mutations_use_the_same_explicit_write_grant_with_nested_variables() {
+    let document = "query Read { viewer { login } } mutation Write($input:AddLabelsToLabelableInput!) { addLabelsToLabelable(input:$input) { clientMutationId } }";
+    let args = [
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={document}"),
+        "-f",
+        "operationName=Write",
+        "-f",
+        "input[labelableId]=TEST_PR",
+        "-f",
+        "input[labelIds][]=TEST_A",
+        "-f",
+        "input[labelIds][]=TEST_B",
+    ]
+    .map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &args, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a GraphQL execution proposal")
+    };
+    assert_eq!(capability.as_str(), "gh.graphql.execute");
+    let wire = json!({"query":document,"operationName":"Write","variables":{"input":{"labelableId":"TEST_PR","labelIds":["TEST_A","TEST_B"]}}});
+    let reply = json!({"data":{"addLabelsToLabelable":{"clientMutationId":null}}});
+    let step = exchange("/graphql", "POST", wire.clone(), reply.clone());
+    for (args, stdin) in [
+        (input, None),
+        (
+            json!({"query":document,"operationName":"Write","variablesJson":wire["variables"].to_string()}),
+            None,
+        ),
+        (
+            json!({"_stdinGraphql":true}),
+            Some(wire.to_string().into_bytes()),
+        ),
+    ] {
+        let (status, stderr, stdout) =
+            invoke_with_stdin(capability.as_str(), args, vec![step.clone()], stdin).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), reply);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_envelopes() {
+    let document = "query($endCursor:String) { viewer { repositories(first:2,after:$endCursor) { pageInfo { hasNextPage endCursor } } } }";
+    let args = ["api", "graphql", "-F", "query=@-", "--paginate", "--slurp"].map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &args, true)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a GraphQL execution proposal")
+    };
+    assert_eq!(capability.as_str(), "gh.graphql.execute");
+    let page = |more: bool| json!({"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":more,"endCursor":"cursor"}}}}});
+    let steps = vec![
+        exchange("/graphql", "POST", json!({"query":document}), page(true)),
+        exchange(
+            "/graphql",
+            "POST",
+            json!({"query":document,"variables":{"endCursor":"cursor"}}),
+            page(false),
+        ),
+    ];
+    let (status, stderr, stdout) = invoke_with_stdin(
+        capability.as_str(),
+        input,
+        steps,
+        Some(document.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!([page(true), page(false)])
+    );
+}

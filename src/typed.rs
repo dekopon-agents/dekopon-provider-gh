@@ -425,6 +425,46 @@ capability!(
     EffectKind::ReadOnly,
     RiskLevel::Low
 );
+pub struct GraphqlExecute;
+
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GraphqlExecuteInput(Value);
+
+impl JsonSchema for GraphqlExecuteInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "GraphqlExecuteInput".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        serde_json::from_value(crate::graphql_api::schema()).expect("valid GraphQL schema")
+    }
+}
+
+impl Capability for GraphqlExecute {
+    type Provider = Gh;
+    const NAME: &'static str = "graphql.execute";
+    const DESCRIPTION: &'static str = crate::graphql_api::DESCRIPTION;
+    const EFFECT: EffectKind = EffectKind::ExternalWrite;
+    const RISK: RiskLevel = RiskLevel::High;
+    type Input = GraphqlExecuteInput;
+    type Needs = (Settings<GhSettings>, Http);
+    type Error = ProviderError;
+
+    fn run(
+        input: Self::Input,
+        (settings, http): Self::Needs,
+        out: &mut Stdout,
+    ) -> Result<(), Self::Error> {
+        crate::graphql_api::execute(
+            input.0,
+            settings.into_inner().base(),
+            &mut |request| http.send(request),
+            out,
+        )
+    }
+}
+
 capability!(
     UserSelfRead,
     UserSelfReadInput,
@@ -583,6 +623,7 @@ pub(crate) fn proposal(id: &str, input: Value) -> Proposal<Gh> {
         "gh.branch.read" => Proposal::to::<BranchRead>(BranchReadInput(input)),
         "gh.commit.read" => Proposal::to::<CommitRead>(CommitReadInput(input)),
         "gh.user.read" => Proposal::to::<UserRead>(UserReadInput(input)),
+        crate::ids::GRAPHQL_EXECUTE => Proposal::to::<GraphqlExecute>(GraphqlExecuteInput(input)),
         crate::ids::USER_SELF_READ => Proposal::to::<UserSelfRead>(UserSelfReadInput(input)),
         "gh.issue.read" => Proposal::to::<IssueRead>(IssueReadInput(input)),
         "gh.issue.list" => Proposal::to::<IssueList>(IssueListInput(input)),

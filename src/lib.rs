@@ -45,6 +45,7 @@ mod diff;
 mod enqueue;
 pub mod error;
 pub mod graphql;
+mod graphql_api;
 mod issue_comments;
 mod issues;
 mod list_filters;
@@ -187,6 +188,7 @@ pub(crate) mod ids {
     pub(crate) const BRANCH_READ: &str = "gh.branch.read";
     pub(crate) const COMMIT_READ: &str = "gh.commit.read";
     pub(crate) const USER_READ: &str = "gh.user.read";
+    pub(crate) const GRAPHQL_EXECUTE: &str = "gh.graphql.execute";
     pub(crate) const USER_SELF_READ: &str = "gh.user-self.read";
     pub(crate) const ISSUE_READ: &str = "gh.issue.read";
     pub(crate) const ISSUE_LIST: &str = "gh.issue.list";
@@ -249,6 +251,7 @@ impl Provider for Gh {
         typed::PinUpdate,
         typed::PinMerge,
         typed::UserRead,
+        typed::GraphqlExecute,
         typed::UserSelfRead,
         typed::AuthStatus,
     );
@@ -625,6 +628,12 @@ fn capabilities() -> Vec<ProviderCapability> {
                 }),
                 &["number", "mergeMethod"],
             ),
+        ),
+        write(
+            ids::GRAPHQL_EXECUTE,
+            graphql_api::DESCRIPTION,
+            RiskLevel::High,
+            graphql_api::schema(),
         ),
         read(
             ids::USER_SELF_READ,
@@ -1888,7 +1897,7 @@ mod tests {
     fn manifest_covers_the_full_designed_surface() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
         assert_eq!(manifest.id.as_str(), "gh");
-        assert_eq!(manifest.capabilities.len(), 46);
+        assert_eq!(manifest.capabilities.len(), 47);
 
         let external_writes = manifest
             .capabilities
@@ -1919,6 +1928,7 @@ mod tests {
                 "gh.pull-request.enqueue",
                 "gh.pin.update",
                 "gh.pin.merge",
+                "gh.graphql.execute",
             ]
         );
 
@@ -1957,6 +1967,7 @@ mod tests {
                 "gh.pull-request.enqueue",
                 "gh.pin.update",
                 "gh.pin.merge",
+                "gh.graphql.execute",
             ]
         );
     }
@@ -2051,7 +2062,7 @@ mod tests {
     #[test]
     fn no_capability_schema_names_an_origin() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
-        assert_eq!(manifest.capabilities.len(), 46);
+        assert_eq!(manifest.capabilities.len(), 47);
         for capability in &manifest.capabilities {
             let properties = capability.input_schema["properties"]
                 .as_object()
