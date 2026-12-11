@@ -78,7 +78,7 @@ pub(crate) fn fetch_pull(
     repo: &str,
     number: u32,
 ) -> Result<RawPull, ProviderError> {
-    fetch_pull_with_raw(send, base, owner, repo, number).map(|(pull, _)| pull)
+    fetch_pull_with_raw(send, base, owner, repo, number).map(|(pull, _, _)| pull)
 }
 
 fn fetch_pull_with_raw(
@@ -87,7 +87,7 @@ fn fetch_pull_with_raw(
     owner: &str,
     repo: &str,
     number: u32,
-) -> Result<(RawPull, Value), ProviderError> {
+) -> Result<(RawPull, Value, bool), ProviderError> {
     let uri = url(
         base,
         &format!(
@@ -100,7 +100,19 @@ fn fetch_pull_with_raw(
     let raw = decode::<Value>(&response.body)?;
     let pull = serde_json::from_value::<RawPull>(raw.clone()).map_err(|_| invalid_response())?;
     pull.validate(number)?;
-    Ok((pull, raw))
+    let classic = crate::header_values(&response, "x-github-enterprise-version").any(|value| {
+        std::str::from_utf8(value)
+            .ok()
+            .and_then(|v| {
+                let mut parts = v.split('.');
+                Some((
+                    parts.next()?.parse::<u32>().ok()?,
+                    parts.next()?.parse::<u32>().ok()?,
+                ))
+            })
+            .is_some_and(|version| version < (3, 17))
+    });
+    Ok((pull, raw, classic))
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +136,23 @@ pub(crate) fn read(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Value, ProviderError> {
+    read_view(input, base, send, false)
+}
+
+pub(crate) fn read_linked(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Value, ProviderError> {
+    read_view(input, base, send, true)
+}
+
+fn read_view(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    linked: bool,
+) -> Result<Value, ProviderError> {
     let mut input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
     if input.comments && input.cli.is_none() {
         input.cli = Some(String::new());
@@ -131,9 +160,13 @@ pub(crate) fn read(
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     validate_number(input.number)?;
-    let (pull, raw) = fetch_pull_with_raw(send, base, &input.owner, &input.repo, input.number)?;
+    if crate::pr_view::needs_linked(input.cli.as_deref().unwrap_or("")) != linked {
+        return Err(invalid_input());
+    }
+    let (pull, raw, classic) =
+        fetch_pull_with_raw(send, base, &input.owner, &input.repo, input.number)?;
     if let Some(fields) = input.cli.as_deref() {
-        let mut projected = cli_pull(&pull, &raw, fields)?;
+        let mut projected = cli_pull(&pull, &raw, "")?;
         let path = format!(
             "/repos/{}/{}/",
             percent_encode(&input.owner),
@@ -157,29 +190,22 @@ pub(crate) fn read(
                 canonical.as_deref()
             )?);
         }
-        if fields
-            .split(',')
-            .any(|field| matches!(field, "reviews" | "latestReviews"))
-        {
-            let reviews = crate::view_items(send, base, &format!("{path}pulls/{}/reviews?per_page=100", input.number), &["state"])?
-                .into_iter().map(|review| json!({"author": review["user"]["login"].as_str().map(|login| json!({"login": login})), "body": review["body"], "state": review["state"], "submittedAt": review["submitted_at"]})).collect::<Vec<_>>();
-            if fields.split(',').any(|field| field == "latestReviews") {
-                let mut latest = std::collections::BTreeMap::new();
-                for review in &reviews {
-                    if let Some(login) = review["author"]["login"].as_str() {
-                        let previous = latest
-                            .entry(login.to_owned())
-                            .or_insert_with(|| review.clone());
-                        if review["submittedAt"].as_str() > previous["submittedAt"].as_str() {
-                            *previous = review.clone();
-                        }
-                    }
-                }
-                projected["latestReviews"] = json!(latest.into_values().collect::<Vec<_>>());
-            }
-            projected["reviews"] = json!(reviews);
+        if !fields.is_empty() {
+            crate::pr_view::expand(
+                &mut projected,
+                fields,
+                &raw,
+                crate::pr_view::Target {
+                    owner: &input.owner,
+                    repo: &input.repo,
+                    number: input.number,
+                    classic,
+                },
+                base,
+                send,
+            )?;
         }
-        if input.comments || fields.split(',').any(|field| field == "comments") {
+        if input.comments && fields.is_empty() {
             projected["comments"] = json!(crate::view_items(send, base, &format!("{path}issues/{}/comments?per_page=100", input.number), &["created_at"])?
                 .into_iter().map(|comment| json!({"author": comment["user"]["login"].as_str().map(|login| json!({"login": login})), "body": comment["body"], "createdAt": comment["created_at"]})).collect::<Vec<_>>());
         }
@@ -231,14 +257,23 @@ fn file_items(
         {
             return Err(invalid_response());
         }
-        files.extend(items.into_iter().map(|mut file| {
-            json!({
+        for mut file in items {
+            let change_type = match file["status"].as_str() {
+                Some("added") => "ADDED",
+                Some("removed") => "DELETED",
+                Some("renamed") => "RENAMED",
+                Some("copied") => "COPIED",
+                Some("modified") => "MODIFIED",
+                Some("changed") => "CHANGED",
+                _ => return Err(invalid_response()),
+            };
+            files.push(json!({
                 "path": file["filename"].take(),
-                "status": file["status"].take(),
+                "changeType": change_type,
                 "additions": file["additions"].take(),
                 "deletions": file["deletions"].take(),
-            })
-        }));
+            }));
+        }
         match next_file_page(&response, &original, canonical, page)? {
             Some(next) => uri = next,
             None => return Ok(files),
@@ -890,17 +925,10 @@ mod tests {
                 ),
             ),
             (
-                format!("{path}/pulls/7/reviews?per_page=100"),
+                "https://api.github.com/graphql".to_string(),
                 json_response(
                     200,
-                    &json!([{"state":"APPROVED","user":{"login":"dev"},"submitted_at":"2026-01-01T00:00:00Z"},{"state":"COMMENTED","user":{"login":"dev"},"submitted_at":"2026-01-02T00:00:00Z"}]),
-                ),
-            ),
-            (
-                format!("{path}/issues/7/comments?per_page=100"),
-                json_response(
-                    200,
-                    &json!([{"user":{"login":"reviewer"},"body":"ship","created_at":"2026-01-03T00:00:00Z"}]),
+                    &json!({"data":{"repository":{"pullRequest":{"number":7,"headRefOid":"a".repeat(40),"comments":{"nodes":[{"author":{"login":"reviewer"}}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED"},{"state":"COMMENTED"}],"pageInfo":{"hasNextPage":false}},"latestReviews":{"nodes":[{"state":"COMMENTED"}]}}}}}),
                 ),
             ),
         ];
@@ -912,7 +940,7 @@ mod tests {
                 .map(|(index, (uri, reply))| {
                     let uri = uri.clone();
                     let seen = Rc::clone(&seen);
-                    let reply = if failing && index == 3 {
+                    let reply = if failing && index == 2 {
                         json_response(502, &json!({}))
                     } else {
                         reply.clone()
@@ -920,7 +948,7 @@ mod tests {
                     step(
                         move |request| {
                             assert_eq!(request.uri, uri);
-                            assert_eq!(request.method, "GET");
+                            assert_eq!(request.method, if index == 2 { "POST" } else { "GET" });
                             seen.set(seen.get() + 1);
                         },
                         reply,
@@ -932,7 +960,7 @@ mod tests {
                 json!({"owner":"octo","repo":"hello","number":7,"_cli":"files,reviews,latestReviews,comments"}),
                 scripted(steps),
             );
-            assert_eq!(seen.get(), 4);
+            assert_eq!(seen.get(), 3);
             if failing {
                 assert_eq!(
                     result

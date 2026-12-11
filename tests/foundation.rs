@@ -993,7 +993,7 @@ fn invalid_json_selections_return_exact_command_fields_without_http_or_proposals
         ),
         (
             "view",
-            "assignees,author,baseRefName,baseRefOid,body,closedAt,createdAt,headRefName,headRefOid,isDraft,labels,mergedAt,number,state,title,updatedAt,url,files,reviews,latestReviews,comments",
+            "assignees,author,baseRefName,baseRefOid,body,closedAt,createdAt,headRefName,headRefOid,isDraft,labels,mergedAt,number,state,title,updatedAt,url,files,reviews,latestReviews,comments,additions,autoMergeRequest,changedFiles,closed,closingIssuesReferences,commits,deletions,fullDatabaseId,headRepository,headRepositoryOwner,id,isCrossRepository,maintainerCanModify,mergeCommit,mergeStateStatus,mergeable,mergedBy,milestone,potentialMergeCommit,projectCards,projectItems,reactionGroups,reviewDecision,reviewRequests,statusCheckRollup",
             "number,title,files",
             "gh.pull-request.read",
             "title",

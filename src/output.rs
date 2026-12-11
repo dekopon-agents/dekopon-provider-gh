@@ -43,11 +43,19 @@ pub(crate) fn fields(area: &str, verb: &str) -> Option<String> {
     };
     let mut result = common.to_owned();
     match (area, verb) {
-        ("pr", "view") => result.push_str(",files,reviews,latestReviews,comments"),
+        ("pr", "view") => result.push_str(",files,reviews,latestReviews,comments,additions,autoMergeRequest,changedFiles,closed,closingIssuesReferences,commits,deletions,fullDatabaseId,headRepository,headRepositoryOwner,id,isCrossRepository,maintainerCanModify,mergeCommit,mergeStateStatus,mergeable,mergedBy,milestone,potentialMergeCommit,projectCards,projectItems,reactionGroups,reviewDecision,reviewRequests,statusCheckRollup"),
         ("issue", "view") => result.push_str(",comments"),
         _ => {}
     }
     Some(result)
+}
+
+pub(crate) fn selection_limit(id: &str) -> usize {
+    if matches!(id, crate::ids::PR_READ | crate::ids::PR_LINKED) {
+        1024
+    } else {
+        512
+    }
 }
 
 pub(crate) fn validate_selection(
@@ -74,7 +82,7 @@ pub(crate) fn validate_selection(
         ("gh.repo.list", None) => ("repo", "list"),
         ("gh.content.read", Some("read-file")) => ("repo", "read-file"),
         ("gh.content.read", Some("read-dir")) => ("repo", "read-dir"),
-        ("gh.pull-request.read", None) => ("pr", "view"),
+        ("gh.pull-request.read" | "gh.pull-request.read-linked", None) => ("pr", "view"),
         ("gh.pull-request.status", None) => ("pr", "checks"),
         ("gh.pull-request.list", None) => ("pr", "list"),
         ("gh.issue.read", None) => ("issue", "view"),
@@ -87,7 +95,9 @@ pub(crate) fn validate_selection(
         _ => return Err(crate::invalid_input()),
     };
     let allowed = fields(area, verb).expect("CLI fields exist");
-    if selection.len() > 512
+    if (id == crate::ids::PR_READ && crate::pr_view::needs_linked(selection))
+        || (id == crate::ids::PR_LINKED && !crate::pr_view::needs_linked(selection))
+        || selection.len() > selection_limit(id)
         || (!selection.is_empty() && {
             let mut seen = std::collections::HashSet::new();
             selection

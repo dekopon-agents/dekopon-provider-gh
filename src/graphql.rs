@@ -22,10 +22,10 @@ struct RepositoryData {
 }
 
 #[derive(Deserialize)]
-struct Envelope {
-    data: Option<serde_json::Value>,
+pub(crate) struct Envelope {
+    pub(crate) data: Option<serde_json::Value>,
     #[serde(default)]
-    errors: Vec<serde_json::Value>,
+    pub(crate) errors: Vec<serde_json::Value>,
 }
 
 pub fn repository_node(
@@ -62,26 +62,40 @@ pub fn repository_node(
 }
 
 pub(crate) fn execute<V: Serialize, T: serde::de::DeserializeOwned>(
-    document: &'static str,
+    document: &str,
     variables: &V,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<T, ProviderError> {
+    serde_json::from_value(request(document, variables, base, send)?.complete()?)
+        .map_err(|_| crate::invalid_response())
+}
+
+pub(crate) fn request<V: Serialize>(
+    document: &str,
+    variables: &V,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Envelope, ProviderError> {
     let body = json!({"query":document,"variables":variables});
     let request = crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
     let response = send(request).map_err(|_| crate::http_failed())?;
     if response.status != 200 {
         return Err(crate::status_error(&response));
     }
-    let envelope: Envelope = crate::decode(&response.body)?;
-    if !envelope.errors.is_empty() {
-        return Err(ProviderError::new(
-            "graphql-error",
-            "GitHub GraphQL reported an error",
-        ));
+    crate::decode(&response.body)
+}
+
+impl Envelope {
+    pub(crate) fn complete(self) -> Result<serde_json::Value, ProviderError> {
+        if !self.errors.is_empty() {
+            return Err(ProviderError::new(
+                "graphql-error",
+                "GitHub GraphQL reported an error",
+            ));
+        }
+        self.data.ok_or_else(crate::invalid_response)
     }
-    serde_json::from_value(envelope.data.ok_or_else(crate::invalid_response)?)
-        .map_err(|_| crate::invalid_response())
 }
 
 #[cfg(test)]

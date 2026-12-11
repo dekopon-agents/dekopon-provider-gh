@@ -45,8 +45,8 @@ macro_rules! capability {
                     .find(|c| c.id.as_str() == $id)
                     .expect("declared gh capability")
                     .input_schema;
-                if matches!($id, "gh.auth.status" | "gh.pull-request.list" | "gh.pull-request.read" | "gh.issue.list" | "gh.issue.read" | "gh.repo.read" | "gh.repo.list" | "gh.content.read" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits" | "gh.pull-request.status") {
-                    schema["properties"]["_cliOutput"] = serde_json::json!({"type": "string", "maxLength": 512});
+                if matches!($id, "gh.auth.status" | "gh.pull-request.list" | "gh.pull-request.read" | "gh.pull-request.read-linked" | "gh.issue.list" | "gh.issue.read" | "gh.repo.read" | "gh.repo.list" | "gh.content.read" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits" | "gh.pull-request.status") {
+                    schema["properties"]["_cliOutput"] = serde_json::json!({"type": "string", "maxLength": crate::output::selection_limit($id)});
                     if matches!($id, "gh.pull-request.list" | "gh.issue.list" | "gh.repo.list" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits") {
                         schema["properties"]["_cliLimit"] = serde_json::json!({"type": "integer", "minimum": 1, "maximum": 100});
                     }
@@ -252,6 +252,16 @@ capability!(
     "pull-request.list",
     "Lists pull requests with optional state and author filters",
     crate::pulls::list,
+    EffectKind::ReadOnly,
+    RiskLevel::Low
+);
+capability!(
+    PrLinked,
+    PrLinkedInput,
+    "gh.pull-request.read-linked",
+    "pull-request.read-linked",
+    "Reads selected fields of a pull request including linked issues, projects, commits or checks",
+    crate::pulls::read_linked,
     EffectKind::ReadOnly,
     RiskLevel::Low
 );
@@ -552,6 +562,7 @@ pub(crate) fn proposal(id: &str, input: Value) -> Proposal<Gh> {
         "gh.content.read" => Proposal::to::<ContentRead>(ContentReadInput(input)),
         crate::ids::CONTENT_WRITE => Proposal::to::<ContentWrite>(ContentWriteInput(input)),
         "gh.pull-request.list" => Proposal::to::<PrList>(PrListInput(input)),
+        "gh.pull-request.read-linked" => Proposal::to::<PrLinked>(PrLinkedInput(input)),
         "gh.pull-request.read" => Proposal::to::<PrRead>(PrReadInput(input)),
         "gh.pull-request.diff" => Proposal::to::<PrDiff>(PrDiffInput(input)),
         "gh.pull-request.status" => Proposal::to::<PrStatus>(PrStatusInput(input)),

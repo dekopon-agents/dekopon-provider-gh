@@ -630,7 +630,14 @@ fn dispatch(
                 input.insert("comments".into(), json!(true));
             }
             insert_repo_and_number(&mut input, matches)?;
-            ids::PR_READ
+            if matches
+                .get_one::<String>("json")
+                .is_some_and(|fields| crate::pr_view::needs_linked(fields))
+            {
+                ids::PR_LINKED
+            } else {
+                ids::PR_READ
+            }
         }
         ("pr", "diff") => {
             if matches.get_flag("patch") && matches.get_flag("name-only") {

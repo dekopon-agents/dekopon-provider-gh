@@ -36,7 +36,7 @@ async fn run(case: Case) -> Result<(), Box<dyn std::error::Error>> {
     let expected = match case {
         Case::Complete | Case::Requests => 4,
         Case::Cap => 31,
-        Case::Budget => 32,
+        Case::Budget => 31,
         Case::Origin | Case::Path | Case::Oversized | Case::ForeignId => 3,
     };
     let page_path = match case {
@@ -73,9 +73,6 @@ async fn run(case: Case) -> Result<(), Box<dyn std::error::Error>> {
             let expected_path = match index {
                 0 => "/gh/repos/octo/hello/pulls/7".to_owned(),
                 1 => FILES.to_owned(),
-                31 if matches!(case, Case::Budget) => {
-                    "/gh/repos/octo/hello/pulls/7/reviews?per_page=100".to_owned()
-                }
                 _ => format!("{page_path}&page={index}"),
             };
             assert_eq!(path, expected_path);
@@ -99,8 +96,6 @@ async fn run(case: Case) -> Result<(), Box<dyn std::error::Error>> {
                 .push(format!("{response_origin}{path}"));
             let body = if index == 0 {
                 json!({"number":7,"title":"Ship","state":"open","head":{"ref":"topic","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40),"repo":{"id":1403954647}},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}).to_string()
-            } else if index == 31 && matches!(case, Case::Budget) {
-                "[]".to_owned()
             } else if matches!(case, Case::Oversized) && index == 2 {
                 " ".repeat(1024 * 1024 + 1)
             } else {
@@ -177,9 +172,11 @@ async fn run(case: Case) -> Result<(), Box<dyn std::error::Error>> {
             timeout_ms: 30000,
             http: Some(HttpConstraints {
                 allowed_hosts: vec![authority],
-                allowed_methods: vec!["GET".to_owned()],
+                allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
                 max_requests: if matches!(case, Case::Requests) {
                     3
+                } else if matches!(case, Case::Budget) {
+                    31
                 } else {
                     32
                 },
@@ -232,7 +229,7 @@ async fn run(case: Case) -> Result<(), Box<dyn std::error::Error>> {
             for (index, file) in files.iter().enumerate() {
                 assert_eq!(
                     *file,
-                    json!({"path":format!("{}/{}", index / 100 + 1, index % 100),"status":"modified","additions":1,"deletions":0})
+                    json!({"path":format!("{}/{}", index / 100 + 1, index % 100),"changeType":"MODIFIED","additions":1,"deletions":0})
                 );
             }
         }
@@ -310,7 +307,6 @@ async fn run(case: Case) -> Result<(), Box<dyn std::error::Error>> {
             let path = match index {
                 0 => "/gh/repos/octo/hello/pulls/7".to_owned(),
                 1 => FILES.to_owned(),
-                31 => "/gh/repos/octo/hello/pulls/7/reviews?per_page=100".to_owned(),
                 _ => format!("{page_path}&page={index}"),
             };
             format!("{origin}{path}")
