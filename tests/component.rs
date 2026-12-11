@@ -13,7 +13,7 @@ fn component() -> std::path::PathBuf {
 #[test]
 fn manifest_keeps_read_and_write_grants_independent() {
     let manifest = provider::manifest::<Gh>().expect("closed manifest");
-    assert_eq!(manifest.capabilities.len(), 45);
+    assert_eq!(manifest.capabilities.len(), 46);
     assert!(
         manifest
             .capabilities
@@ -929,7 +929,7 @@ fn component_pr_view_full_fields_keep_denial_separate_from_success()
         "-R",
         "octo/hello",
         "--json",
-        "assignees,author,baseRefName,baseRefOid,body,closedAt,createdAt,headRefName,headRefOid,isDraft,labels,mergedAt,number,state,title,updatedAt,url",
+        "assignees,baseRefName,baseRefOid,body,closedAt,createdAt,headRefName,headRefOid,isDraft,labels,mergedAt,number,state,title,updatedAt,url,fullDatabaseId,reviewRequests",
     ];
     let CommandRunOutcome::Proposed {
         capability, input, ..
@@ -942,7 +942,7 @@ fn component_pr_view_full_fields_keep_denial_separate_from_success()
         Err(HarnessError::Invocation(failure)) => assert!(failure.http_calls.is_empty()),
         other => panic!("denial must send zero HTTP: {other:?}"),
     }
-    let reply = json!({"number":7,"title":"Ship","state":"closed","merged":true,"draft":false,"body":null,"user":{"login":"octo"},"assignees":[{"login":"dev"}],"labels":[{"name":"ready"}],"head":{"ref":"topic","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","closed_at":"2026-01-02T00:00:00Z","merged_at":"2026-01-02T00:00:00Z","html_url":"https://github.com/octo/hello/pull/7"});
+    let reply = json!({"number":7,"id":4741229268_u64,"requested_teams":[],"requested_reviewers":[{"type":"User","login":"dev"}],"title":"Ship","state":"closed","merged":true,"draft":false,"body":null,"user":{"login":"octo"},"assignees":[],"labels":[],"head":{"ref":"topic","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","closed_at":"2026-01-02T00:00:00Z","merged_at":"2026-01-02T00:00:00Z","html_url":"https://github.com/octo/hello/pull/7"});
     let output = scripted_component_get(
         Response {
             status: 200,
@@ -956,7 +956,7 @@ fn component_pr_view_full_fields_keep_denial_separate_from_success()
     assert_eq!(output.status, 0, "{}", output.stderr);
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout)?,
-        json!({"assignees":[{"login":"dev"}],"author":{"login":"octo"},"baseRefName":"main","baseRefOid":"b".repeat(40),"body":null,"closedAt":"2026-01-02T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","headRefName":"topic","headRefOid":"a".repeat(40),"isDraft":false,"labels":[{"name":"ready"}],"mergedAt":"2026-01-02T00:00:00Z","number":7,"state":"MERGED","title":"Ship","updatedAt":"2026-01-02T00:00:00Z","url":"https://github.com/octo/hello/pull/7"})
+        json!({"fullDatabaseId":"4741229268","reviewRequests":[{"__typename":"User","login":"dev"}],"assignees":[],"baseRefName":"main","baseRefOid":"b".repeat(40),"body":"","closedAt":"2026-01-02T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","headRefName":"topic","headRefOid":"a".repeat(40),"isDraft":false,"labels":[],"mergedAt":"2026-01-02T00:00:00Z","number":7,"state":"MERGED","title":"Ship","updatedAt":"2026-01-02T00:00:00Z","url":"https://github.com/octo/hello/pull/7"})
     );
     Ok(())
 }
@@ -1776,4 +1776,37 @@ fn forbidden_without_permission_headers_stays_generic() -> Result<(), Box<dyn st
         "credential is not permitted to make this call\n"
     );
     Ok(())
+}
+
+#[test]
+fn linked_fields_require_a_distinct_grant_even_in_a_mixed_selection() {
+    for field in [
+        "commits",
+        "closingIssuesReferences",
+        "projectCards",
+        "projectItems",
+        "statusCheckRollup",
+    ] {
+        let selection = format!("number,{field}");
+        let args = ["pr", "view", "7", "-R", "octo/hello", "--json", &selection].map(str::to_owned);
+        let CommandRunOutcome::Proposed {
+            capability, input, ..
+        } = provider::command::<Gh>(&args, false)
+        else {
+            panic!("valid selection")
+        };
+        assert_eq!(capability.as_str(), "gh.pull-request.read-linked");
+        match Harness::<Gh>::get(component()).call(capability.as_str(), input.clone()) {
+            Err(HarnessError::Invocation(failure)) => assert!(failure.http_calls.is_empty()),
+            other => panic!("ungranted linked read: {other:?}"),
+        }
+        let native = Native::<Gh>::new();
+        assert_ne!(
+            native
+                .call("gh.pull-request.read", &input.to_string())
+                .status,
+            0
+        );
+        assert!(native.requests().is_empty());
+    }
 }

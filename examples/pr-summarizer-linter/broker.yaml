@@ -74,7 +74,7 @@ capabilities:
           timeoutMs: 10000
           http:
             allowedHosts: [api.github.com]
-            allowedMethods: [GET]
+            allowedMethods: [GET, POST]
             maxRequests: 2
             maxRequestBytes: 16384
             maxResponseBytes: 262144

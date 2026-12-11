@@ -115,6 +115,12 @@ unless { context.request.url.path like "/repos/my-org/*" };
 `gh.actions.logs.read`, whose storage download is not a `/repos/` request; the token's scope
 bounds those two. The check sees what the provider sends, not what GitHub does with it.
 
+The example grants PR-local `pr view --json` fields. A query for linked issues, projects,
+commits or check details needs the optional `gh.pull-request.read-linked` capability.
+To enable it, add it to the catalog and Cedar allow-list and bind its own GET/POST
+constraint set to a repository-scoped credential. See the provider README for the
+fields and the authority of mixed selections.
+
 Classic PAT and GitHub App setup, plus the credential error messages, are
 covered in the [provider authentication guide](../../README.md#credentials-and-authentication-status).
 `gh auth status --json limit,remaining,reset` uses the separate read-only `gh.auth.status` capability. This reviewer

@@ -51,6 +51,7 @@ mod list_filters;
 mod logs;
 mod output;
 mod pins;
+mod pr_view;
 mod pulls;
 mod qualifiers;
 mod repos;
@@ -165,6 +166,7 @@ pub(crate) mod ids {
     pub(crate) const CONTENT_WRITE: &str = "gh.content.write";
     pub(crate) const CONTENT_READ: &str = "gh.content.read";
     pub(crate) const PR_LIST: &str = "gh.pull-request.list";
+    pub(crate) const PR_LINKED: &str = "gh.pull-request.read-linked";
     pub(crate) const PR_READ: &str = "gh.pull-request.read";
     pub(crate) const PR_DIFF: &str = "gh.pull-request.diff";
     pub(crate) const PR_STATUS: &str = "gh.pull-request.status";
@@ -221,6 +223,7 @@ impl Provider for Gh {
         typed::ContentWrite,
         typed::PrList,
         typed::PrRead,
+        typed::PrLinked,
         typed::PrApprove,
         typed::PrComment,
         typed::PrRequestChanges,
@@ -294,6 +297,7 @@ where
         ids::CONTENT_READ => content::read(input, base, send),
         ids::CONTENT_WRITE => content_write::write(input, base, send),
         ids::PR_LIST => pulls::list(input, base, send),
+        ids::PR_LINKED => pulls::read_linked(input, base, send),
         ids::PR_READ => pulls::read(input, base, send),
         ids::PR_DIFF => pulls::diff(input, base, send),
         ids::PR_STATUS => pulls::status(input, base, send),
@@ -461,6 +465,11 @@ fn capabilities() -> Vec<ProviderCapability> {
                 }),
                 &[],
             ),
+        ),
+        read(
+            ids::PR_LINKED,
+            <typed::PrLinked as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            repo_schema(json!({"number": number_property()}), &["number"]),
         ),
         read(
             ids::PR_READ,
@@ -697,7 +706,7 @@ fn capabilities() -> Vec<ProviderCapability> {
         }
         let properties = &mut capability.input_schema["properties"];
         match capability.id.as_str() {
-            ids::PR_READ | ids::ISSUE_READ => {
+            ids::PR_READ | ids::PR_LINKED | ids::ISSUE_READ => {
                 properties["comments"] = json!({"type":"boolean"});
             }
             ids::PR_DIFF => {
@@ -1879,7 +1888,7 @@ mod tests {
     fn manifest_covers_the_full_designed_surface() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
         assert_eq!(manifest.id.as_str(), "gh");
-        assert_eq!(manifest.capabilities.len(), 45);
+        assert_eq!(manifest.capabilities.len(), 46);
 
         let external_writes = manifest
             .capabilities
@@ -2042,7 +2051,7 @@ mod tests {
     #[test]
     fn no_capability_schema_names_an_origin() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
-        assert_eq!(manifest.capabilities.len(), 45);
+        assert_eq!(manifest.capabilities.len(), 46);
         for capability in &manifest.capabilities {
             let properties = capability.input_schema["properties"]
                 .as_object()

@@ -69,7 +69,25 @@ It needs one metadata GET plus up to 30 file GETs under the same grant. Each res
 uses the grant's per-response byte limit; a failed page emits no partial JSON.
 Next links must retain the origin, base prefix, pull number and `per_page=100`;
 paths may use the requested owner/repository or `/repositories/ID` with the ID from
-the metadata response’s `base.repo.id`. Only the consecutive `page` changes. Reviews and comments retain their existing one-page bounds.
+the metadata response’s `base.repo.id`. Only the consecutive `page` changes. JSON reviews, comments, linked closing issues, project items and check contexts follow GitHub cursors up to 30 pages per connection and the grant’s request budget. An incomplete read fails before JSON output.
+All 46 fields of upstream gh v2.107.0 are accepted for numbered `pr view --json`.
+Counts, merge state and single pending user or team requests use the pull-detail GET.
+When there are multiple requests, one GraphQL read preserves GitHub’s reviewer order.
+Profiles, reviews, comments and other PR-local fields can also require a POST to
+`/graphql` under `gh.pull-request.read`. File entries use gh’s `changeType` spelling.
+The provider retains its documented 3,000-file listing and text byte limits.
+
+Selecting `commits`, `closingIssuesReferences`, `projectCards`, `projectItems` or
+`statusCheckRollup` proposes `gh.pull-request.read-linked` for the entire selection.
+Granting it authorizes PR metadata together with linked issue identities, project status,
+commit messages and author emails, and check details. Operators can grant it independently
+of `gh.pull-request.read` and `gh.pull-request.status`. It needs the GitHub credential
+for the base repo, GET for pull detail and files, and POST for fixed read-only GraphQL
+selections. Scope the credential to the intended repositories. A REST path fence cannot
+inspect GraphQL variables. Project items require project read access for complete results.
+Like gh, a known unsupported Projects field or GitHub project-scope refusal yields an
+empty project-item list. Broker denials and other errors propagate to the caller.
+
 A text field cut at its byte bound ends, in JSON and text alike, with the line
 `[dekopon: truncated to N bytes of M]`.
 Upstream commands and flags classified as Backburner or Excluded refuse before HTTP with
@@ -107,7 +125,7 @@ write to stderr with a nonzero status. Filter stdout with the shell's
 | `gh.auth.status` | read-only |
 | `gh.content.read` | read-only |
 | `gh.content.write` | external-write |
-| `gh.pull-request.list` / `.read` / `.diff` / `.status` | read-only |
+| `gh.pull-request.list` / `.read` / `.read-linked` / `.diff` / `.status` | read-only |
 | `gh.pull-request.approve` | external-write (GraphQL) |
 | `gh.pull-request.comment` / `.request-changes` / `.merge` | external-write |
 | `gh.repo.read` / `gh.repo.list` / `gh.branch.read` / `gh.commit.read` / `gh.user.read` / `gh.user-self.read` | read-only |
@@ -233,7 +251,7 @@ kind. `gh auth status --active` (`-a`) is a no-op for the single broker-bound cr
 
 GraphQL requests use `POST` in `allowedMethods`. Fixed component-owned documents and typed
 variables constrain the requests because the HTTP grant authorizes POST for both queries and
-mutations. There are now forty-five production capabilities.
+mutations. There are now forty-six production capabilities.
 
 For fine-grained PATs and GitHub App installations, grant repository permissions for the
 capabilities you enable (Read unless marked Write):
@@ -345,7 +363,7 @@ published Cargo feature. CI applies the root deny policy to both Cargo lockfiles
 gh=https://api.github.com` and `baseUrl: http://127.0.0.1:<port>/gh`, the port you pass to
 `--listen`; `tests/cassette.rs` replays them through the `baseUrl` setting. The recorder saves
 `authorization` as `[redacted]`. `tests/cassettes/have-flags.json` maps the batch 1 exchanges to
-production-capability replays; setup-only recordings are excluded. The batch used 46 authenticated
+production-capability replays; setup-only recordings are excluded. The PR view fixture additionally compares all 46 JSON exports from gh v2.107.0 on provider PR #14 with a replay of its pull detail, files and GraphQL selections. The fixture omits file patches and replaces commit-author email addresses on both sides. The batch used 46 authenticated
 calls, including scratch setup. The redaction test always checks authorization and, when
 `GH_CASSETTE_TOKEN` is set, rejects every eight-byte token window without printing the token.
 
@@ -553,7 +571,7 @@ method.
 | `gh.cache.delete` | external-write | GET, DELETE | 31 | Actions: Write |
 
 The provider and isolated fixture use published Dekopon 0.106.0 dependencies.
-The SDK supports up to 64 capabilities; this provider exports 45.
+The SDK supports up to 64 capabilities; this provider exports 46.
 
 Batch 4b recorded four authenticated GETs against `dekopon-agents/gh-parity-scratch`
 with cassette `4308b585`: repository, empty workflow/cache lists and a missing workflow

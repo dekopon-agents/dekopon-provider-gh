@@ -1,0 +1,350 @@
+{
+  "files": [
+    {
+      "filename": "examples/pr-summarizer-linter/README.md",
+      "status": "modified",
+      "additions": 16,
+      "deletions": 16
+    },
+    {
+      "filename": "examples/pr-summarizer-linter/broker.yaml",
+      "status": "modified",
+      "additions": 2,
+      "deletions": 2
+    },
+    {
+      "filename": "examples/pr-summarizer-linter/dekopon.yaml",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 1
+    },
+    {
+      "filename": "examples/pr-summarizer-linter/gatewayd.yaml",
+      "status": "renamed",
+      "additions": 6,
+      "deletions": 6
+    },
+    {
+      "filename": "examples/pr-summarizer-linter/policies.cedar",
+      "status": "modified",
+      "additions": 2,
+      "deletions": 2
+    }
+  ],
+  "graph": {
+    "data": {
+      "repository": {
+        "pullRequest": {
+          "id": "PR_kwDOT88BXM8AAAABGplq1A",
+          "number": 14,
+          "headRefOid": "9071c9b08be3105b89ec07c5a9eb2bcef41d0d4a",
+          "author": {
+            "login": "xrl",
+            "id": "MDQ6VXNlcjY5MzA1OQ==",
+            "name": "Xavier Lange"
+          },
+          "closingIssuesReferences": {
+            "nodes": [],
+            "pageInfo": {
+              "endCursor": null,
+              "hasNextPage": false
+            }
+          },
+          "comments": {
+            "nodes": [],
+            "pageInfo": {
+              "endCursor": null,
+              "hasNextPage": false
+            }
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "oid": "4f9b0cc8e8a932ec5e91a6be7cd57ea4e77ecb7f",
+                  "messageBody": "Changelog: Changed: Update the PR reviewer example for the renamed gateway daemon",
+                  "messageHeadline": "docs: update gh reviewer example for dekopon-gatewayd",
+                  "committedDate": "2026-10-05T06:40:42Z",
+                  "authoredDate": "2026-10-05T06:40:42Z",
+                  "authors": {
+                    "nodes": [
+                      {
+                        "name": "Xavier Lange",
+                        "email": "author@example.invalid",
+                        "user": {
+                          "id": "MDQ6VXNlcjY5MzA1OQ==",
+                          "login": "xrl"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "commit": {
+                  "oid": "9071c9b08be3105b89ec07c5a9eb2bcef41d0d4a",
+                  "messageBody": "",
+                  "messageHeadline": "docs: correct gateway log targets in gh example",
+                  "committedDate": "2026-10-05T06:46:29Z",
+                  "authoredDate": "2026-10-05T06:46:29Z",
+                  "authors": {
+                    "nodes": [
+                      {
+                        "name": "Xavier Lange",
+                        "email": "author@example.invalid",
+                        "user": {
+                          "id": "MDQ6VXNlcjY5MzA1OQ==",
+                          "login": "xrl"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "latestReviews": {
+            "nodes": []
+          },
+          "mergedBy": {
+            "login": "xrl",
+            "id": "MDQ6VXNlcjY5MzA1OQ==",
+            "name": "Xavier Lange"
+          },
+          "reactionGroups": [
+            {
+              "content": "THUMBS_UP",
+              "users": {
+                "totalCount": 0
+              }
+            },
+            {
+              "content": "THUMBS_DOWN",
+              "users": {
+                "totalCount": 0
+              }
+            },
+            {
+              "content": "LAUGH",
+              "users": {
+                "totalCount": 0
+              }
+            },
+            {
+              "content": "HOORAY",
+              "users": {
+                "totalCount": 0
+              }
+            },
+            {
+              "content": "CONFUSED",
+              "users": {
+                "totalCount": 0
+              }
+            },
+            {
+              "content": "HEART",
+              "users": {
+                "totalCount": 0
+              }
+            },
+            {
+              "content": "ROCKET",
+              "users": {
+                "totalCount": 0
+              }
+            },
+            {
+              "content": "EYES",
+              "users": {
+                "totalCount": 0
+              }
+            }
+          ],
+          "reviewDecision": null,
+          "reviews": {
+            "nodes": [],
+            "pageInfo": {
+              "endCursor": null,
+              "hasNextPage": false
+            }
+          },
+          "statusCheckRollup": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "__typename": "CheckRun",
+                          "name": "ci / validate",
+                          "checkSuite": {
+                            "workflowRun": {
+                              "workflow": {
+                                "name": "CI"
+                              }
+                            }
+                          },
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS",
+                          "startedAt": "2026-10-05T06:51:31Z",
+                          "completedAt": "2026-10-05T06:52:20Z",
+                          "detailsUrl": "https://github.com/dekopon-agents/dekopon-provider-gh/actions/runs/37274500371/job/111648449364"
+                        }
+                      ],
+                      "pageInfo": {
+                        "endCursor": "MQ",
+                        "hasNextPage": false
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "expected": {
+    "additions": 27,
+    "assignees": [],
+    "author": {
+      "id": "MDQ6VXNlcjY5MzA1OQ==",
+      "is_bot": false,
+      "login": "xrl",
+      "name": "Xavier Lange"
+    },
+    "autoMergeRequest": null,
+    "baseRefName": "main",
+    "baseRefOid": "09597d7e1903fa5a489a18e84aed8199fbbf3d79",
+    "body": "## Summary\n- Rename the PR reviewer gateway config and align its API version, environment names, broker principal, Cedar policy and instructions.\n- Keep historical trace IDs intact; correct the sample gateway log targets.\n\n## Tests\n- `git diff --check 09597d7e1903fa5a489a18e84aed8199fbbf3d79 HEAD`\n- YAML parse and cross-file identity, policy, socket/UID, route, env and sample-log checks passed.\n- No Rust builds: example/config documentation only.",
+    "changedFiles": 5,
+    "closed": true,
+    "closedAt": "2026-10-05T06:52:45Z",
+    "closingIssuesReferences": [],
+    "comments": [],
+    "commits": [
+      {
+        "authoredDate": "2026-10-05T06:40:42Z",
+        "authors": [
+          {
+            "email": "author@example.invalid",
+            "id": "MDQ6VXNlcjY5MzA1OQ==",
+            "login": "xrl",
+            "name": "Xavier Lange"
+          }
+        ],
+        "committedDate": "2026-10-05T06:40:42Z",
+        "messageBody": "Changelog: Changed: Update the PR reviewer example for the renamed gateway daemon",
+        "messageHeadline": "docs: update gh reviewer example for dekopon-gatewayd",
+        "oid": "4f9b0cc8e8a932ec5e91a6be7cd57ea4e77ecb7f"
+      },
+      {
+        "authoredDate": "2026-10-05T06:46:29Z",
+        "authors": [
+          {
+            "email": "author@example.invalid",
+            "id": "MDQ6VXNlcjY5MzA1OQ==",
+            "login": "xrl",
+            "name": "Xavier Lange"
+          }
+        ],
+        "committedDate": "2026-10-05T06:46:29Z",
+        "messageBody": "",
+        "messageHeadline": "docs: correct gateway log targets in gh example",
+        "oid": "9071c9b08be3105b89ec07c5a9eb2bcef41d0d4a"
+      }
+    ],
+    "createdAt": "2026-10-05T06:50:48Z",
+    "deletions": 27,
+    "files": [
+      {
+        "path": "examples/pr-summarizer-linter/README.md",
+        "additions": 16,
+        "deletions": 16,
+        "changeType": "MODIFIED"
+      },
+      {
+        "path": "examples/pr-summarizer-linter/broker.yaml",
+        "additions": 2,
+        "deletions": 2,
+        "changeType": "MODIFIED"
+      },
+      {
+        "path": "examples/pr-summarizer-linter/dekopon.yaml",
+        "additions": 1,
+        "deletions": 1,
+        "changeType": "MODIFIED"
+      },
+      {
+        "path": "examples/pr-summarizer-linter/gatewayd.yaml",
+        "additions": 6,
+        "deletions": 6,
+        "changeType": "RENAMED"
+      },
+      {
+        "path": "examples/pr-summarizer-linter/policies.cedar",
+        "additions": 2,
+        "deletions": 2,
+        "changeType": "MODIFIED"
+      }
+    ],
+    "fullDatabaseId": "4741229268",
+    "headRefName": "prose/gatewayd-rename",
+    "headRefOid": "9071c9b08be3105b89ec07c5a9eb2bcef41d0d4a",
+    "headRepository": {
+      "id": "R_kgDOT88BXA",
+      "name": "dekopon-provider-gh",
+      "nameWithOwner": "dekopon-agents/dekopon-provider-gh"
+    },
+    "headRepositoryOwner": {
+      "id": "O_kgDOEnO0dg",
+      "login": "dekopon-agents"
+    },
+    "id": "PR_kwDOT88BXM8AAAABGplq1A",
+    "isCrossRepository": false,
+    "isDraft": false,
+    "labels": [],
+    "latestReviews": [],
+    "maintainerCanModify": false,
+    "mergeCommit": {
+      "oid": "eb9d5afef39b3530316b8348ae134bbe79ce2113"
+    },
+    "mergeStateStatus": "UNKNOWN",
+    "mergeable": "UNKNOWN",
+    "mergedAt": "2026-10-05T06:52:45Z",
+    "mergedBy": {
+      "id": "MDQ6VXNlcjY5MzA1OQ==",
+      "is_bot": false,
+      "login": "xrl",
+      "name": "Xavier Lange"
+    },
+    "milestone": null,
+    "number": 14,
+    "potentialMergeCommit": null,
+    "projectCards": null,
+    "projectItems": [],
+    "reactionGroups": [],
+    "reviewDecision": "",
+    "reviewRequests": [],
+    "reviews": [],
+    "state": "MERGED",
+    "statusCheckRollup": [
+      {
+        "__typename": "CheckRun",
+        "completedAt": "2026-10-05T06:52:20Z",
+        "conclusion": "SUCCESS",
+        "detailsUrl": "https://github.com/dekopon-agents/dekopon-provider-gh/actions/runs/37274500371/job/111648449364",
+        "name": "ci / validate",
+        "startedAt": "2026-10-05T06:51:31Z",
+        "status": "COMPLETED",
+        "workflowName": "CI"
+      }
+    ],
+    "title": "docs: update PR reviewer example for dekopon-gatewayd",
+    "updatedAt": "2026-10-05T06:52:46Z",
+    "url": "https://github.com/dekopon-agents/dekopon-provider-gh/pull/14"
+  }
+}
