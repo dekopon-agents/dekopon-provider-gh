@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-11
+
+### Added
+
+- Run agent-written queries and mutations with `gh api graphql`, including variables, piped input and cursor pagination. The opt-in `gh.graphql.execute` grant gives full GraphQL read and write access within the bound credential’s permissions. It bypasses per-feature checks.
+
 ## [0.15.0] - 2026-12-11
 
 ### Added
