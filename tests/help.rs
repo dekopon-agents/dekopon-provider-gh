@@ -296,3 +296,37 @@ fn non_help_usage_and_refusal_selection_remain_unchanged_in_the_real_component()
         }
     }
 }
+
+#[test]
+fn an_error_raised_before_a_command_is_read_still_shows_the_help_for_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for (argv, help) in [
+        (
+            &["--unknown"][..],
+            "Usage: gh [OPTIONS] <COMMAND>\n\nCommands:\n  api            Read a finite REST route",
+        ),
+        (
+            &["--secret=bad", "auth"],
+            "Usage: auth [OPTIONS] <COMMAND>\n\nCommands:\n  status  Read quota, token expiration, and scopes\n",
+        ),
+        (
+            &["--secret=bad", "pr", "view"],
+            "Usage: gh pr view [OPTIONS] --repo <OWNER/REPO> <NUMBER>\n\nArguments:\n  <NUMBER>\n",
+        ),
+        (
+            &["--secret=bad", "pr", "checkout"],
+            "Usage: checkout\n\nNot available in this environment:\n  gh pr checkout (needs a local git checkout)\n",
+        ),
+    ] {
+        let argv: Vec<_> = argv.iter().map(|word| (*word).to_owned()).collect();
+        let CommandRunOutcome::Rendered { stderr, status, .. } = runtime
+            .block_on(registry.run_command("gh", &argv, false))
+            .expect("import-free usage error")
+        else {
+            panic!("a usage error must be rendered: {argv:?}")
+        };
+        assert_eq!(status, 2, "{argv:?}");
+        assert!(stderr.contains(help), "{argv:?}: {stderr}");
+    }
+}

@@ -36,6 +36,7 @@ dekopon-core = "=0.106.0"
 dekopon-broker-protocol-legacy = { package = "dekopon-broker-protocol", version = "=0.64.0" }
 dekopon-capability-legacy = { package = "dekopon-capability", version = "=0.64.0" }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
+tracing = "0.1.44"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(gh_foundation_fixture)"] }

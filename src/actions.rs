@@ -1193,15 +1193,20 @@ pub(crate) fn schema(read: bool) -> Value {
     }
     crate::repo_schema(properties, if read { &["runId"] } else { &[] })
 }
-pub(crate) fn commands() -> Command {
-    let repo = || Arg::new("repo").long("repo").short('R').required(true);
-    let boolean = |name: &'static str, short: Option<char>| {
-        let a = Arg::new(name).long(name).action(ArgAction::SetTrue);
-        if let Some(s) = short { a.short(s) } else { a }
-    };
-    let mut list = Command::new("list")
-        .about("Read bounded Actions run history")
-        .arg(repo())
+fn boolean(name: &'static str, short: Option<char>) -> Arg {
+    let arg = Arg::new(name).long(name).action(ArgAction::SetTrue);
+    if let Some(short) = short {
+        arg.short(short)
+    } else {
+        arg
+    }
+}
+fn repo_arg() -> Arg {
+    Arg::new("repo").long("repo").short('R').required(true)
+}
+pub(crate) fn list_args(command: Command) -> Command {
+    let mut list = command
+        .arg(repo_arg())
         .arg(
             Arg::new("json")
                 .long("json")
@@ -1231,9 +1236,11 @@ pub(crate) fn commands() -> Command {
             arg
         });
     }
-    let view = Command::new("view")
-        .about("Inspect a run, attempt, jobs and extracted annotations")
-        .arg(repo())
+    list
+}
+pub(crate) fn view_args(command: Command) -> Command {
+    command
+        .arg(repo_arg())
         .arg(
             Arg::new("runId")
                 .required(true)
@@ -1266,12 +1273,7 @@ pub(crate) fn commands() -> Command {
                 .long("json")
                 .num_args(0..=1)
                 .default_missing_value(""),
-        );
-    Command::new("run")
-        .about("Inspect Actions runs and jobs")
-        .subcommand_required(true)
-        .subcommand(list)
-        .subcommand(view)
+        )
 }
 pub(crate) fn dispatch(
     verb: &str,

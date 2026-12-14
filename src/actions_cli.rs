@@ -1,4 +1,4 @@
-use crate::{error::ProviderError, ids, invalid_input};
+use crate::{commands::Leaf, error::ProviderError, ids, invalid_input};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Map, Value, json};
 fn repo() -> Arg {
@@ -31,49 +31,86 @@ fn limit() -> Arg {
 fn workflow() -> Arg {
     Arg::new("workflow").required(true)
 }
-pub(crate) fn run_commands(command: Command) -> Command {
-    let write = |verb| {
-        Command::new(verb)
-            .arg(repo())
-            .arg(
-                Arg::new("runId")
-                    .required(true)
-                    .value_parser(clap::value_parser!(u64).range(1..)),
-            )
-            .arg(value("match-head-commit", None))
-    };
+fn write(command: Command) -> Command {
     command
-        .subcommand(write("cancel").arg(flag("force", None)))
-        .subcommand(write("delete"))
-        .subcommand(
-            write("rerun")
+        .arg(repo())
+        .arg(
+            Arg::new("runId")
+                .required(true)
+                .value_parser(clap::value_parser!(u64).range(1..)),
+        )
+        .arg(value("match-head-commit", None))
+}
+pub(crate) const RUNS: &[Leaf] = &[
+    Leaf {
+        name: "list",
+        about: Some("Read bounded Actions run history"),
+        grammar: crate::actions::list_args,
+    },
+    Leaf {
+        name: "view",
+        about: Some("Inspect a run, attempt, jobs and extracted annotations"),
+        grammar: crate::actions::view_args,
+    },
+    Leaf {
+        name: "cancel",
+        about: None,
+        grammar: |command| write(command).arg(flag("force", None)),
+    },
+    Leaf {
+        name: "delete",
+        about: None,
+        grammar: write,
+    },
+    Leaf {
+        name: "rerun",
+        about: None,
+        grammar: |command| {
+            write(command)
                 .arg(flag("failed", None).conflicts_with("job"))
                 .arg(value("job", Some('j')).value_parser(clap::value_parser!(u64).range(1..)))
-                .arg(flag("debug", Some('d'))),
-        )
-}
-pub(crate) fn workflow_commands() -> Command {
-    Command::new("workflow")
-        .about("List, inspect, dispatch and change workflow state")
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("list")
+                .arg(flag("debug", Some('d')))
+        },
+    },
+];
+pub(crate) const WORKFLOWS: &[Leaf] = &[
+    Leaf {
+        name: "list",
+        about: None,
+        grammar: |command| {
+            command
                 .arg(repo())
                 .arg(limit())
                 .arg(flag("all", Some('a')))
-                .arg(json_arg()),
-        )
-        .subcommand(
-            Command::new("view")
+                .arg(json_arg())
+        },
+    },
+    Leaf {
+        name: "view",
+        about: None,
+        grammar: |command| {
+            command
                 .arg(repo())
                 .arg(workflow())
                 .arg(value("ref", Some('r')).requires("yaml"))
-                .arg(flag("yaml", Some('y'))),
-        )
-        .subcommand(Command::new("enable").arg(repo()).arg(workflow()))
-        .subcommand(Command::new("disable").arg(repo()).arg(workflow()))
-        .subcommand(
-            Command::new("run")
+                .arg(flag("yaml", Some('y')))
+        },
+    },
+    Leaf {
+        name: "enable",
+        about: None,
+        grammar: |command| command.arg(repo()).arg(workflow()),
+    },
+    Leaf {
+        name: "disable",
+        about: None,
+        grammar: |command| command.arg(repo()).arg(workflow()),
+    },
+    Leaf {
+        name: "run",
+        about: None,
+        grammar: |command| {
+            command
                 .arg(repo())
                 .arg(workflow())
                 .arg(value("ref", Some('r')))
@@ -87,15 +124,16 @@ pub(crate) fn workflow_commands() -> Command {
                         .action(ArgAction::Append)
                         .conflicts_with("json"),
                 )
-                .arg(flag("json", None)),
-        )
-}
-pub(crate) fn cache_commands() -> Command {
-    Command::new("cache")
-        .about("Read and delete bounded Actions caches")
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("list")
+                .arg(flag("json", None))
+        },
+    },
+];
+pub(crate) const CACHES: &[Leaf] = &[
+    Leaf {
+        name: "list",
+        about: None,
+        grammar: |command| {
+            command
                 .arg(repo())
                 .arg(limit())
                 .arg(json_arg())
@@ -106,10 +144,14 @@ pub(crate) fn cache_commands() -> Command {
                     "size_in_bytes",
                 ]))
                 .arg(value("key", Some('k')))
-                .arg(value("ref", Some('r'))),
-        )
-        .subcommand(
-            Command::new("delete")
+                .arg(value("ref", Some('r')))
+        },
+    },
+    Leaf {
+        name: "delete",
+        about: None,
+        grammar: |command| {
+            command
                 .arg(repo())
                 .arg(
                     Arg::new("target")
@@ -118,9 +160,10 @@ pub(crate) fn cache_commands() -> Command {
                 )
                 .arg(flag("all", Some('a')))
                 .arg(value("ref", Some('r')))
-                .arg(flag("succeed-on-no-caches", None)),
-        )
-}
+                .arg(flag("succeed-on-no-caches", None))
+        },
+    },
+];
 pub(crate) fn dispatch(
     area: &str,
     verb: &str,

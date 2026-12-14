@@ -1,4 +1,4 @@
-use clap::builder::TypedValueParser;
+use clap::builder::{Resettable, TypedValueParser};
 use clap::{Arg, ArgMatches, Command};
 use dekopon_provider_sdk::provider::Usage;
 
@@ -119,21 +119,25 @@ fn groups() -> Groups {
     groups
 }
 
-fn leaf<'a>(root: &'a mut Command, path: &'static str) -> &'a mut Command {
+fn absent(name: &'static str) -> Command {
+    Command::new(name)
+        .hide(true)
+        .subcommand_required(true)
+        .disable_help_flag(true)
+        .disable_help_subcommand(true)
+}
+
+fn node<'a>(root: &'a mut Command, path: &'static str) -> (&'a mut Command, bool) {
     let mut command = root;
+    let mut existing = true;
     for word in path.split_whitespace() {
-        if command.find_subcommand(word).is_none() {
-            *command = std::mem::take(command).subcommand(
-                Command::new(word)
-                    .hide(true)
-                    .subcommand_required(true)
-                    .disable_help_flag(true)
-                    .disable_help_subcommand(true),
-            );
+        existing = command.find_subcommand(word).is_some();
+        if !existing {
+            *command = std::mem::take(command).subcommand(absent(word));
         }
         command = command.find_subcommand_mut(word).expect("declared command");
     }
-    command
+    (command, existing)
 }
 
 fn flag_arg(flag: Flag) -> Arg {
@@ -161,23 +165,19 @@ fn flag_arg(flag: Flag) -> Arg {
     arg
 }
 
-fn required_globals(mut command: Command, inherited: &[clap::Id], path: String) -> Command {
-    let mut globals = inherited.to_vec();
-    globals.extend(
-        command
-            .get_arguments()
-            .filter(|arg| arg.is_global_set())
-            .map(|arg| arg.get_id().clone()),
-    );
+fn required_globals(mut command: Command, inherited: &[&str], path: &str) -> Command {
     let required: Vec<_> = command
         .get_arguments()
-        .filter(|arg| arg.is_required_set() && globals.contains(arg.get_id()))
+        .filter(|arg| {
+            arg.is_required_set()
+                && (arg.is_global_set() || inherited.contains(&arg.get_id().as_str()))
+        })
         .map(|arg| arg.get_id().clone())
         .collect();
     if !required.is_empty() {
         let usage = command
             .clone()
-            .bin_name(path.clone())
+            .bin_name(format!("gh {path}"))
             .render_usage()
             .to_string();
         command =
@@ -187,27 +187,17 @@ fn required_globals(mut command: Command, inherited: &[clap::Id], path: String) 
             command = command.mut_arg(id, |arg| arg.required(false));
         }
     }
-    let children: Vec<_> = command
-        .get_subcommands()
-        .map(|child| child.get_name().to_owned())
-        .collect();
-    for name in children {
-        let child_path = format!("{path} {name}");
-        command =
-            command.mut_subcommand(name, |child| required_globals(child, &globals, child_path));
-    }
     command
 }
 
-fn exclusion_help(path: &str) -> String {
+fn below(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor)
+        .is_some_and(|tail| tail.starts_with(' '))
+}
+
+fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
     let mut help = String::new();
-    for entry in entries().filter(|entry| {
-        entry.command == path
-            || entry
-                .command
-                .strip_prefix(path)
-                .is_some_and(|tail| tail.starts_with(' '))
-    }) {
+    for entry in entries {
         let path = entry.command;
         match entry.kind {
             Kind::Syntax => {}
@@ -234,116 +224,168 @@ fn exclusion_help(path: &str) -> String {
     }
 }
 
-fn focused_help(mut command: Command, path: &str) -> Command {
-    if !path.is_empty() {
-        command = command.after_help(exclusion_help(path));
+fn complete(mut command: Command, entries: &[Entry], existing: bool) -> Command {
+    let mut parsing = &Parsing::Flags;
+    for entry in entries {
+        command = command.aliases(entry.aliases.split_whitespace());
+        match entry.parsing {
+            Parsing::Flags => {}
+            Parsing::PassThrough | Parsing::NoPositionals | Parsing::Group => {
+                parsing = &entry.parsing;
+            }
+        }
+        for flag in entry.flags() {
+            if command.get_arguments().any(|arg| arg.get_id() == flag.name) {
+                continue;
+            }
+            if flag.short == Some('h') {
+                command = command
+                    .disable_help_flag(true)
+                    .arg(Arg::new("help").long("help").action(clap::ArgAction::Help));
+            }
+            let inherited = entry
+                .inherited
+                .split_whitespace()
+                .any(|name| name == flag.name);
+            command = command.arg(flag_arg(flag).global(inherited));
+        }
     }
+    if existing {
+        return command;
+    }
+    command = command
+        .disable_help_flag(true)
+        .disable_help_subcommand(true);
+    if command.get_arguments().any(|arg| arg.get_id() == "help") {
+        command = command.mut_arg("help", |arg| {
+            arg.action(clap::ArgAction::SetTrue)
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+        });
+    } else {
+        let short = (!command
+            .get_arguments()
+            .any(|arg| arg.get_short() == Some('h')))
+        .then_some('h');
+        command = command.arg(flag_arg(Flag {
+            name: "help",
+            short,
+            arity: Arity::Boolean,
+        }));
+    }
+    match parsing {
+        Parsing::Flags => command
+            .subcommand_required(false)
+            .arg(Arg::new("arguments").hide(true).num_args(0..)),
+        Parsing::PassThrough => command.subcommand_required(false).arg(
+            Arg::new("arguments")
+                .hide(true)
+                .num_args(0..)
+                .allow_hyphen_values(true)
+                .trailing_var_arg(true),
+        ),
+        Parsing::NoPositionals => command.subcommand_required(false),
+        Parsing::Group => command,
+    }
+}
 
-    let names: Vec<_> = command
-        .get_subcommands()
-        .map(|child| child.get_name().to_owned())
-        .collect();
-    for name in names {
-        let child_path = if path.is_empty() {
-            name.clone()
-        } else {
-            format!("{path} {name}")
-        };
-        command = command.mut_subcommand(name, |child| focused_help(child, &child_path));
+/// Clap names a command's full path in `bin_name` just before it expands the command, and sets
+/// `display_name` only then. `register` puts the same path there for help rendered without parsing.
+fn path_of(command: &Command) -> String {
+    let name = command.get_bin_name().unwrap_or_default();
+    name.strip_prefix("gh ").unwrap_or(name).to_owned()
+}
+
+fn expand_group(group: Command) -> Command {
+    let path = path_of(&group);
+    let help = exclusion_help(
+        entries().filter(|entry| entry.command == path || below(entry.command, &path)),
+    );
+    let built = group.get_display_name().is_some();
+    let group = group.after_help(help);
+    if built {
+        group
+    } else {
+        group.bin_name(Resettable::Reset)
+    }
+}
+
+pub(crate) fn expand(shell: Command, supported: fn(&str) -> Option<Command>) -> Command {
+    let path = path_of(&shell);
+    let mut own = Vec::new();
+    let mut inherited = Vec::new();
+    for entry in entries() {
+        if entry.command == path {
+            own.push(entry);
+        } else if below(&path, entry.command) {
+            inherited.extend(entry.inherited.split_whitespace());
+        }
+    }
+    let supported = supported(&path);
+    let existing = supported.is_some();
+    let Some(command) = supported.or_else(|| {
+        let name = own.first()?.command.split_whitespace().next_back()?;
+        Some(absent(name))
+    }) else {
+        return shell;
+    };
+    let command = complete(command, &own, existing).after_help(exclusion_help(own.into_iter()));
+    let mut command =
+        required_globals(command, &inherited, &path).display_order(shell.get_display_order());
+    if let (Some(name), Some(display)) = (shell.get_bin_name(), shell.get_display_name()) {
+        command = command
+            .bin_name(name.to_owned())
+            .display_name(display.to_owned());
+    }
+    for global in shell.get_arguments() {
+        if command
+            .get_arguments()
+            .all(|arg| arg.get_id() != global.get_id())
+        {
+            command = command.arg(global.clone());
+        }
     }
     command
 }
 
-pub(crate) fn register(mut root: Command) -> Command {
-    for (path, entries) in groups() {
-        let existing = {
-            let mut node = Some(&root);
-            for word in path.split_whitespace() {
-                node = node.and_then(|node| node.find_subcommand(word));
-            }
-            node.is_some()
+fn defer(parent: &mut Command, prefix: &str, expand: fn(Command) -> Command) {
+    for command in parent.get_subcommands_mut() {
+        let path = format!("{prefix} {}", command.get_name());
+        let expand = if command.has_subcommands() {
+            defer(command, &path, expand);
+            expand_group
+        } else {
+            expand
         };
-        let command = leaf(&mut root, path);
-        let mut parsing = Parsing::Flags;
-        for entry in &entries {
-            *command = std::mem::take(command).aliases(entry.aliases.split_whitespace());
-            match entry.parsing {
-                Parsing::Flags => {}
-                Parsing::PassThrough => parsing = Parsing::PassThrough,
-                Parsing::NoPositionals => parsing = Parsing::NoPositionals,
-                Parsing::Group => parsing = Parsing::Group,
-            }
-            for flag in entry.flags() {
-                if command.get_arguments().any(|arg| arg.get_id() == flag.name) {
-                    continue;
-                }
-                if flag.short == Some('h') {
-                    *command = std::mem::take(command)
-                        .disable_help_flag(true)
-                        .arg(Arg::new("help").long("help").action(clap::ArgAction::Help));
-                }
-                let inherited = entry
-                    .inherited
-                    .split_whitespace()
-                    .any(|name| name == flag.name);
-                *command = std::mem::take(command).arg(flag_arg(flag).global(inherited));
-            }
-        }
-        if !existing {
-            *command = std::mem::take(command)
-                .disable_help_flag(true)
-                .disable_help_subcommand(true);
-            if command.get_arguments().any(|arg| arg.get_id() == "help") {
-                *command = std::mem::take(command).mut_arg("help", |arg| {
-                    arg.action(clap::ArgAction::SetTrue)
-                        .num_args(0..=1)
-                        .require_equals(true)
-                        .default_missing_value("true")
-                });
-            } else {
-                let short = (!command
-                    .get_arguments()
-                    .any(|arg| arg.get_short() == Some('h')))
-                .then_some('h');
-                *command = std::mem::take(command).arg(flag_arg(Flag {
-                    name: "help",
-                    short,
-                    arity: Arity::Boolean,
-                }));
-            }
-            match parsing {
-                Parsing::Flags => {
-                    *command = std::mem::take(command)
-                        .subcommand_required(false)
-                        .arg(Arg::new("arguments").hide(true).num_args(0..));
-                }
-                Parsing::PassThrough => {
-                    *command = std::mem::take(command).subcommand_required(false).arg(
-                        Arg::new("arguments")
-                            .hide(true)
-                            .num_args(0..)
-                            .allow_hyphen_values(true)
-                            .trailing_var_arg(true),
-                    );
-                }
-                Parsing::NoPositionals => {
-                    *command = std::mem::take(command).subcommand_required(false);
-                }
-                Parsing::Group => {}
+        *command = std::mem::take(command).bin_name(path).defer(expand);
+    }
+}
+
+pub(crate) fn register(mut root: Command, expand: fn(Command) -> Command) -> Command {
+    let mut groups = groups().into_iter().peekable();
+    while let Some((path, entries)) = groups.next() {
+        let parent = groups.peek().is_some_and(|(next, _)| below(next, path));
+        let (command, existing) = node(&mut root, path);
+        if parent || command.has_subcommands() {
+            *command = complete(std::mem::take(command), &entries, existing);
+        } else {
+            for entry in &entries {
+                *command = std::mem::take(command).aliases(entry.aliases.split_whitespace());
             }
         }
     }
+    defer(&mut root, "gh", expand);
     let families: Vec<_> = root
         .get_subcommands()
         .filter(|command| command.is_hide_set())
-        .map(|command| command.get_name().to_owned())
+        .map(Command::get_name)
         .collect();
     let help = format!(
         "Unavailable families: {}.\nUse gh help GROUP for all unavailable commands, flags and scopes in that group.\nRepeat for each group above for the full inventory. Supported groups also accept gh GROUP --help.",
         families.join(", ")
     );
-    root = focused_help(root, "");
-    required_globals(root.after_help(help), &[], "gh".to_owned())
+    root.after_help(help)
 }
 
 fn message(entry: &Entry, subject: &str) -> String {
@@ -360,13 +402,18 @@ pub(crate) fn api_refusal() -> String {
     message(&entry, "")
 }
 
-pub(crate) fn refusal(matches: &ArgMatches) -> Option<Usage> {
+pub(crate) fn selected(matches: &ArgMatches) -> (Vec<&str>, &ArgMatches) {
     let mut current = matches;
     let mut words = Vec::new();
     while let Some((name, child)) = current.subcommand() {
         words.push(name);
         current = child;
     }
+    (words, current)
+}
+
+pub(crate) fn refusal(matches: &ArgMatches) -> Option<Usage> {
+    let (words, current) = selected(matches);
     let command = words.join(" ");
     for entry in entries().filter(|entry| entry.command == command) {
         match entry.kind {
