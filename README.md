@@ -379,9 +379,10 @@ cargo install wasm-tools --version 1.264.0 --locked
 cloned next to this repository, and is shared across every Dekopon provider: a `rustc` proxy that
 normalizes `-Cmetadata` to a fixed salt (`dekopon-provider-repro-v1`), `--remap-path-prefix` for
 the source root, the Cargo home and the toolchain sysroot, `-Ccodegen-units=1`, and a final scan
-that fails the build if any local path survives into the component. Given the same source and the
-same two pins, it lands on the same bytes on any machine. CI runs the same script as the
-`ci / validate` check.
+that fails the build if any local path survives into the component. The size options (fat LTO,
+`opt-level = "z"`, stripped symbols) come from `[profile.release]` in `Cargo.toml`. Given the same
+source and the same two pins, it lands on the same bytes on any machine. CI runs the same script as
+the `ci / validate` check.
 
 `DEKOPON_PROVIDER_COMPONENT="$PWD/gh-provider.wasm" cargo test --locked --workspace` runs native
 contract tests and real-component conformance against the built artifact; nothing contacts GitHub.
