@@ -56,7 +56,6 @@ impl FromArgMatches for GhArgs {
         if external.is_none()
             && let Some((name, _)) = matches.subcommand()
             && let Some(text) = pure_text(name)
-            && crate::unavailable::refusal(matches).is_none()
         {
             return Err(Command::new("gh")
                 .override_help(format!("{text}\n"))
@@ -82,7 +81,21 @@ fn validate_supported_arguments(
     matches: &ArgMatches,
     refusal: Option<&Usage>,
 ) -> Result<(), clap::Error> {
-    let mut grammar = supported_tree();
+    let (words, given) = crate::unavailable::selected(matches);
+    let selected = words.join(" ");
+    match supported_leaf(&selected) {
+        Some(leaf)
+            if leaf
+                .command()
+                .get_arguments()
+                .all(|arg| !arg.is_required_set() || given.contains_id(arg.get_id().as_str())) =>
+        {
+            return Ok(());
+        }
+        None if refusal.is_some() => return Ok(()),
+        Some(_) | None => {}
+    }
+    let mut grammar = supported_tree(Some(&selected));
     grammar.build();
     let mut command = &grammar;
     let mut matches = matches;
@@ -91,9 +104,6 @@ fn validate_supported_arguments(
         match command.find_subcommand(name) {
             Some(next) => command = next,
             None => {
-                if refusal.is_some() {
-                    return Ok(());
-                }
                 return Err(command.clone().bin_name(path).error(
                     clap::error::ErrorKind::InvalidSubcommand,
                     format!("unrecognized subcommand '{name}'"),
@@ -125,9 +135,6 @@ pub(crate) fn propose(args: GhArgs, stdin_piped: bool) -> Result<Proposal<crate:
     if let Some(refusal) = args.1 {
         return Err(refusal);
     }
-    if let Some(refusal) = crate::unavailable::refusal(&args.0) {
-        return Err(refusal);
-    }
     let secret = args.0.get_one::<SecretDrn>("secret").cloned();
     let (capability, input) =
         dispatch(args.0, stdin_piped).map_err(|error| Usage::new(error.message().to_owned()))?;
@@ -147,99 +154,313 @@ fn usage(message: impl Into<String>) -> ProviderError {
 // The command tree
 // ---------------------------------------------------------------------------
 
-/// The whole `gh` surface, rebuilt on every call.
+/// The whole `gh` surface by name, rebuilt on every call; clap expands only the command it parses.
 ///
 /// A command word runs in a fresh store under a fuel bound, so there is no process-lifetime
 /// static to construct this into; the bound is what caps the work.
 fn tree() -> Command {
-    crate::unavailable::register(supported_tree())
+    crate::unavailable::register(supported_tree(None), |shell| {
+        crate::unavailable::expand(shell, |path| supported_leaf(path).map(Leaf::command))
+    })
 }
 
-fn supported_tree() -> Command {
-    Command::new("gh")
-        .arg(Arg::new("secret").long("secret").value_name("DRN").global(true)
-            .value_parser(clap::value_parser!(SecretDrn))
-            .help("Select a broker-authorized secret DRN; omit to use the default"))
+pub(crate) struct Leaf {
+    pub name: &'static str,
+    pub about: Option<&'static str>,
+    pub grammar: fn(Command) -> Command,
+}
+
+impl Leaf {
+    fn shell(&self) -> Command {
+        let shell = Command::new(self.name);
+        match self.about {
+            Some(about) => shell.about(about),
+            None => shell,
+        }
+    }
+
+    fn command(&self) -> Command {
+        (self.grammar)(self.shell())
+    }
+}
+
+enum Node {
+    Group {
+        name: &'static str,
+        about: Option<&'static str>,
+        leaves: &'static [Leaf],
+    },
+    Leaf(Leaf),
+}
+
+const SURFACE: &[Node] = &[
+    Node::Leaf(Leaf {
+        name: "api",
+        about: Some(
+            "Read a finite REST route or run GraphQL queries and mutations with full credential permissions (operation and repo policy pending IDEA-0254)",
+        ),
+        grammar: |command| {
+            command
+                .arg(
+                    Arg::new("field")
+                        .short('F')
+                        .long("field")
+                        .action(ArgAction::Append)
+                        .value_name("KEY=VALUE")
+                        .help("GraphQL field with type conversion"),
+                )
+                .arg(
+                    Arg::new("raw-field")
+                        .short('f')
+                        .long("raw-field")
+                        .action(ArgAction::Append)
+                        .value_name("KEY=VALUE")
+                        .help("GraphQL string field"),
+                )
+                .arg(
+                    Arg::new("input")
+                        .long("input")
+                        .conflicts_with_all(["field", "raw-field"])
+                        .value_name("-")
+                        .help("Read piped GraphQL JSON"),
+                )
+                .arg(
+                    Arg::new("paginate")
+                        .long("paginate")
+                        .conflicts_with("input")
+                        .action(ArgAction::SetTrue)
+                        .help("Repeat the GraphQL operation with each endCursor"),
+                )
+                .arg(
+                    Arg::new("slurp")
+                        .long("slurp")
+                        .requires("paginate")
+                        .action(ArgAction::SetTrue)
+                        .help("Collect GraphQL pages into an array"),
+                )
+                .arg(
+                    Arg::new("silent")
+                        .long("silent")
+                        .action(ArgAction::SetTrue)
+                        .help("Suppress response body"),
+                )
+                .arg(Arg::new("route").required(true).value_name("ROUTE"))
+        },
+    }),
+    Node::Group {
+        name: "auth",
+        about: Some("Inspect the broker-bound GitHub credential"),
+        leaves: AUTH,
+    },
+    Node::Group {
+        name: "pr",
+        about: Some("Work with pull requests"),
+        leaves: PULL_REQUESTS,
+    },
+    Node::Group {
+        name: "repo",
+        about: Some("Work with repositories"),
+        leaves: REPOSITORIES,
+    },
+    Node::Group {
+        name: "run",
+        about: Some("Inspect Actions runs and jobs"),
+        leaves: crate::actions_cli::RUNS,
+    },
+    Node::Group {
+        name: "workflow",
+        about: Some("List, inspect, dispatch and change workflow state"),
+        leaves: crate::actions_cli::WORKFLOWS,
+    },
+    Node::Group {
+        name: "cache",
+        about: Some("Read and delete bounded Actions caches"),
+        leaves: crate::actions_cli::CACHES,
+    },
+    Node::Group {
+        name: "issue",
+        about: Some("Work with issues"),
+        leaves: ISSUES,
+    },
+    Node::Group {
+        name: "search",
+        about: None,
+        leaves: SEARCHES,
+    },
+    Node::Leaf(pure(
+        "version",
+        concat!("dekopon-provider-gh ", env!("CARGO_PKG_VERSION")),
+    )),
+    Node::Leaf(pure(
+        "licenses",
+        "Show component licenses (MIT OR Apache-2.0)",
+    )),
+    Node::Leaf(pure(
+        "actions",
+        "GitHub Actions: gh run list/view/cancel/rerun/delete; gh workflow list/view/run/enable/disable; gh cache list/delete. Bounded job logs (gh.actions.logs.read): gh run view --log or --log-failed; continue with --log-cursor.",
+    )),
+    Node::Leaf(pure(
+        "accessibility",
+        "This provider uses plain text and JSON over pipes; it has no interactive terminal or browser.",
+    )),
+];
+
+fn supported_leaf(path: &str) -> Option<&'static Leaf> {
+    let (area, verb) = path
+        .split_once(' ')
+        .map_or((path, None), |(area, verb)| (area, Some(verb)));
+    SURFACE.iter().find_map(|node| match (node, verb) {
+        (Node::Leaf(leaf), None) => (leaf.name == area).then_some(leaf),
+        (Node::Group { name, leaves, .. }, Some(verb)) if *name == area => {
+            leaves.iter().find(|leaf| leaf.name == verb)
+        }
+        _ => None,
+    })
+}
+
+/// The supported groups, with every command under them declared by name alone except `complete`.
+fn supported_tree(complete: Option<&str>) -> Command {
+    let root = Command::new("gh")
+        .bin_name("gh")
+        .arg(
+            Arg::new("secret")
+                .long("secret")
+                .value_name("DRN")
+                .global(true)
+                .value_parser(clap::value_parser!(SecretDrn))
+                .help("Select a broker-authorized secret DRN; omit to use the default"),
+        )
         .about("Narrow GitHub operations, each mapping to exactly one gh.* capability")
         .before_help(API_HELP)
         .version(env!("CARGO_PKG_VERSION"))
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("api")
-                .about("Read a finite REST route or run GraphQL queries and mutations with full credential permissions (operation and repo policy pending IDEA-0254)")
-                .arg(Arg::new("field").short('F').long("field").action(ArgAction::Append).value_name("KEY=VALUE").help("GraphQL field with type conversion"))
-                .arg(Arg::new("raw-field").short('f').long("raw-field").action(ArgAction::Append).value_name("KEY=VALUE").help("GraphQL string field"))
-                .arg(Arg::new("input").long("input").conflicts_with_all(["field","raw-field"]).value_name("-").help("Read piped GraphQL JSON"))
-                .arg(Arg::new("paginate").long("paginate").conflicts_with("input").action(ArgAction::SetTrue).help("Repeat the GraphQL operation with each endCursor"))
-                .arg(Arg::new("slurp").long("slurp").requires("paginate").action(ArgAction::SetTrue).help("Collect GraphQL pages into an array"))
-                .arg(Arg::new("silent").long("silent").action(ArgAction::SetTrue).help("Suppress response body"))
-                .arg(Arg::new("route").required(true).value_name("ROUTE")),
-        )
-        .subcommand(
-            Command::new("auth")
-                .about("Inspect the broker-bound GitHub credential")
-                .subcommand_required(true)
-                .subcommand(
-                    Command::new("status").about("Read quota, token expiration, and scopes").arg(json_arg()).arg(Arg::new("active").long("active").short('a').action(ArgAction::SetTrue)),
-                ),
-        )
-        .subcommand(pull_requests())
-        .subcommand(
-            Command::new("repo")
-                .about("Work with repositories")
-                .subcommand_required(true)
-                .subcommand(
-                    Command::new("write-file")
-                        .about("Provider extension: create or SHA-pinned update of one file")
-                        .arg(Arg::new("path").required(true).value_name("PATH"))
-                        .arg(repo_arg(true))
-                        .arg(Arg::new("branch").long("branch").required(true).value_name("BRANCH"))
-                        .arg(Arg::new("message").long("message").required(true).value_name("TEXT"))
-                        .arg(Arg::new("create").long("create").action(ArgAction::SetTrue))
-                        .arg(Arg::new("sha").long("sha").value_name("BLOB_SHA"))
-                        .group(ArgGroup::new("write-mode").args(["create", "sha"]).required(true))
-                        .arg(Arg::new("body-file").long("body-file").required(true).value_parser(["-"])),
-                )
-                .subcommand(
-                    Command::new("read-file")
-                        .arg(Arg::new("path").required(true).value_name("PATH"))
-                        .arg(repo_arg(true))
-                        .arg(Arg::new("ref").long("ref").value_name("REF"))
-                        .arg(Arg::new("allow-escape-sequences").long("allow-escape-sequences").num_args(0..=1).default_missing_value("true").default_value("false").require_equals(true).value_parser(clap::value_parser!(bool)))
-                        .arg(json_arg()),
-                )
-                .subcommand(
-                    Command::new("read-dir")
-                        .arg(Arg::new("path").value_name("PATH"))
-                        .arg(repo_arg(true))
-                        .arg(Arg::new("ref").long("ref").value_name("REF"))
-                        .arg(json_arg()),
-                )
-                .subcommand(
-                    Command::new("list")
-                        .about("List repositories for a named owner")
-                        .arg(Arg::new("owner").required(true).value_name("OWNER"))
-                        .arg(limit_arg())
-                        .arg(json_arg())
-                        .args(crate::qualifiers::repo_args()),
-                )
-                .subcommand(
-                    Command::new("view")
-                        .about("Read repository metadata: default branch, visibility, flags")
-                        .arg(Arg::new("slug").value_name("OWNER/REPO").required(true))
-                        .arg(json_arg()),
-                ),
-        )
-        .subcommand(crate::actions_cli::run_commands(crate::actions::commands()))
-        .subcommand(crate::actions_cli::workflow_commands())
-        .subcommand(crate::actions_cli::cache_commands())
-        .subcommand(issues())
-        .subcommand(search_tree())
-        .subcommand(pure_command("version", concat!("dekopon-provider-gh ", env!("CARGO_PKG_VERSION"))))
-        .subcommand(pure_command("licenses", "Show component licenses (MIT OR Apache-2.0)"))
-        .subcommand(pure_command("actions", "GitHub Actions: gh run list/view/cancel/rerun/delete; gh workflow list/view/run/enable/disable; gh cache list/delete. Bounded job logs (gh.actions.logs.read): gh run view --log or --log-failed; continue with --log-cursor."))
-        .subcommand(pure_command("accessibility", "This provider uses plain text and JSON over pipes; it has no interactive terminal or browser."))
+        .subcommand_required(true);
+    root.subcommands(SURFACE.iter().map(|node| match node {
+        Node::Leaf(leaf) if complete == Some(leaf.name) => leaf.command(),
+        Node::Leaf(leaf) => leaf.shell(),
+        Node::Group {
+            name,
+            about,
+            leaves,
+        } => {
+            let verb = complete.and_then(|path| path.strip_prefix(name)?.strip_prefix(' '));
+            let group =
+                Command::new(*name)
+                    .subcommand_required(true)
+                    .subcommands(leaves.iter().map(|leaf| {
+                        if verb == Some(leaf.name) {
+                            leaf.command()
+                        } else {
+                            leaf.shell()
+                        }
+                    }));
+            match about {
+                Some(about) => group.about(*about),
+                None => group,
+            }
+        }
+    }))
 }
+
+const AUTH: &[Leaf] = &[Leaf {
+    name: "status",
+    about: Some("Read quota, token expiration, and scopes"),
+    grammar: |command| {
+        command.arg(json_arg()).arg(
+            Arg::new("active")
+                .long("active")
+                .short('a')
+                .action(ArgAction::SetTrue),
+        )
+    },
+}];
+
+const REPOSITORIES: &[Leaf] = &[
+    Leaf {
+        name: "write-file",
+        about: Some("Provider extension: create or SHA-pinned update of one file"),
+        grammar: |command| {
+            command
+                .arg(Arg::new("path").required(true).value_name("PATH"))
+                .arg(repo_arg(true))
+                .arg(
+                    Arg::new("branch")
+                        .long("branch")
+                        .required(true)
+                        .value_name("BRANCH"),
+                )
+                .arg(
+                    Arg::new("message")
+                        .long("message")
+                        .required(true)
+                        .value_name("TEXT"),
+                )
+                .arg(Arg::new("create").long("create").action(ArgAction::SetTrue))
+                .arg(Arg::new("sha").long("sha").value_name("BLOB_SHA"))
+                .group(
+                    ArgGroup::new("write-mode")
+                        .args(["create", "sha"])
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("body-file")
+                        .long("body-file")
+                        .required(true)
+                        .value_parser(["-"]),
+                )
+        },
+    },
+    Leaf {
+        name: "read-file",
+        about: None,
+        grammar: |command| {
+            command
+                .arg(Arg::new("path").required(true).value_name("PATH"))
+                .arg(repo_arg(true))
+                .arg(Arg::new("ref").long("ref").value_name("REF"))
+                .arg(
+                    Arg::new("allow-escape-sequences")
+                        .long("allow-escape-sequences")
+                        .num_args(0..=1)
+                        .default_missing_value("true")
+                        .default_value("false")
+                        .require_equals(true)
+                        .value_parser(clap::value_parser!(bool)),
+                )
+                .arg(json_arg())
+        },
+    },
+    Leaf {
+        name: "read-dir",
+        about: None,
+        grammar: |command| {
+            command
+                .arg(Arg::new("path").value_name("PATH"))
+                .arg(repo_arg(true))
+                .arg(Arg::new("ref").long("ref").value_name("REF"))
+                .arg(json_arg())
+        },
+    },
+    Leaf {
+        name: "list",
+        about: Some("List repositories for a named owner"),
+        grammar: |command| {
+            command
+                .arg(Arg::new("owner").required(true).value_name("OWNER"))
+                .arg(limit_arg())
+                .arg(json_arg())
+                .args(crate::qualifiers::repo_args())
+        },
+    },
+    Leaf {
+        name: "view",
+        about: Some("Read repository metadata: default branch, visibility, flags"),
+        grammar: |command| {
+            command
+                .arg(Arg::new("slug").value_name("OWNER/REPO").required(true))
+                .arg(json_arg())
+        },
+    },
+];
 
 fn pure_text(name: &str) -> Option<&'static str> {
     match name {
@@ -259,55 +480,81 @@ fn pure_text(name: &str) -> Option<&'static str> {
     }
 }
 
-fn pure_command(name: &'static str, text: &'static str) -> Command {
-    Command::new(name).about(text)
-}
-
-fn search_tree() -> Command {
-    let mut command = Command::new("search").subcommand_required(true);
-    for verb in ["prs", "issues", "repos", "code", "commits"] {
-        let mut sub = Command::new(verb)
-            .arg(
-                Arg::new("query")
-                    .required(true)
-                    .num_args(1..)
-                    .value_name("QUERY"),
-            )
-            .arg(Arg::new("owner").long("owner").value_name("OWNER"))
-            .arg(limit_arg())
-            .arg(json_arg());
-        if verb != "repos" {
-            sub = sub.arg(repo_arg(false));
-        }
-        if matches!(verb, "prs" | "issues") {
-            sub = sub.arg(
-                Arg::new("state")
-                    .long("state")
-                    .value_parser(["open", "closed"]),
-            );
-        }
-        if matches!(verb, "prs" | "issues" | "commits") {
-            sub = sub.arg(Arg::new("author").long("author").value_name("LOGIN"));
-        }
-        let command_name = format!("search {verb}");
-        let extra = crate::qualifiers::args(&command_name);
-        sub = sub.mut_arg("query", |arg| {
-            arg.required(false)
-                .required_unless_present_any(crate::qualifiers::flag_names(&command_name))
-        });
-        sub = sub.args(extra);
-        command = command.subcommand(sub);
+const fn pure(name: &'static str, about: &'static str) -> Leaf {
+    Leaf {
+        name,
+        about: Some(about),
+        grammar: |command| command,
     }
-    command
 }
 
-fn pull_requests() -> Command {
-    Command::new("pr")
-        .about("Work with pull requests")
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("list")
-                .about("List pull requests")
+const SEARCHES: &[Leaf] = &[
+    Leaf {
+        name: "prs",
+        about: None,
+        grammar: |command| search(command, "prs"),
+    },
+    Leaf {
+        name: "issues",
+        about: None,
+        grammar: |command| search(command, "issues"),
+    },
+    Leaf {
+        name: "repos",
+        about: None,
+        grammar: |command| search(command, "repos"),
+    },
+    Leaf {
+        name: "code",
+        about: None,
+        grammar: |command| search(command, "code"),
+    },
+    Leaf {
+        name: "commits",
+        about: None,
+        grammar: |command| search(command, "commits"),
+    },
+];
+
+fn search(command: Command, verb: &str) -> Command {
+    let mut sub = command
+        .arg(
+            Arg::new("query")
+                .required(true)
+                .num_args(1..)
+                .value_name("QUERY"),
+        )
+        .arg(Arg::new("owner").long("owner").value_name("OWNER"))
+        .arg(limit_arg())
+        .arg(json_arg());
+    if verb != "repos" {
+        sub = sub.arg(repo_arg(false));
+    }
+    if matches!(verb, "prs" | "issues") {
+        sub = sub.arg(
+            Arg::new("state")
+                .long("state")
+                .value_parser(["open", "closed"]),
+        );
+    }
+    if matches!(verb, "prs" | "issues" | "commits") {
+        sub = sub.arg(Arg::new("author").long("author").value_name("LOGIN"));
+    }
+    let command_name = format!("search {verb}");
+    let extra = crate::qualifiers::args(&command_name);
+    sub = sub.mut_arg("query", |arg| {
+        arg.required(false)
+            .required_unless_present_any(crate::qualifiers::flag_names(&command_name))
+    });
+    sub.args(extra)
+}
+
+const PULL_REQUESTS: &[Leaf] = &[
+    Leaf {
+        name: "list",
+        about: Some("List pull requests"),
+        grammar: |command| {
+            command
                 .arg(repo_arg(true))
                 .arg(
                     Arg::new("state")
@@ -326,11 +573,14 @@ fn pull_requests() -> Command {
                 )
                 .arg(limit_arg())
                 .arg(json_arg())
-                .args(crate::qualifiers::args("pr list")),
-        )
-        .subcommand(
-            Command::new("view")
-                .about("Read one pull request's metadata, state, and head/base")
+                .args(crate::qualifiers::args("pr list"))
+        },
+    },
+    Leaf {
+        name: "view",
+        about: Some("Read one pull request's metadata, state, and head/base"),
+        grammar: |command| {
+            command
                 .arg(
                     Arg::new("comments")
                         .long("comments")
@@ -343,11 +593,14 @@ fn pull_requests() -> Command {
                 )
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
-                .arg(json_arg()),
-        )
-        .subcommand(
-            Command::new("diff")
-                .about("Read one pull request's unified diff, truncated with a marker")
+                .arg(json_arg())
+        },
+    },
+    Leaf {
+        name: "diff",
+        about: Some("Read one pull request's unified diff, truncated with a marker"),
+        grammar: |command| {
+            command
                 .arg(
                     Arg::new("patch")
                         .long("patch")
@@ -383,11 +636,14 @@ fn pull_requests() -> Command {
                         .value_delimiter(','),
                 )
                 .arg(number_arg("Pull-request number"))
-                .arg(repo_arg(true)),
-        )
-        .subcommand(
-            Command::new("checks")
-                .about("Read real check runs and statuses at the pull's head")
+                .arg(repo_arg(true))
+        },
+    },
+    Leaf {
+        name: "checks",
+        about: Some("Read real check runs and statuses at the pull's head"),
+        grammar: |command| {
+            command
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
                 .arg(json_arg())
@@ -396,11 +652,14 @@ fn pull_requests() -> Command {
                         .long("required")
                         .hide(true)
                         .action(ArgAction::SetTrue),
-                ),
-        )
-        .subcommand(
-            Command::new("review")
-                .about("Submit a review pinned to the verified head SHA")
+                )
+        },
+    },
+    Leaf {
+        name: "review",
+        about: Some("Submit a review pinned to the verified head SHA"),
+        grammar: |command| {
+            command
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
                 .arg(event_flag("approve", "Submit an APPROVE review"))
@@ -415,11 +674,14 @@ fn pull_requests() -> Command {
                         .required(true),
                 )
                 .args(body())
-                .arg(match_head_commit()),
-        )
-        .subcommand(
-            Command::new("merge")
-                .about("Merge one pull request, pinned to the verified head SHA")
+                .arg(match_head_commit())
+        },
+    },
+    Leaf {
+        name: "merge",
+        about: Some("Merge one pull request, pinned to the verified head SHA"),
+        grammar: |command| {
+            command
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
                 .arg(event_flag("merge", "Merge with a merge commit"))
@@ -440,17 +702,17 @@ fn pull_requests() -> Command {
                 )
                 .arg(match_head_commit())
                 .args(body())
-                .arg(Arg::new("subject").long("subject").short('t')),
-        )
-}
+                .arg(Arg::new("subject").long("subject").short('t'))
+        },
+    },
+];
 
-fn issues() -> Command {
-    Command::new("issue")
-        .about("Work with issues")
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("view")
-                .about("Read one issue with a bounded body")
+const ISSUES: &[Leaf] = &[
+    Leaf {
+        name: "view",
+        about: Some("Read one issue with a bounded body"),
+        grammar: |command| {
+            command
                 .arg(
                     Arg::new("comments")
                         .long("comments")
@@ -463,11 +725,14 @@ fn issues() -> Command {
                 )
                 .arg(number_arg("Issue number"))
                 .arg(repo_arg(true))
-                .arg(json_arg()),
-        )
-        .subcommand(
-            Command::new("list")
-                .about("List issues, excluding pull requests")
+                .arg(json_arg())
+        },
+    },
+    Leaf {
+        name: "list",
+        about: Some("List issues, excluding pull requests"),
+        grammar: |command| {
+            command
                 .arg(repo_arg(true))
                 .arg(
                     Arg::new("state")
@@ -479,11 +744,14 @@ fn issues() -> Command {
                 )
                 .arg(limit_arg())
                 .arg(json_arg())
-                .args(crate::qualifiers::args("issue list")),
-        )
-        .subcommand(
-            Command::new("comment")
-                .about("Post one comment on an issue or pull request")
+                .args(crate::qualifiers::args("issue list"))
+        },
+    },
+    Leaf {
+        name: "comment",
+        about: Some("Post one comment on an issue or pull request"),
+        grammar: |command| {
+            command
                 .arg(number_arg("Issue or pull-request number"))
                 .arg(repo_arg(true))
                 .args(body())
@@ -497,9 +765,10 @@ fn issues() -> Command {
                             .require_equals(true)
                             .value_parser(clap::value_parser!(bool))
                     }),
-                ),
-        )
-}
+                )
+        },
+    },
+];
 
 /// `-R owner/repo`, required wherever there is a repository to name.
 ///
