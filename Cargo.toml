@@ -43,3 +43,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(gh_foundation_fixture)"] }
 [[example]]
 name = "content-write-smoke"
 path = "tests/smoke/client.rs"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "z"
+panic = "abort"
+strip = "symbols"
