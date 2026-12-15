@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-15
+
+### Changed
+
+- `gh --help` states where each command differs from the real gh and how to find pull requests waiting on review. No command's behaviour, output or error changes.
+- Reading a command line no longer builds every command first, so command reads are faster.
+- The plugin ships as a smaller component, built with size-optimized release settings.
+
 ## [0.16.0] - 2026-12-11
 
 ### Added
