@@ -50,7 +50,7 @@ async fn broker(path: &Path, base: &str) -> Broker<InMemoryAuditLog> {
         base,
         "gh.content.write",
         &["PUT"],
-        RiskLevel::Medium,
+        (EffectKind::ExternalWrite, RiskLevel::Medium),
         1,
         policy,
     )
@@ -62,7 +62,7 @@ async fn broker_for(
     base: &str,
     capability: &str,
     methods: &[&str],
-    risk: RiskLevel,
+    (effect, risk): (EffectKind, RiskLevel),
     max_requests: u32,
     policy: &str,
 ) -> Broker<InMemoryAuditLog> {
@@ -87,12 +87,14 @@ async fn broker_for(
         .replace("\"/graphql\"", "\"/gh/graphql\"");
     let world = PolicyWorld::new(
         ["content-writer", "other"].map(|s| s.parse().expect("principal")),
-        [capability, "gh.content.read"].map(|s| {
-            (
-                s.parse().expect("capability"),
-                "gh".parse().expect("provider"),
-            )
-        }),
+        std::collections::BTreeSet::from([capability, "gh.content.read"])
+            .into_iter()
+            .map(|s| {
+                (
+                    s.parse().expect("capability"),
+                    "gh".parse().expect("provider"),
+                )
+            }),
     )
     .expect("world");
     let constraints = ExecutionConstraints {
@@ -122,7 +124,7 @@ async fn broker_for(
         capability.parse().expect("id"),
         ConstraintSet {
             provider: "gh".parse().expect("provider"),
-            effect: EffectKind::ExternalWrite,
+            effect,
             risk,
             default_secret_use: None,
             egress_profile: None,
@@ -421,7 +423,7 @@ async fn real_broker_loads_the_component_and_queues_a_pinned_pull() {
         &server.base,
         capability,
         &["GET", "POST"],
-        RiskLevel::High,
+        (EffectKind::ExternalWrite, RiskLevel::High),
         2,
         &policy,
     )
@@ -441,4 +443,75 @@ async fn real_broker_loads_the_component_and_queues_a_pinned_pull() {
         json!({"number":7,"headSha":head,"mergeQueueEntryId":"MQ_smoke","position":1,"outcome":"enqueued"})
     );
     server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_and_a_one_request_grant_ends_the_call()
+ {
+    let example = include_str!("../examples/content-write/policies.cedar");
+    let (agent, rest) = example
+        .split_once("@id(\"run-file-write\")")
+        .expect("agent grant");
+    let (_, reads) = rest
+        .split_once("@id(\"run-file-read\")")
+        .expect("read grants");
+    let policy = format!("{agent}@id(\"run-file-read\"){reads}");
+    let constraints: Value =
+        serde_yaml_ng::from_str(include_str!("../examples/content-write/constraints.yaml"))
+            .expect("constraints");
+    let granted = constraints
+        .pointer("/capabilities/gh/capabilities/gh.content.read/constraints/http/maxRequests")
+        .and_then(Value::as_u64)
+        .expect("read request bound");
+    let read = |status: u16| {
+        json!({"request":{"method":"GET","path":"/repos/octo/config/contents/config/mutable/agent.yaml","query":"ref=runs%2Fcontent-123","headers":{"accept":"application/vnd.github+json"}},
+        "response":{"status":status,"headers":{"content-type":"application/json"},"body":{"json":{"message":"Not Found"}}}})
+    };
+    let lookup = json!({"request":{"method":"GET","path":"/repos/octo/config","headers":{"accept":"application/vnd.github+json"}},
+        "response":{"status":200,"headers":{"content-type":"application/json"},"body":{"json":{"name":"config","default_branch":"main"}}}});
+    for (max_requests, steps, message) in [
+        (
+            u32::try_from(granted).expect("bound"),
+            vec![read(404), lookup],
+            Some(
+                "octo/config is visible to this credential, but path config/mutable/agent.yaml is not at ref runs/content-123 (default branch main): check the path and the ref\n",
+            ),
+        ),
+        (1, vec![read(404)], None),
+    ] {
+        let expected = steps.len();
+        let server = github::GitHub::start(steps).await;
+        let broker = broker_for(
+            &component(),
+            &server.base,
+            "gh.content.read",
+            &["GET"],
+            (EffectKind::ReadOnly, RiskLevel::Low),
+            max_requests,
+            &policy,
+        )
+        .await;
+        let (result, stdout) = invoke_for(
+            &broker,
+            "content-writer",
+            "content-writer",
+            "gh.content.read",
+            json!({"owner":"octo","repo":"config","path":"config/mutable/agent.yaml","ref":"runs/content-123"}),
+        )
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Failed, "{result:?}");
+        match message {
+            Some(message) => {
+                assert_eq!(result.exit_status.map(|status| status.get()), Some(3));
+                assert_eq!(result.detail.expect("provider message").message, message);
+            }
+            None => {
+                assert_eq!(result.exit_status, None);
+                assert_eq!(result.error.as_deref(), Some("host-call-limit"));
+            }
+        }
+        assert!(stdout.is_empty());
+        assert_eq!(server.egress(), expected);
+        server.finish().await;
+    }
 }

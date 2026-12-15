@@ -3,14 +3,14 @@
 use crate::error::ProviderError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_provider_sdk::provider::endpoint::Base;
-use dekopon_provider_sdk::provider::{HttpError, Request, Response};
+use dekopon_provider_sdk::provider::{HttpError, Request, Response, method};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    ACCEPT_JSON, MAX_CONTENT_OUT_BYTES, MAX_DIR_ENTRIES, decode, encode_path, invalid_input,
-    invalid_response, percent_encode, send_get, truncate_text, url, validate_login, validate_path,
-    validate_ref, validate_repo,
+    ACCEPT_JSON, MAX_CONTENT_OUT_BYTES, MAX_DIR_ENTRIES, MAX_MESSAGE_OUT_BYTES, MAX_REF_BYTES,
+    encode_path, github_request, http_failed, invalid_input, invalid_response, percent_encode,
+    status_error, truncate_text, url, validate_login, validate_path, validate_ref, validate_repo,
 };
 
 #[derive(Debug, Deserialize)]
@@ -27,34 +27,65 @@ struct Input {
     _allow_escape_sequences: bool,
 }
 
-/// One entry of a directory listing response.
-#[derive(Debug, Deserialize)]
-struct RawEntry {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    size: Option<u64>,
-    sha: String,
+enum Fault {
+    NotJson,
+    Missing(String),
+    WrongType(String, &'static str),
+    Rejected(String, String),
 }
 
-/// A file, symlink, or submodule response.
-#[derive(Debug, Deserialize)]
-struct RawContent {
-    #[serde(rename = "type")]
-    kind: String,
-    path: String,
-    sha: String,
-    #[serde(default)]
-    size: Option<u64>,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    encoding: Option<String>,
-    #[serde(default)]
-    target: Option<String>,
-    #[serde(default)]
-    submodule_git_url: Option<String>,
+impl Fault {
+    fn describe(&self) -> String {
+        match self {
+            Self::NotJson => "the body is not JSON".to_owned(),
+            Self::Missing(field) => format!("field {field} is missing"),
+            Self::WrongType(field, expected) => format!("field {field} is not {expected}"),
+            Self::Rejected(field, why) => format!("field {field} {why}"),
+        }
+    }
+}
+
+fn invalid(endpoint: &str, fault: Fault) -> ProviderError {
+    let message = format!(
+        "endpoint {endpoint} returned an invalid resource: {}",
+        fault.describe()
+    );
+    ProviderError::new(
+        "invalid-response",
+        truncate_text(&message, MAX_MESSAGE_OUT_BYTES).0,
+    )
+}
+
+fn label(at: &str, field: &str) -> String {
+    format!("{at}{field}")
+}
+
+fn text<'a>(object: &'a Value, at: &str, field: &str) -> Result<&'a str, Fault> {
+    optional_text(object, at, field)?.ok_or_else(|| Fault::Missing(label(at, field)))
+}
+
+fn optional_text<'a>(object: &'a Value, at: &str, field: &str) -> Result<Option<&'a str>, Fault> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(Fault::WrongType(label(at, field), "a string")),
+    }
+}
+
+fn optional_size(object: &Value, at: &str, field: &str) -> Result<Option<u64>, Fault> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| Fault::WrongType(label(at, field), "a non-negative integer")),
+    }
+}
+
+enum Lookup {
+    Visible { default_branch: String },
+    Unseen,
+    Failed(ProviderError),
 }
 
 pub(crate) fn read(
@@ -70,30 +101,32 @@ pub(crate) fn read(
         validate_ref(reference)?;
     }
 
-    let mut uri = url(
-        base,
-        &format!(
-            "/repos/{}/{}/contents/{}",
-            percent_encode(&input.owner),
-            percent_encode(&input.repo),
-            encode_path(&input.path),
-        ),
-    )?;
+    let mut route = format!(
+        "/repos/{}/{}/contents/{}",
+        percent_encode(&input.owner),
+        percent_encode(&input.repo),
+        encode_path(&input.path),
+    );
     if let Some(reference) = input.reference.as_deref() {
-        uri.push_str("?ref=");
-        uri.push_str(&percent_encode(reference));
+        route.push_str("?ref=");
+        route.push_str(&percent_encode(reference));
     }
-    let response = send_get(send, uri, ACCEPT_JSON)?;
+    let endpoint = format!("GET {route}");
+    let request = github_request(method::GET, url(base, &route)?, ACCEPT_JSON)?;
+    let response = send(request).map_err(|_| http_failed())?;
+    match response.status {
+        200 => {}
+        404 => return Err(not_found(&input, lookup(&input, base, send))),
+        _ => return Err(status_error(&response)),
+    }
 
-    // A directory is a JSON array; everything else is one object. Decide on the parsed shape
-    // rather than sniffing bytes.
-    let value = decode::<Value>(&response.body)?;
-    if value.is_array() {
-        return project_directory(&input.path, value, input.cli);
+    let value = serde_json::from_slice::<Value>(&response.body)
+        .map_err(|_| invalid(&endpoint, Fault::NotJson))?;
+    if let Value::Array(entries) = value {
+        return project_directory(&input.path, &entries, input.cli)
+            .map_err(|fault| invalid(&endpoint, fault));
     }
-    let content =
-        serde_json::from_value::<RawContent>(value.clone()).map_err(|_| invalid_response())?;
-    let mut projected = project_content(&input.path, content, input.cli)?;
+    let mut projected = project_content(&input.path, &value, input.cli, &endpoint)?;
     if input.cli && projected["type"] == "file" {
         let name = input.path.rsplit('/').next().unwrap_or_default();
         projected["name"] = json!(name);
@@ -106,33 +139,128 @@ pub(crate) fn read(
     Ok(projected)
 }
 
-fn project_directory(path: &str, value: Value, cli: bool) -> Result<Value, ProviderError> {
-    let raw = serde_json::from_value::<Vec<RawEntry>>(value).map_err(|_| invalid_response())?;
+fn lookup(
+    input: &Input,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Lookup {
+    let route = format!(
+        "/repos/{}/{}",
+        percent_encode(&input.owner),
+        percent_encode(&input.repo),
+    );
+    let request =
+        match url(base, &route).and_then(|uri| github_request(method::GET, uri, ACCEPT_JSON)) {
+            Ok(request) => request,
+            Err(error) => return Lookup::Failed(error),
+        };
+    let response = match send(request) {
+        Ok(response) => response,
+        Err(_) => return Lookup::Failed(http_failed()),
+    };
+    match response.status {
+        200 => {}
+        404 => return Lookup::Unseen,
+        _ => return Lookup::Failed(status_error(&response)),
+    }
+    let endpoint = format!("GET {route}");
+    match repository(&input.repo, &response.body) {
+        Ok(default_branch) => Lookup::Visible { default_branch },
+        Err(fault) => Lookup::Failed(invalid(&endpoint, fault)),
+    }
+}
+
+fn repository(requested: &str, body: &[u8]) -> Result<String, Fault> {
+    let value = serde_json::from_slice::<Value>(body).map_err(|_| Fault::NotJson)?;
+    if !text(&value, "", "name")?.eq_ignore_ascii_case(requested) {
+        return Err(Fault::Rejected(
+            "name".to_owned(),
+            "does not match the requested repository".to_owned(),
+        ));
+    }
+    let branch = text(&value, "", "default_branch")?;
+    if branch.is_empty() || branch.len() > MAX_REF_BYTES || branch.chars().any(char::is_control) {
+        return Err(Fault::Rejected(
+            "default_branch".to_owned(),
+            format!("is empty, longer than {MAX_REF_BYTES} bytes or holds a control character"),
+        ));
+    }
+    Ok(branch.to_owned())
+}
+
+fn not_found(input: &Input, lookup: Lookup) -> ProviderError {
+    let repository = format!("{}/{}", input.owner, input.repo);
+    let place = if input.path.is_empty() {
+        "the repository root".to_owned()
+    } else {
+        format!("path {}", input.path)
+    };
+    let message = match lookup {
+        Lookup::Visible { default_branch } => match input.reference.as_deref() {
+            Some(reference) => format!(
+                "{repository} is visible to this credential, but {place} is not at ref {reference} (default branch {default_branch}): check the path and the ref"
+            ),
+            None => format!(
+                "{repository} is visible to this credential, but {place} is not on the default branch {default_branch}: check the path"
+            ),
+        },
+        Lookup::Unseen => format!(
+            "this credential does not see repository {repository}: check the owner and name, and the credential's repository access"
+        ),
+        Lookup::Failed(error) => format!(
+            "not found, or not visible to this credential; the repository lookup that would tell which failed: {}",
+            error.message()
+        ),
+    };
+    ProviderError::new(
+        "not-found",
+        truncate_text(&message, MAX_MESSAGE_OUT_BYTES).0,
+    )
+}
+
+fn project_directory(path: &str, raw: &[Value], cli: bool) -> Result<Value, Fault> {
     let truncated = raw.len() >= MAX_DIR_ENTRIES;
-    let entries = raw
-        .into_iter()
-        .take(MAX_DIR_ENTRIES)
-        .map(|entry| {
-            if entry.name.is_empty() || entry.name.len() > 512 || entry.sha.len() > 64 {
-                return Err(invalid_response());
-            }
-            let mut row = json!({
-                "name": entry.name,
-                "type": entry.kind,
-                "size": entry.size,
-                "sha": entry.sha,
+    let mut entries = Vec::new();
+    for (index, entry) in raw.iter().enumerate() {
+        let at = format!("[{index}].");
+        if !entry.is_object() {
+            return Err(Fault::WrongType(format!("[{index}]"), "an object"));
+        }
+        let name = text(entry, &at, "name")?;
+        let kind = text(entry, &at, "type")?;
+        let size = optional_size(entry, &at, "size")?;
+        let sha = text(entry, &at, "sha")?;
+        if index >= MAX_DIR_ENTRIES {
+            continue;
+        }
+        if name.is_empty() || name.len() > 512 {
+            return Err(Fault::Rejected(
+                label(&at, "name"),
+                "is empty or longer than 512 bytes".to_owned(),
+            ));
+        }
+        if sha.len() > 64 {
+            return Err(Fault::Rejected(
+                label(&at, "sha"),
+                "is longer than 64 bytes".to_owned(),
+            ));
+        }
+        let mut row = json!({
+            "name": name,
+            "type": kind,
+            "size": size,
+            "sha": sha,
+        });
+        if cli {
+            row["path"] = json!(if path.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{path}/{name}")
             });
-            if cli {
-                row["path"] = json!(if path.is_empty() {
-                    entry.name.clone()
-                } else {
-                    format!("{path}/{}", entry.name)
-                });
-                row["gitSHA"] = row["sha"].clone();
-            }
-            Ok(row)
-        })
-        .collect::<Result<Vec<_>, ProviderError>>()?;
+            row["gitSHA"] = row["sha"].clone();
+        }
+        entries.push(row);
+    }
     Ok(json!({
         "type": "dir",
         "path": path,
@@ -143,56 +271,94 @@ fn project_directory(path: &str, value: Value, cli: bool) -> Result<Value, Provi
 
 fn project_content(
     requested_path: &str,
-    content: RawContent,
+    value: &Value,
     cli: bool,
+    endpoint: &str,
 ) -> Result<Value, ProviderError> {
+    let bad = |fault| invalid(endpoint, fault);
+    let kind = text(value, "", "type").map_err(bad)?;
+    let path = text(value, "", "path").map_err(bad)?;
+    let sha = text(value, "", "sha").map_err(bad)?;
+    let size = optional_size(value, "", "size").map_err(bad)?;
     // The path echo binds the response to the request; a mismatch is a broken or hostile reply.
-    if content.path != requested_path {
-        return Err(invalid_response());
+    if path != requested_path {
+        return Err(bad(Fault::Rejected(
+            "path".to_owned(),
+            "does not match the requested path".to_owned(),
+        )));
     }
-    match content.kind.as_str() {
-        "file" => project_file(content, cli),
+    match kind {
+        "file" => project_file(value, path, sha, size, cli, endpoint),
         "symlink" | "submodule" => {
-            let target = content
-                .target
-                .or(content.submodule_git_url)
+            let target = optional_text(value, "", "target")
+                .and_then(|target| match target {
+                    Some(target) => Ok(Some(target)),
+                    None => optional_text(value, "", "submodule_git_url"),
+                })
+                .map_err(bad)?
                 .filter(|target| !target.is_empty() && target.len() <= 1024);
             Ok(json!({
-                "type": content.kind,
-                "path": content.path,
+                "type": kind,
+                "path": path,
                 "target": target,
             }))
         }
-        _ => Err(invalid_response()),
+        _ => Err(bad(Fault::Rejected(
+            "type".to_owned(),
+            "is not file, symlink or submodule".to_owned(),
+        ))),
     }
 }
 
-pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, ProviderError> {
+fn base64_bytes(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
     // GitHub wraps base64 with newlines; strip all ASCII whitespace before decoding.
     let compact = raw
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect::<Vec<u8>>();
-    STANDARD.decode(&compact).map_err(|_| invalid_response())
+    STANDARD.decode(&compact)
+}
+
+pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, ProviderError> {
+    base64_bytes(raw).map_err(|_| invalid_response())
 }
 
 /// Decodes a file body and re-projects it bounded: UTF-8 text when valid, base64 otherwise.
-fn project_file(content: RawContent, cli: bool) -> Result<Value, ProviderError> {
-    match content.encoding.as_deref() {
+fn project_file(
+    value: &Value,
+    path: &str,
+    sha: &str,
+    size: Option<u64>,
+    cli: bool,
+    endpoint: &str,
+) -> Result<Value, ProviderError> {
+    let bad = |fault| invalid(endpoint, fault);
+    match optional_text(value, "", "encoding").map_err(bad)? {
         Some("base64") => {}
         Some("none") => {
             return Err(ProviderError::new(
                 "invalid-response",
                 format!(
                     "gh: file is {} bytes, over GitHub's 1 MB contents API limit",
-                    content.size.unwrap_or_default()
+                    size.unwrap_or_default()
                 ),
             ));
         }
-        _ => return Err(invalid_response()),
+        Some(_) => {
+            return Err(bad(Fault::Rejected(
+                "encoding".to_owned(),
+                "is not base64".to_owned(),
+            )));
+        }
+        None => return Err(bad(Fault::Missing("encoding".to_owned()))),
     }
-    let raw = content.content.ok_or_else(invalid_response)?;
-    let bytes = decode_base64(&raw)?;
+    let raw = text(value, "", "content").map_err(bad)?;
+    let bytes = base64_bytes(raw).map_err(|error| {
+        bad(Fault::Rejected(
+            "content".to_owned(),
+            format!("is not base64: {error}"),
+        ))
+    })?;
 
     let (encoding, mut text, kept) = match core::str::from_utf8(&bytes) {
         Ok(text) => {
@@ -221,9 +387,9 @@ fn project_file(content: RawContent, cli: bool) -> Result<Value, ProviderError> 
 
     Ok(json!({
         "type": "file",
-        "path": content.path,
-        "sha": content.sha,
-        "size": content.size,
+        "path": path,
+        "sha": sha,
+        "size": size,
         "encoding": encoding,
         "content": text,
         "contentTruncated": truncated,
@@ -599,14 +765,232 @@ mod tests {
         assert_eq!(error.code(), "invalid-response");
     }
 
+    fn counted(
+        expected: Vec<(
+            &'static str,
+            Result<
+                dekopon_provider_sdk::provider::Response,
+                dekopon_provider_sdk::provider::HttpError,
+            >,
+        )>,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::error::ProviderError> {
+        use std::{cell::Cell, rc::Rc};
+        let seen = Rc::new(Cell::new(0));
+        let total = expected.len();
+        let steps = expected
+            .into_iter()
+            .map(|(uri, reply)| {
+                let counted = Rc::clone(&seen);
+                step(
+                    move |request| {
+                        counted.set(counted.get() + 1);
+                        assert_eq!(request.method, "GET");
+                        assert_eq!(request.uri, uri);
+                        assert!(request.body.is_empty());
+                    },
+                    reply,
+                )
+            })
+            .collect();
+        let result = invoke_with(&capability("gh.content.read"), input, scripted(steps));
+        assert_eq!(seen.get(), total, "every scripted request was sent");
+        result
+    }
+
+    const READ: &str =
+        "https://api.github.com/repos/octo/hello/contents/src/gone.rs?ref=feature%2Fx";
+    const LOOKUP: &str = "https://api.github.com/repos/octo/hello";
+
+    fn repository(name: &str) -> serde_json::Value {
+        json!({"name": name, "private": true, "default_branch": "main", "fork": false, "updated_at": "2026-12-01T00:00:00Z"})
+    }
+
     #[test]
-    fn missing_files_are_not_found() {
-        let error = invoke_with(
-            &capability("gh.content.read"),
-            json!({"owner": "octo", "repo": "hello", "path": "gone.txt"}),
-            scripted(vec![step(|_| {}, json_response(404, &json!({})))]),
+    fn a_missing_path_in_a_visible_repository_names_the_default_branch_and_the_ref_after_one_lookup()
+     {
+        let error = counted(
+            vec![
+                (READ, json_response(404, &json!({"message": "Not Found"}))),
+                (LOOKUP, json_response(200, &repository("Hello"))),
+            ],
+            json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
         )
-        .expect_err("missing file fails");
+        .expect_err("missing path fails");
         assert_eq!(error.code(), "not-found");
+        assert_eq!(
+            error.message(),
+            "octo/hello is visible to this credential, but path src/gone.rs is not at ref feature/x (default branch main): check the path and the ref"
+        );
+
+        let error = counted(
+            vec![
+                (
+                    "https://api.github.com/repos/octo/hello/contents/",
+                    json_response(404, &json!({"message": "This repository is empty."})),
+                ),
+                (LOOKUP, json_response(200, &repository("hello"))),
+            ],
+            json!({"owner": "octo", "repo": "hello", "path": ""}),
+        )
+        .expect_err("empty repository has no root");
+        assert_eq!(
+            error.message(),
+            "octo/hello is visible to this credential, but the repository root is not on the default branch main: check the path"
+        );
+    }
+
+    #[test]
+    fn only_a_second_404_says_the_credential_does_not_see_the_repository() {
+        let error = counted(
+            vec![
+                (READ, json_response(404, &json!({"message": "Not Found"}))),
+                (LOOKUP, json_response(404, &json!({"message": "Not Found"}))),
+            ],
+            json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
+        )
+        .expect_err("unseen repository fails");
+        assert_eq!(error.code(), "not-found");
+        assert_eq!(
+            error.message(),
+            "this credential does not see repository octo/hello: check the owner and name, and the credential's repository access"
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_fails_another_way_keeps_the_ambiguous_answer_and_says_why() {
+        let ambiguous = "not found, or not visible to this credential; the repository lookup that would tell which failed: ";
+        for (reply, cause) in [
+            (
+                crate::testutil::response_with_headers(
+                    403,
+                    &[("x-accepted-github-permissions", "metadata=read")],
+                    &json!({}),
+                ),
+                "credential lacks a permission this call needs; GitHub accepts: metadata=read",
+            ),
+            (
+                json_response(500, &json!({})),
+                "endpoint returned an unexpected status",
+            ),
+            (
+                Err(dekopon_provider_sdk::provider::HttpError {
+                    code: dekopon_provider_sdk::provider::HttpErrorCode::Denied,
+                    message: "request ceiling".to_owned(),
+                }),
+                "broker HTTP request failed",
+            ),
+            (
+                json_response(200, &repository("other")),
+                "endpoint GET /repos/octo/hello returned an invalid resource: field name does not match the requested repository",
+            ),
+            (
+                json_response(200, &json!({"name": "hello"})),
+                "endpoint GET /repos/octo/hello returned an invalid resource: field default_branch is missing",
+            ),
+        ] {
+            let error = counted(
+                vec![(READ, json_response(404, &json!({}))), (LOOKUP, reply)],
+                json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
+            )
+            .expect_err("missing path fails");
+            assert_eq!(error.code(), "not-found");
+            assert_eq!(error.message(), format!("{ambiguous}{cause}"));
+        }
+    }
+
+    #[test]
+    fn no_failure_but_a_404_on_the_content_read_spends_a_lookup() {
+        for (status, code) in [
+            (401_u16, "unauthorized"),
+            (403, "forbidden"),
+            (422, "unprocessable"),
+            (429, "rate-limited"),
+            (500, "unexpected-status"),
+        ] {
+            let error = counted(
+                vec![(READ, json_response(status, &json!({})))],
+                json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
+            )
+            .expect_err("non-200 fails");
+            assert_eq!(error.code(), code, "status {status}");
+        }
+        let error = counted(
+            vec![(
+                READ,
+                Err(dekopon_provider_sdk::provider::HttpError {
+                    code: dekopon_provider_sdk::provider::HttpErrorCode::Denied,
+                    message: "refused".to_owned(),
+                }),
+            )],
+            json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
+        )
+        .expect_err("transport failure fails");
+        assert_eq!(error.message(), "broker HTTP request failed");
+    }
+
+    #[test]
+    fn an_invalid_resource_names_the_endpoint_and_the_field_that_failed() {
+        let endpoint = "endpoint GET /repos/octo/hello/contents/src/gone.rs?ref=feature%2Fx returned an invalid resource";
+        for (body, problem) in [
+            (
+                json!({"type": "file", "path": "src/gone.rs", "size": 1, "encoding": "base64", "content": "eA=="}),
+                "field sha is missing",
+            ),
+            (
+                json!({"type": "file", "path": "src/gone.rs", "sha": "abc", "size": "1", "encoding": "base64", "content": "eA=="}),
+                "field size is not a non-negative integer",
+            ),
+            (
+                json!({"type": "file", "path": "src/gone.rs", "sha": "abc", "encoding": "base64"}),
+                "field content is missing",
+            ),
+            (
+                json!({"type": "file", "path": "src/gone.rs", "sha": "abc", "content": "eA=="}),
+                "field encoding is missing",
+            ),
+            (
+                json!({"type": "file", "path": "src/gone.rs", "sha": "abc", "encoding": "base64", "content": "e!=="}),
+                "field content is not base64: Invalid symbol 33, offset 1.",
+            ),
+            (
+                json!({"type": "file", "path": "src/other.rs", "sha": "abc", "encoding": "base64", "content": "eA=="}),
+                "field path does not match the requested path",
+            ),
+            (
+                json!({"type": "dir", "path": "src/gone.rs", "sha": "abc"}),
+                "field type is not file, symlink or submodule",
+            ),
+            (
+                json!([{"name": "a.rs", "type": "file", "sha": "s0"}, {"name": "b.rs", "type": "file"}]),
+                "field [1].sha is missing",
+            ),
+            (
+                json!([{"name": "a.rs", "type": "file", "sha": "s0"}, {"name": "", "type": "file", "sha": "s1"}]),
+                "field [1].name is empty or longer than 512 bytes",
+            ),
+            (json!(["a.rs"]), "field [0] is not an object"),
+        ] {
+            let error = counted(
+                vec![(READ, json_response(200, &body))],
+                json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
+            )
+            .expect_err("invalid resource fails");
+            assert_eq!(error.code(), "invalid-response");
+            assert_eq!(error.message(), format!("{endpoint}: {problem}"), "{body}");
+        }
+        let error = counted(
+            vec![(
+                READ,
+                Ok(dekopon_provider_sdk::provider::Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"<html>".to_vec(),
+                }),
+            )],
+            json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
+        )
+        .expect_err("non-JSON body fails");
+        assert_eq!(error.message(), format!("{endpoint}: the body is not JSON"));
     }
 }

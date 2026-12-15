@@ -328,6 +328,23 @@ capabilities you enable (Read unless marked Write):
 | `not-found` | `not found, or not visible to this credential` | Check the resource spelling and the token's repository access; a 404 does not prove absence. |
 | `rate-limited` | GitHub's requested wait, quota refill time, or a one-minute minimum wait | Use the message to decide whether to retry. |
 
+A 404 from `gh.content.read` (`repo read-file`, `repo read-dir`) is followed by one
+`GET /repos/OWNER/REPO` with the same credential and grant, so the read spends two of its
+requests. No other capability makes this lookup, and nothing is retried. Grant it
+`maxRequests: 2` or more: under a grant of one, the broker ends the call with `host-call-limit`
+when the lookup is attempted, and the 404 is lost. The `not-found` message then says which of
+three things happened:
+
+| Message starts | Meaning |
+|---|---|
+| `OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)`, or `... is not on the default branch B` without a ref | The repository answered; the path is wrong, or the ref doesn't exist. |
+| `this credential does not see repository OWNER/REPO` | The lookup was a 404 too: the owner or name is wrong, or the credential has no access to the repository. |
+| `not found, or not visible to this credential; the repository lookup that would tell which failed: REASON` | The lookup failed some other way (a refusal, a rate limit, a transport failure); REASON is its own error. |
+
+A content reply GitHub mangles is `invalid-response` with `endpoint GET /repos/... returned an
+invalid resource: field F ...`, naming the request and the field that is missing, of the wrong
+type, or doesn't echo the request.
+
 Accepted GitHub permissions take precedence over OAuth scopes when both headers are present.
 A 403 with `Retry-After` or `x-ratelimit-remaining: 0` reports `rate-limited`, as does
 every 429. Retry-After seconds take precedence over a quota reset with a valid GitHub
