@@ -32,6 +32,8 @@ forbid(principal, action == Dekopon::Action::"gh.content.read", resource)
 when { context has request }
 unless { context.request.method == "GET"
     && context.request.url.host == "api.github.com"
-    && context.request.url.path == "/repos/octo/config/contents/config/mutable/agent.yaml"
-    && context.request.url has query
-    && context.request.url.query == "ref=runs%2Fcontent-123" };
+    && ((context.request.url.path == "/repos/octo/config/contents/config/mutable/agent.yaml"
+         && context.request.url has query
+         && context.request.url.query == "ref=runs%2Fcontent-123")
+        || (context.request.url.path == "/repos/octo/config"
+            && !(context.request.url has query))) };

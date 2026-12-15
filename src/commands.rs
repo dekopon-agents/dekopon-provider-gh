@@ -37,6 +37,12 @@ Open pull requests and their reviews:
   gh api graphql --paginate -F owner=OWNER -F name=REPO -f query='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){pullRequests(first:50,states:OPEN,after:$endCursor){nodes{number isDraft reviewDecision reviewRequests(first:100){totalCount nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug}}}} reviews(first:100){totalCount nodes{state author{__typename login}}}} pageInfo{hasNextPage endCursor}}}}'
 reviewRequests is who has been asked; a null requestedReviewer is a team this credential can't see. Reviews by a User are the human ones. reviewDecision is whether the branch's rules still require an approval.";
 
+const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:
+  \"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.
+  \"this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.
+  \"not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.
+\"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.";
+
 const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
 
 /// Runs one `gh …` argv the way the upstream tool would.
@@ -436,6 +442,7 @@ const REPOSITORIES: &[Leaf] = &[
                         .value_parser(clap::value_parser!(bool)),
                 )
                 .arg(json_arg())
+                .after_help(READ_ERRORS)
         },
     },
     Leaf {
@@ -447,6 +454,7 @@ const REPOSITORIES: &[Leaf] = &[
                 .arg(repo_arg(true))
                 .arg(Arg::new("ref").long("ref").value_name("REF"))
                 .arg(json_arg())
+                .after_help(READ_ERRORS)
         },
     },
     Leaf {

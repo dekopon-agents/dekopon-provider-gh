@@ -416,6 +416,26 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             ],
         ),
         (
+            &["repo", "read-file", "--help"],
+            &[
+                "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:",
+                "\"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.",
+                "\"this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.",
+                "\"not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.",
+                "\"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.",
+            ],
+        ),
+        (
+            &["repo", "read-dir", "--help"],
+            &[
+                "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:",
+                "\"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.",
+                "\"this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.",
+                "\"not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.",
+                "\"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.",
+            ],
+        ),
+        (
             &["issue", "list", "--help"],
             &["At most 100; 30 if omitted"],
         ),

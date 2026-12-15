@@ -14,7 +14,8 @@ request forbid checks every emitted PUT's exact host/path, absent query and JSON
 JSON must fit 16 KiB. Missing branch, malformed JSON, non-record or opaque body refuses;
 policy evaluation errors deny. Changing `baseUrl` requires an owner-authored matching fence,
 not a model input. The separate content read permits only GET with the exact serialized
-`ref=runs%2Fcontent-123` query; a no-query write fence must never be copied onto reads.
+`ref=runs%2Fcontent-123` query, plus the no-query `GET /repos/octo/config` lookup a 404 makes
+(two requests); a no-query write fence must never be copied onto reads.
 
 From the provider root, after the pinned build:
 
