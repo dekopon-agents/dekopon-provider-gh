@@ -25,8 +25,10 @@ fn json_arg() -> Arg {
         .num_args(0..=1)
         .default_missing_value("")
 }
-fn limit() -> Arg {
-    value("limit", Some('L')).value_parser(clap::value_parser!(u64).range(1..=100))
+fn limit(help: &'static str) -> Arg {
+    value("limit", Some('L'))
+        .value_parser(clap::value_parser!(u64).range(1..=100))
+        .help(help)
 }
 fn workflow() -> Arg {
     Arg::new("workflow").required(true)
@@ -80,7 +82,7 @@ pub(crate) const WORKFLOWS: &[Leaf] = &[
         grammar: |command| {
             command
                 .arg(repo())
-                .arg(limit())
+                .arg(limit("At most 100; 50 if omitted"))
                 .arg(flag("all", Some('a')))
                 .arg(json_arg())
         },
@@ -135,7 +137,7 @@ pub(crate) const CACHES: &[Leaf] = &[
         grammar: |command| {
             command
                 .arg(repo())
-                .arg(limit())
+                .arg(limit("At most 100; 30 if omitted"))
                 .arg(json_arg())
                 .arg(value("order", Some('O')).value_parser(["asc", "desc"]))
                 .arg(value("sort", Some('S')).value_parser([

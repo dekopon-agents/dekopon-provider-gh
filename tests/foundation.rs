@@ -51,9 +51,10 @@ fn valid_refusal_argv(command: &str) -> Vec<String> {
 fn whole_command(kind: unavailable::Kind) -> bool {
     match kind {
         unavailable::Kind::Command => true,
-        unavailable::Kind::Flag | unavailable::Kind::UnscopedSearch | unavailable::Kind::Syntax => {
-            false
-        }
+        unavailable::Kind::Flag
+        | unavailable::Kind::Unlisted
+        | unavailable::Kind::UnscopedSearch
+        | unavailable::Kind::Syntax => false,
     }
 }
 
@@ -68,7 +69,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
     let mut cases = 0;
     for entry in unavailable::entries() {
         match entry.kind {
-            unavailable::Kind::Syntax => continue,
+            unavailable::Kind::Syntax | unavailable::Kind::Unlisted => continue,
             unavailable::Kind::Command
             | unavailable::Kind::Flag
             | unavailable::Kind::UnscopedSearch => {}
@@ -98,9 +99,9 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
                     match entry.kind {
                         unavailable::Kind::Command => String::new(),
                         unavailable::Kind::Flag => format!(" --{name}"),
-                        unavailable::Kind::UnscopedSearch | unavailable::Kind::Syntax => {
-                            unreachable!()
-                        }
+                        unavailable::Kind::Unlisted
+                        | unavailable::Kind::UnscopedSearch
+                        | unavailable::Kind::Syntax => unreachable!(),
                     }
                 }
                 None => String::new(),

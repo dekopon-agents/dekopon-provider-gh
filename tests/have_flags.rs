@@ -1385,3 +1385,156 @@ async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_en
         json!([page(true), page(false)])
     );
 }
+
+fn shell_words(line: &str) -> Vec<String> {
+    let (mut words, mut word, mut quoted, mut started) = (vec![], String::new(), false, false);
+    for c in line.chars() {
+        match c {
+            '\'' => (quoted, started) = (!quoted, true),
+            ' ' if !quoted && started => {
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+            ' ' if !quoted => {}
+            _ => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    assert!(!quoted, "unbalanced quote in {line}");
+    words.extend(started.then_some(word));
+    words
+}
+
+fn review_pull(
+    number: u32,
+    draft: bool,
+    decision: Option<&str>,
+    requested: Value,
+    reviews: Value,
+) -> Value {
+    let requested = requested.as_array().expect("requested reviewers").clone();
+    let reviews = reviews.as_array().expect("reviews").clone();
+    json!({"number":number,"isDraft":draft,"reviewDecision":decision,
+        "reviewRequests":{"totalCount":requested.len(),"nodes":requested.into_iter().map(|reviewer| json!({"requestedReviewer":reviewer})).collect::<Vec<_>>()},
+        "reviews":{"totalCount":reviews.len(),"nodes":reviews}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_review_query_api_help_prints_runs_as_printed_over_two_pages_of_open_pull_requests() {
+    let CommandRunOutcome::Rendered { stdout, status, .. } = registry()
+        .await
+        .run_command("gh", &["api".to_owned(), "--help".to_owned()], false)
+        .await
+        .expect("api help")
+    else {
+        panic!("api help must render")
+    };
+    assert_eq!(status, 0);
+    let printed = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("gh api graphql "))
+        .expect("api help prints the review query");
+    let mut argv = shell_words(
+        &printed
+            .replace("owner=OWNER", "owner=octo")
+            .replace("name=REPO", "name=hello"),
+    );
+    assert_eq!(argv.remove(0), "gh");
+    let query = argv
+        .iter()
+        .find_map(|word| word.strip_prefix("query="))
+        .expect("the printed command carries its query")
+        .to_owned();
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &argv, false)
+        .await
+        .expect("review query")
+    else {
+        panic!("the printed review query must propose")
+    };
+    assert_eq!(capability.as_str(), "gh.graphql.execute");
+    let page = |nodes: Value, next: Option<&str>| {
+        json!({"data":{"repository":{"pullRequests":{"nodes":nodes,
+            "pageInfo":{"hasNextPage":next.is_some(),"endCursor":next}}}}})
+    };
+    let user = |state: &str, kind: &str| json!({"state":state,"author":{"__typename":kind,"login":"someone"}});
+    let first = page(
+        json!([
+            review_pull(
+                1,
+                false,
+                Some("REVIEW_REQUIRED"),
+                json!([{"__typename":"User","login":"octocat"}]),
+                json!([])
+            ),
+            review_pull(
+                2,
+                false,
+                Some("REVIEW_REQUIRED"),
+                json!([{"__typename":"Team","slug":"maintainers"}]),
+                json!([user("COMMENTED", "User")])
+            ),
+            review_pull(3, false, Some("REVIEW_REQUIRED"), json!([null]), json!([])),
+        ]),
+        Some("Y3Vyc29yOjM="),
+    );
+    let second = page(
+        json!([
+            review_pull(
+                4,
+                false,
+                Some("REVIEW_REQUIRED"),
+                json!([]),
+                json!([user("COMMENTED", "Bot")])
+            ),
+            review_pull(
+                5,
+                true,
+                None,
+                json!([{"__typename":"User","login":"octocat"}]),
+                json!([])
+            ),
+            review_pull(6, false, Some("REVIEW_REQUIRED"), json!([]), json!([])),
+        ]),
+        None,
+    );
+    let steps = vec![
+        exchange(
+            "/graphql",
+            "POST",
+            json!({"query":query,"variables":{"owner":"octo","name":"hello"}}),
+            first.clone(),
+        ),
+        exchange(
+            "/graphql",
+            "POST",
+            json!({"query":query,"variables":{"owner":"octo","name":"hello","endCursor":"Y3Vyc29yOjM="}}),
+            second.clone(),
+        ),
+    ];
+    let (status, stderr, stdout) = invoke(capability.as_str(), input, steps).await;
+    assert_eq!(status, 0, "{stderr}");
+    let pages = String::from_utf8(stdout)
+        .expect("UTF-8 pages")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON page per line"))
+        .collect::<Vec<_>>();
+    assert_eq!(pages, [first, second]);
+    let numbers = pages
+        .iter()
+        .flat_map(|page| {
+            page["data"]["repository"]["pullRequests"]["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .map(|pull| pull["number"].as_u64().expect("number"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6]);
+}
