@@ -6,6 +6,7 @@ use dekopon_provider_sdk::provider::Usage;
 pub(crate) enum Kind {
     Command,
     Flag,
+    Unlisted,
     UnscopedSearch,
     Syntax,
 }
@@ -65,6 +66,7 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
         let kind = match fields.next().expect("entry kind") {
             "command" => Kind::Command,
             "flag" => Kind::Flag,
+            "unlisted" => Kind::Unlisted,
             "scope" => Kind::UnscopedSearch,
             "syntax" => Kind::Syntax,
             _ => unreachable!("closed entry kinds"),
@@ -86,6 +88,7 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
             "W12" => "needs local executable support",
             "W13" => "needs a local configuration store",
             "W14" => "needs a host-shell completion hook",
+            "B1" => "not built",
             "X1" | "X2" | "X3" | "X4" | "X5" | "X6" | "X7" => "by policy",
             _ => unreachable!("closed inventory reasons"),
         };
@@ -197,14 +200,16 @@ fn below(path: &str, ancestor: &str) -> bool {
 
 fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
     let mut help = String::new();
+    let mut jq = false;
     for entry in entries {
         let path = entry.command;
         match entry.kind {
             Kind::Syntax => {}
             Kind::Command => help.push_str(&format!("  gh {path} ({})\n", entry.reason)),
-            Kind::Flag => {
+            Kind::Flag | Kind::Unlisted => {
                 for flag in entry.flags() {
                     let name = flag.name;
+                    jq |= name == "jq";
                     let short = flag
                         .short
                         .map_or(String::new(), |short| format!("/-{short}"));
@@ -216,6 +221,9 @@ fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
                 entry.reason
             )),
         }
+    }
+    if jq {
+        help.push_str("Pipe the output to jq instead of --jq.\n");
     }
     if help.is_empty() {
         help
@@ -233,6 +241,9 @@ fn complete(mut command: Command, entries: &[Entry], existing: bool) -> Command 
             Parsing::PassThrough | Parsing::NoPositionals | Parsing::Group => {
                 parsing = &entry.parsing;
             }
+        }
+        if matches!(entry.kind, Kind::Unlisted) {
+            continue;
         }
         for flag in entry.flags() {
             if command.get_arguments().any(|arg| arg.get_id() == flag.name) {
@@ -330,7 +341,14 @@ pub(crate) fn expand(shell: Command, supported: fn(&str) -> Option<Command>) -> 
     }) else {
         return shell;
     };
-    let command = complete(command, &own, existing).after_help(exclusion_help(own.into_iter()));
+    let command = complete(command, &own, existing);
+    let exclusions = exclusion_help(own.into_iter());
+    let help = match command.get_after_help() {
+        Some(own) if !exclusions.is_empty() => format!("{own}\n\n{exclusions}"),
+        Some(own) => own.to_string(),
+        None => exclusions,
+    };
+    let command = command.after_help(help);
     let mut command =
         required_globals(command, &inherited, &path).display_order(shell.get_display_order());
     if let (Some(name), Some(display)) = (shell.get_bin_name(), shell.get_display_name()) {
@@ -417,7 +435,7 @@ pub(crate) fn refusal(matches: &ArgMatches) -> Option<Usage> {
     let command = words.join(" ");
     for entry in entries().filter(|entry| entry.command == command) {
         match entry.kind {
-            Kind::Syntax => {}
+            Kind::Syntax | Kind::Unlisted => {}
             Kind::Command => return Some(Usage::new(message(&entry, ""))),
             Kind::Flag => {
                 for flag in entry.flags() {

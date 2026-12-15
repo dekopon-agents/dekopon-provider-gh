@@ -100,7 +100,8 @@ clap usage errors. Unbuilt Buildable commands retain their base clap usage error
 refused flag is present alongside valid upstream options. Required arguments on supported
 commands stay required; flag refusals name the canonical long flag and scope refusals name the
 missing `--owner` or `-R` scope. Registry arities distinguish booleans from value-taking options.
-Syntax rows supply clap's closed option grammar for unbuilt commands. Hidden command and
+Syntax rows supply clap's closed option grammar for unbuilt commands. Unlisted rows name, in help
+only, upstream flags a supported command does not declare; its parsing and errors stay as they are. Hidden command and
 flag declarations let clap resolve aliases, inherited options, values, shorthand clusters, and
 separators before selecting a refusal. They expose no new capability inputs or HTTP authority.
 The component uses the standard SDK export and clap parser, with no second argv tokenizer.

@@ -161,7 +161,7 @@ fn every_visible_registry_exclusion_has_a_reason_on_real_component_group_help() 
         match entry.kind {
             unavailable::Kind::Syntax => continue,
             unavailable::Kind::Command => subjects.push(format!("gh {}", entry.command)),
-            unavailable::Kind::Flag => {
+            unavailable::Kind::Flag | unavailable::Kind::Unlisted => {
                 for flag in entry.flags() {
                     let short = flag
                         .short
@@ -329,4 +329,121 @@ fn an_error_raised_before_a_command_is_read_still_shows_the_help_for_it() {
         assert_eq!(status, 2, "{argv:?}");
         assert!(stderr.contains(help), "{argv:?}: {stderr}");
     }
+}
+
+#[test]
+fn flags_the_real_gh_has_and_this_grammar_does_not_declare_are_named_on_their_help() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for (argv, lines) in [
+        (
+            &["pr", "checks", "--help"][..],
+            &["gh pr checks --required (not built)"][..],
+        ),
+        (
+            &["pr", "merge", "--help"],
+            &[
+                "gh pr merge --admin (not built)",
+                "gh pr merge --author-email (not built)",
+                "gh pr merge --auto (not built)",
+                "gh pr merge --delete-branch (not built)",
+                "gh pr merge --disable-auto (not built)",
+            ],
+        ),
+        (
+            &["repo", "read-file", "--help"],
+            &["gh repo read-file --output (needs a local filesystem)"],
+        ),
+        (
+            &["repo", "view", "--help"],
+            &["gh repo view --branch (not built)"],
+        ),
+    ] {
+        let help = page(&runtime, &registry, argv);
+        let listed = help
+            .split_once("Not available in this environment:\n")
+            .unwrap_or_else(|| panic!("{argv:?} has no unavailable list: {help}"))
+            .1;
+        for line in lines {
+            assert!(
+                listed.lines().any(|candidate| candidate.trim() == *line),
+                "{argv:?} must list {line}: {help}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for (argv, phrases) in [
+        (
+            &["api", "--help"][..],
+            &[
+                "Only graphql takes -f, -F, --input, --paginate, --slurp and --silent; other routes refuse them",
+                "a request is at most 64 KiB",
+                "-F reads no @file except query=@-",
+                "fills in no {owner} or {repo}",
+                "declares $endCursor and selects pageInfo{hasNextPage endCursor}",
+                "Only the outermost list pages; a longer list inside each row is cut, and only its totalCount shows it",
+                "a null requestedReviewer is a team this credential can't see",
+                "Reviews by a User are the human ones",
+                "reviewDecision is whether the branch's rules still require an approval",
+                "(not yet limited by operation or repository)",
+                "Pipe the output to jq instead of --jq.",
+            ][..],
+        ),
+        (
+            &["pr", "list", "--help"],
+            &[
+                "--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.",
+                "With --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.",
+                "At most 100; 30 if omitted",
+                "Pipe the output to jq instead of --jq.",
+            ],
+        ),
+        (
+            &["pr", "view", "--help"],
+            &[
+                "--json reviewRequests leaves out a team this credential can't see, as the real gh does.",
+            ],
+        ),
+        (
+            &["pr", "diff", "--help"],
+            &[
+                "Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. The diff is cut at 192 KiB.",
+            ],
+        ),
+        (
+            &["issue", "list", "--help"],
+            &["At most 100; 30 if omitted"],
+        ),
+        (&["repo", "list", "--help"], &["At most 100; 30 if omitted"]),
+        (
+            &["search", "prs", "--help"],
+            &["At most 100; 30 if omitted"],
+        ),
+        (
+            &["search", "code", "--help"],
+            &["At most 100; 30 if omitted"],
+        ),
+        (
+            &["cache", "list", "--help"],
+            &["At most 100; 30 if omitted"],
+        ),
+        (&["run", "list", "--help"], &["At most 100; 20 if omitted"]),
+        (
+            &["workflow", "list", "--help"],
+            &["At most 100; 50 if omitted"],
+        ),
+    ] {
+        let help = page(&runtime, &registry, argv);
+        for phrase in phrases {
+            assert!(help.contains(phrase), "{argv:?} must say {phrase}: {help}");
+        }
+        assert!(!help.contains("IDEA-"), "{argv:?}: {help}");
+    }
+    let root = page(&runtime, &registry, &["--help"]);
+    assert!(!root.contains("IDEA-"), "{root}");
 }

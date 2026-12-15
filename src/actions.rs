@@ -1217,7 +1217,8 @@ pub(crate) fn list_args(command: Command) -> Command {
             Arg::new("limit")
                 .long("limit")
                 .short('L')
-                .value_parser(clap::value_parser!(u64).range(1..=100)),
+                .value_parser(clap::value_parser!(u64).range(1..=100))
+                .help("At most 100; 20 if omitted"),
         )
         .arg(boolean("all", Some('a')));
     for (name, short) in [

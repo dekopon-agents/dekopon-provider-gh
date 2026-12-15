@@ -29,6 +29,14 @@ use serde_json::{Map, Value, json};
 
 use crate::ids;
 
+const API_LIMITS: &str = "Only graphql takes -f, -F, --input, --paginate, --slurp and --silent; other routes refuse them as not available in this environment.
+graphql: a request is at most 64 KiB. -F reads no @file except query=@- (the piped document) and fills in no {owner} or {repo}.
+--paginate: the query declares $endCursor and selects pageInfo{hasNextPage endCursor}. Only the outermost list pages; a longer list inside each row is cut, and only its totalCount shows it.
+
+Open pull requests and their reviews:
+  gh api graphql --paginate -F owner=OWNER -F name=REPO -f query='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){pullRequests(first:50,states:OPEN,after:$endCursor){nodes{number isDraft reviewDecision reviewRequests(first:100){totalCount nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug}}}} reviews(first:100){totalCount nodes{state author{__typename login}}}} pageInfo{hasNextPage endCursor}}}}'
+reviewRequests is who has been asked; a null requestedReviewer is a team this credential can't see. Reviews by a User are the human ones. reviewDecision is whether the branch's rules still require an approval.";
+
 const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
 
 /// Runs one `gh …` argv the way the upstream tool would.
@@ -197,10 +205,11 @@ const SURFACE: &[Node] = &[
     Node::Leaf(Leaf {
         name: "api",
         about: Some(
-            "Read a finite REST route or run GraphQL queries and mutations with full credential permissions (operation and repo policy pending IDEA-0254)",
+            "Read a finite REST route or run GraphQL queries and mutations with full credential permissions (not yet limited by operation or repository)",
         ),
         grammar: |command| {
             command
+                .after_help(API_LIMITS)
                 .arg(
                     Arg::new("field")
                         .short('F')
@@ -574,6 +583,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(limit_arg())
                 .arg(json_arg())
                 .args(crate::qualifiers::args("pr list"))
+                .after_help("--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.\nWith --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.")
         },
     },
     Leaf {
@@ -594,6 +604,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
                 .arg(json_arg())
+                .after_help("--json reviewRequests leaves out a team this credential can't see, as the real gh does.")
         },
     },
     Leaf {
@@ -637,6 +648,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 )
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
+                .after_help("Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. The diff is cut at 192 KiB.")
         },
     },
     Leaf {
@@ -789,6 +801,7 @@ fn limit_arg() -> Arg {
         .long("limit")
         .value_name("N")
         .value_parser(clap::value_parser!(u64).range(1..=100))
+        .help("At most 100; 30 if omitted")
 }
 
 fn repo_arg(required: bool) -> Arg {
