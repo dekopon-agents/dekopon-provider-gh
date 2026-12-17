@@ -1881,11 +1881,16 @@ mod tests {
     fn cut_output(text: &str, input: Value) -> (Value, Vec<u8>) {
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let body = text.as_bytes().to_vec();
+        let accept: &[u8] = if input["patch"] == true {
+            b"application/vnd.github.patch"
+        } else {
+            b"application/vnd.github.diff"
+        };
         let mut send = counted_script(
             vec![step(
-                |request| {
+                move |request| {
                     assert_eq!(request.method, "GET");
-                    assert_eq!(accept_of(request), b"application/vnd.github.diff");
+                    assert_eq!(accept_of(request), accept);
                     assert_eq!(
                         request.uri,
                         "https://api.github.com/repos/octo/hello/pulls/7"
@@ -2115,6 +2120,110 @@ mod tests {
         for (file, path) in files.iter().zip(&paths) {
             assert_eq!(file["bytes"], path.len() + 1);
         }
+    }
+
+    fn mail(index: usize, count: usize, subject: &str, files: &[String]) -> String {
+        format!(
+            "From {index:040x} Mon Sep 17 00:00:00 2001\nFrom: Example Author <author@example.com>\nDate: Tue, 1 Dec 2026 10:00:00 +0000\nSubject: [PATCH {index}/{count}] {subject}\n\n---\n {} files changed\n\n{}-- \n2.43.0\n\n",
+            files.len(),
+            files.concat()
+        )
+    }
+
+    fn patch_input() -> Value {
+        json!({"owner":"octo","repo":"hello","number":7,"patch":true})
+    }
+
+    #[test]
+    fn an_uncut_patch_is_the_response_byte_for_byte() {
+        let text = [
+            mail(1, 2, "first", &[section("src/one.rs", 3)]),
+            mail(
+                2,
+                2,
+                "second",
+                &[section("src/two.rs", 2), section("src/three.rs", 1)],
+            ),
+        ]
+        .concat();
+        let (output, _) = cut_output(&text, patch_input());
+        assert_eq!(
+            output,
+            json!({"number": 7, "diff": text, "diffTruncated": false})
+        );
+    }
+
+    #[test]
+    fn a_one_commit_patch_over_the_bound_lists_its_one_file_cut_with_the_mail_header() {
+        let text = mail(1, 1, "huge", &[section("src/huge.rs", 3200)]);
+        let (output, _) = cut_output(&text, patch_input());
+        assert_eq!(output["diffTruncated"], true);
+        assert_eq!(output["diffBytes"], text.len());
+        let files = output["files"].as_array().expect("files");
+        assert_eq!(
+            files,
+            &[json!({"path": "src/huge.rs", "bytes": text.len(), "shown": "cut"})]
+        );
+        let diff = output["diff"].as_str().expect("diff");
+        assert_eq!(diff.len(), crate::MAX_DIFF_OUT_BYTES);
+        assert!(text.starts_with(diff));
+    }
+
+    #[test]
+    fn a_cut_84_commit_patch_lists_84_files_each_with_its_path_and_bytes_summing_to_the_response() {
+        let paths = (0..84)
+            .map(|index| format!("src/commit_{index:02}.rs"))
+            .collect::<Vec<_>>();
+        let text = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| mail(index + 1, 84, "change", &[section(path, 35)]))
+            .collect::<String>();
+        assert!(text.len() > crate::MAX_DIFF_OUT_BYTES);
+        let (output, _) = cut_output(&text, patch_input());
+        assert_eq!(output["diffBytes"], text.len());
+        let files = output["files"].as_array().expect("files");
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["path"].as_str().expect("path"))
+                .collect::<Vec<_>>(),
+            paths
+        );
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["bytes"].as_u64().expect("bytes"))
+                .sum::<u64>(),
+            text.len() as u64
+        );
+        let diff = output["diff"].as_str().expect("diff");
+        assert!(text.starts_with(diff));
+        let whole = shown_count(files, "whole");
+        assert!(whole > 0 && whole < 84);
+        assert!(
+            output["notice"]
+                .as_str()
+                .expect("notice")
+                .starts_with(&format!(
+                    "[dekopon: this diff is incomplete: {whole} of 84 files shown whole ("
+                ))
+        );
+    }
+
+    #[test]
+    fn a_patch_one_byte_over_the_bound_is_cut_with_a_notice() {
+        let file = section("src/big.rs", 2000);
+        let short = mail(1, 1, "", std::slice::from_ref(&file)).len();
+        let subject = "s".repeat(crate::MAX_DIFF_OUT_BYTES + 1 - short);
+        let text = mail(1, 1, &subject, &[file]);
+        assert_eq!(text.len(), crate::MAX_DIFF_OUT_BYTES + 1);
+        let (output, bytes) = cut_output(&text, patch_input());
+        assert!(bytes.starts_with(br#"{"notice":"[dekopon: this diff is incomplete: "#));
+        assert_eq!(output["diffTruncated"], true);
+        assert_eq!(output["diffBytes"], text.len());
+        assert_eq!(output["files"][0]["path"], "src/big.rs");
+        assert!(text.starts_with(output["diff"].as_str().expect("diff")));
     }
 
     #[test]

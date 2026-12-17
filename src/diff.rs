@@ -194,14 +194,19 @@ pub(crate) fn sections(
     patterns: &[regex::Regex],
 ) -> Result<Vec<Section>, ProviderError> {
     let header = header()?;
+    let mut starts = text
+        .match_indices("\ndiff --git ")
+        .map(|(index, _)| index + 1)
+        .collect::<Vec<_>>();
+    if text.starts_with("diff --git ") {
+        starts.insert(0, 0);
+    }
+    let mut preamble = &text[..starts.first().copied().unwrap_or(text.len())];
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
     let mut output: Vec<Section> = Vec::new();
-    for (index, section) in text.split("\ndiff --git ").enumerate() {
-        let section = if index == 0 {
-            section.to_owned()
-        } else {
-            format!("diff --git {section}")
-        };
-        let name = name(&header, &section);
+    for (start, end) in starts.iter().copied().zip(ends) {
+        let section = &text[start..end];
+        let name = name(&header, section);
         if let Some(name) = &name {
             let basename = name.rsplit('/').next().unwrap_or(name);
             if patterns
@@ -211,7 +216,7 @@ pub(crate) fn sections(
                 continue;
             }
         }
-        let path = path(&section);
+        let path = path(section);
         if name_only {
             if let Some(name) = name {
                 output.push(Section {
@@ -220,14 +225,18 @@ pub(crate) fn sections(
                 });
             }
         } else {
-            if let Some(last) = output.last_mut().filter(|last| !last.text.ends_with('\n')) {
-                last.text.push('\n');
-            }
             output.push(Section {
                 path,
-                text: section,
+                text: format!("{preamble}{section}"),
             });
+            preamble = "";
         }
+    }
+    if !name_only && output.is_empty() && !preamble.is_empty() {
+        output.push(Section {
+            path: None,
+            text: preamble.to_owned(),
+        });
     }
     Ok(output)
 }
@@ -294,5 +303,48 @@ mod tests {
             super::path("diff --git \"a/tab\\there\" \"b/tab\\there\"\nnew mode 100755\n"),
             Some("tab\there".to_owned())
         );
+    }
+
+    #[test]
+    fn text_before_the_first_header_rides_with_the_first_kept_section_and_stands_alone_only_when_none_is_kept()
+     {
+        let preamble = "From 0 Mon Sep 17 00:00:00 2001\nSubject: x\n\n";
+        let one = "diff --git a/one.md b/one.md\n+a\n\n";
+        let two = "diff --git a/two.rs b/two.rs\n+b\n";
+        let text = format!("{preamble}{one}{two}");
+        let run = |exclude: &[&str], name_only: bool| {
+            let patterns = super::patterns(
+                &exclude
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("patterns");
+            super::sections(&text, name_only, &patterns)
+                .expect("sections")
+                .into_iter()
+                .map(|section| (section.path, section.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(&[], false),
+            [
+                (Some("one.md".to_owned()), format!("{preamble}{one}")),
+                (Some("two.rs".to_owned()), two.to_owned()),
+            ]
+        );
+        assert_eq!(
+            run(&["*.md"], false),
+            [(Some("two.rs".to_owned()), format!("{preamble}{two}"))]
+        );
+        assert_eq!(run(&["*.md", "*.rs"], false), [(None, preamble.to_owned())]);
+        assert_eq!(
+            run(&[], true),
+            [
+                (Some("one.md".to_owned()), "one.md\n".to_owned()),
+                (Some("two.rs".to_owned()), "two.rs\n".to_owned()),
+            ]
+        );
+        assert_eq!(run(&["*.md", "*.rs"], true), []);
     }
 }
