@@ -412,7 +412,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         (
             &["pr", "diff", "--help"],
             &[
-                "Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. The diff is cut at 192 KiB.",
+                "Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. A diff over 192 KiB is cut at a file boundary (only a first file alone over 192 KiB is shown in part), and its JSON starts with notice: how many bytes and files were left out and how to read each, then files lists every file as whole, cut or omitted.",
             ],
         ),
         (

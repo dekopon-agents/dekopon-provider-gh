@@ -81,6 +81,7 @@ macro_rules! capability {
                 if $id.starts_with("gh.cache.") { return crate::caches::execute($id,input,base,send,out); }
 
                 if $id == crate::ids::LOGS_READ { return crate::logs::execute(input, base, send, out); }
+                if $id == crate::ids::PR_DIFF { return crate::pulls::execute_diff(input, base, send, out); }
                 if matches!($id, crate::ids::RUN_LIST | crate::ids::RUN_READ) {
                     return crate::actions::execute($id, input, base, send, out);
                 }
@@ -280,7 +281,7 @@ capability!(
     PrDiffInput,
     "gh.pull-request.diff",
     "pull-request.diff",
-    "Reads one pull request's unified diff, truncated with a marker",
+    "Reads one pull request's unified diff, cut at 192 KiB with a notice",
     crate::pulls::diff,
     EffectKind::ReadOnly,
     RiskLevel::Low

@@ -28,8 +28,9 @@ spec:
     Start by running `gh pr view <number> -R <owner>/<repo> --json number,title,body,state,headRefOid,baseRefName,url`. Confirm the repository and pull
     request match the request, and retain the returned headRefOid as the head SHA. Read the changed files with
     `gh pr diff <number> -R <owner>/<repo>`, and the head checks with `gh pr checks <number> -R <owner>/<repo>`.
-    Use `gh repo read-file <path> -R <owner>/<repo> --ref <head-sha>` when a patch is truncated or
-    surrounding file context is needed. If the target is ambiguous, closed, merged, or unreadable,
+    When a diff's JSON starts with `notice`, it is incomplete: follow the notice for each file it left
+    out. Use `gh repo read-file <path> -R <owner>/<repo> --ref <head-sha>` when surrounding file
+    context is needed. If the target is ambiguous, closed, merged, or unreadable,
     stop without posting.
 
     Review only evidence you actually retrieved. Summarize the intent and important changes; then
