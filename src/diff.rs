@@ -89,13 +89,112 @@ fn name(header: &regex::Regex, section: &str) -> Option<String> {
         .map(|capture| format!("{}{}", &capture[1], &capture[2]).trim().to_owned())
 }
 
-pub(crate) fn transform(
+fn unquote(text: &str) -> Option<(String, &str)> {
+    let mut bytes = Vec::new();
+    let mut rest = text.strip_prefix('"')?.bytes().enumerate();
+    while let Some((index, byte)) = rest.next() {
+        match byte {
+            b'"' => {
+                let path = String::from_utf8(bytes).ok()?;
+                return Some((path, &text[index + 2..]));
+            }
+            b'\\' => {
+                let (_, escape) = rest.next()?;
+                bytes.push(match escape {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'0'..=b'3' => {
+                        let mut value = escape - b'0';
+                        for _ in 0..2 {
+                            let (_, digit) = rest.next()?;
+                            if !(b'0'..=b'7').contains(&digit) {
+                                return None;
+                            }
+                            value = value * 8 + (digit - b'0');
+                        }
+                        value
+                    }
+                    b'"' | b'\\' => escape,
+                    _ => return None,
+                });
+            }
+            other => bytes.push(other),
+        }
+    }
+    None
+}
+
+fn label(text: &str, prefix: &str) -> Option<String> {
+    let path = if text.starts_with('"') {
+        match unquote(text)? {
+            (path, "") => path,
+            _ => return None,
+        }
+    } else {
+        text.to_owned()
+    };
+    path.strip_prefix(prefix).map(str::to_owned)
+}
+
+fn header_path(names: &str) -> Option<String> {
+    if names.starts_with('"') {
+        let (_, rest) = unquote(names)?;
+        return label(rest.strip_prefix(' ')?, "b/");
+    }
+    let length = names.len().checked_sub(5)?;
+    let half = length / 2;
+    let old = names.get(2..2 + half)?;
+    (length % 2 == 0
+        && names.starts_with("a/")
+        && names.get(2 + half..5 + half) == Some(" b/")
+        && names.get(5 + half..) == Some(old))
+    .then(|| old.to_owned())
+}
+
+fn path(section: &str) -> Option<String> {
+    let mut lines = section.lines();
+    let names = lines.next()?.strip_prefix("diff --git ")?;
+    let mut old = None;
+    for line in lines {
+        if line.starts_with("@@") || line.starts_with("diff --git ") {
+            break;
+        }
+        if let Some(to) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            return label(to, "");
+        }
+        if let Some(from) = line.strip_prefix("--- ") {
+            old = Some(from);
+        }
+        if let Some(new) = line.strip_prefix("+++ ") {
+            return match new {
+                "/dev/null" => label(old?.strip_suffix('\t').unwrap_or(old?), "a/"),
+                new => label(new.strip_suffix('\t').unwrap_or(new), "b/"),
+            };
+        }
+    }
+    header_path(names)
+}
+
+pub(crate) struct Section {
+    pub path: Option<String>,
+    pub text: String,
+}
+
+pub(crate) fn sections(
     text: &str,
     name_only: bool,
     patterns: &[regex::Regex],
-) -> Result<String, ProviderError> {
+) -> Result<Vec<Section>, ProviderError> {
     let header = header()?;
-    let mut output = String::new();
+    let mut output: Vec<Section> = Vec::new();
     for (index, section) in text.split("\ndiff --git ").enumerate() {
         let section = if index == 0 {
             section.to_owned()
@@ -112,16 +211,22 @@ pub(crate) fn transform(
                 continue;
             }
         }
+        let path = path(&section);
         if name_only {
             if let Some(name) = name {
-                output.push_str(&name);
-                output.push('\n');
+                output.push(Section {
+                    path,
+                    text: format!("{name}\n"),
+                });
             }
         } else {
-            if index != 0 && !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
+            if let Some(last) = output.last_mut().filter(|last| !last.text.ends_with('\n')) {
+                last.text.push('\n');
             }
-            output.push_str(&section);
+            output.push(Section {
+                path,
+                text: section,
+            });
         }
     }
     Ok(output)
@@ -147,47 +252,16 @@ pub(crate) struct Cut {
     pub files: Vec<File>,
 }
 
-fn sections(text: &str, name_only: bool) -> Result<Vec<(Option<String>, &str)>, ProviderError> {
-    if name_only {
-        return Ok(text
-            .split_inclusive('\n')
-            .map(|line| (Some(line.trim_end_matches('\n').to_owned()), line))
-            .collect());
-    }
-    let header = header()?;
-    let mut starts = text
-        .match_indices("\ndiff --git ")
-        .map(|(index, _)| index + 1)
-        .collect::<Vec<_>>();
-    if text.starts_with("diff --git ") || starts.is_empty() {
-        starts.insert(0, 0);
-    } else {
-        starts[0] = 0;
-    }
-    let ends = starts.iter().skip(1).copied().chain([text.len()]);
-    Ok(starts
-        .iter()
-        .zip(ends)
-        .map(|(&start, end)| {
-            let section = &text[start..end];
-            (name(&header, section), section)
-        })
-        .collect())
-}
-
-pub(crate) fn cut(text: &str, name_only: bool, max: usize) -> Result<Option<Cut>, ProviderError> {
-    if text.len() <= max {
-        return Ok(None);
-    }
+pub(crate) fn cut(sections: Vec<Section>, max: usize) -> Cut {
     let mut diff = String::new();
     let mut files = Vec::new();
     let mut open = true;
-    for (index, (path, section)) in sections(text, name_only)?.into_iter().enumerate() {
-        let shown = if open && diff.len() + section.len() <= max {
-            diff.push_str(section);
+    for (index, Section { path, text }) in sections.into_iter().enumerate() {
+        let shown = if open && diff.len() + text.len() <= max {
+            diff.push_str(&text);
             Shown::Whole
         } else if open && index == 0 {
-            diff = crate::truncate_text(section, max).0;
+            diff = crate::truncate_text(&text, max).0;
             open = false;
             Shown::Cut
         } else {
@@ -196,9 +270,29 @@ pub(crate) fn cut(text: &str, name_only: bool, max: usize) -> Result<Option<Cut>
         };
         files.push(File {
             path,
-            bytes: section.len(),
+            bytes: text.len(),
             shown,
         });
     }
-    Ok(Some(Cut { diff, files }))
+    Cut { diff, files }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_section_whose_path_cannot_be_decoded_names_no_path_rather_than_a_guess() {
+        for section in [
+            "diff --git \"a/open \"b/open\n",
+            "diff --git \"a/x\\9\" \"b/x\\9\"\n",
+            "diff --git \"a/\\377\" \"b/\\377\"\n",
+            "diff --git a/one b/two b/three\nnew mode 100755\n",
+            "preamble without a header\n",
+        ] {
+            assert_eq!(super::path(section), None, "{section}");
+        }
+        assert_eq!(
+            super::path("diff --git \"a/tab\\there\" \"b/tab\\there\"\nnew mode 100755\n"),
+            Some("tab\there".to_owned())
+        );
+    }
 }

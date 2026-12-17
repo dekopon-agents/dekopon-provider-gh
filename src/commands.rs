@@ -617,7 +617,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "diff",
-        about: Some("Read one pull request's unified diff, truncated with a marker"),
+        about: Some("Read one pull request's unified diff, cut at 192 KiB with a notice"),
         grammar: |command| {
             command
                 .arg(
@@ -656,7 +656,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 )
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
-                .after_help("Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. A diff over 192 KiB is cut at a file boundary, and its JSON starts with notice: how many bytes and files were left out and how to read each, then files lists every file as whole, cut or omitted.")
+                .after_help("Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. A diff over 192 KiB is cut at a file boundary (only a first file alone over 192 KiB is shown in part), and its JSON starts with notice: how many bytes and files were left out and how to read each, then files lists every file as whole, cut or omitted.")
         },
     },
     Leaf {
@@ -2017,10 +2017,22 @@ mod tests {
     #[test]
     fn every_gh_line_a_cut_diff_notice_names_parses_to_the_read_it_names() {
         let sha = "a".repeat(40);
+        let mut calls = 0;
         let notice = crate::pulls::diff(
             json!({"owner":"octo","repo":"hello","number":7}),
             &crate::GITHUB_API,
-            &mut |_| {
+            &mut |request| {
+                calls += 1;
+                assert_eq!(
+                    request.uri,
+                    "https://api.github.com/repos/octo/hello/pulls/7"
+                );
+                assert!(
+                    !request
+                        .headers
+                        .iter()
+                        .any(|header| header.name.eq_ignore_ascii_case("authorization"))
+                );
                 Ok(crate::Response {
                     status: 200,
                     headers: Vec::new(),
@@ -2032,6 +2044,7 @@ mod tests {
             .as_str()
             .expect("notice")
             .to_owned();
+        assert_eq!(calls, 1);
         for (template, concrete, expected) in [
             (
                 crate::pulls::view_command(7, "octo", "hello"),

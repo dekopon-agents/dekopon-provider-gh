@@ -651,8 +651,9 @@ pub(crate) fn execute_diff(
     out: &mut dyn std::io::Write,
 ) -> Result<(), ProviderError> {
     let output = diff_output(input, base, send)?;
-    serde_json::to_writer(&mut *out, &output).map_err(|_| invalid_response())?;
-    out.write_all(b"\n").map_err(|_| invalid_response())
+    let unwritten = || ProviderError::new("invalid-response", "could not write output");
+    serde_json::to_writer(&mut *out, &output).map_err(|_| unwritten())?;
+    out.write_all(b"\n").map_err(|_| unwritten())
 }
 
 fn diff_output(
@@ -702,37 +703,34 @@ fn diff_output(
         return Err(crate::status_error(&response));
     }
     let text = core::str::from_utf8(&response.body).map_err(|_| invalid_response())?;
-    let transformed;
-    let text = if input.name_only || !patterns.is_empty() {
-        transformed = crate::diff::transform(text, input.name_only, &patterns)?;
-        transformed.as_str()
-    } else {
-        text
-    };
-    Ok(
-        match crate::diff::cut(text, input.name_only, MAX_DIFF_OUT_BYTES)? {
-            None => DiffOutput::Whole {
-                diff: text.to_owned(),
-                diff_truncated: false,
-                number: input.number,
-            },
-            Some(cut) => DiffOutput::Cut {
-                notice: diff_notice(
-                    input.number,
-                    &input.owner,
-                    &input.repo,
-                    &cut.files,
-                    cut.diff.len(),
-                    text.len(),
-                ),
-                number: input.number,
-                diff_truncated: true,
-                diff_bytes: text.len(),
-                files: cut.files,
-                diff: cut.diff,
-            },
-        },
-    )
+    let sections = crate::diff::sections(text, input.name_only, &patterns)?;
+    let diff_bytes = sections
+        .iter()
+        .map(|section| section.text.len())
+        .sum::<usize>();
+    if diff_bytes <= MAX_DIFF_OUT_BYTES {
+        return Ok(DiffOutput::Whole {
+            diff: sections.into_iter().map(|section| section.text).collect(),
+            diff_truncated: false,
+            number: input.number,
+        });
+    }
+    let cut = crate::diff::cut(sections, MAX_DIFF_OUT_BYTES);
+    Ok(DiffOutput::Cut {
+        notice: diff_notice(
+            input.number,
+            &input.owner,
+            &input.repo,
+            &cut.files,
+            cut.diff.len(),
+            diff_bytes,
+        ),
+        number: input.number,
+        diff_truncated: true,
+        diff_bytes,
+        files: cut.files,
+        diff: cut.diff,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2057,7 +2055,7 @@ mod tests {
                 cut_output(&text, json!({"owner":"octo","repo":"hello","number":7}));
             let files = output["files"].as_array().expect("files");
             let expected = if names == special {
-                r#""q\"\\\nz""#.to_owned()
+                "q\"\\\nz".to_owned()
             } else {
                 plain_path.clone()
             };
@@ -2075,5 +2073,75 @@ mod tests {
             notice
         });
         assert_eq!(notices[0], notices[1]);
+    }
+
+    #[test]
+    fn a_cut_name_only_diff_lists_each_name_line_as_a_whole_or_omitted_file() {
+        let paths = (0..3000)
+            .map(|index| format!("src/{}/file_{index:04}.rs", "d".repeat(80)))
+            .collect::<Vec<_>>();
+        let text = paths
+            .iter()
+            .map(|path| format!("diff --git a/{path} b/{path}\n+x\n"))
+            .collect::<String>();
+        let names = paths
+            .iter()
+            .map(|path| format!("{path}\n"))
+            .collect::<String>();
+        assert!(names.len() > crate::MAX_DIFF_OUT_BYTES);
+        let (output, bytes) = cut_output(
+            &text,
+            json!({"owner":"octo","repo":"hello","number":7,"nameOnly":true}),
+        );
+        assert!(bytes.starts_with(br#"{"notice":"[dekopon: this diff is incomplete: "#));
+        assert_eq!(output["diffBytes"], names.len());
+        let files = output["files"].as_array().expect("files");
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["path"].as_str().expect("path"))
+                .collect::<Vec<_>>(),
+            paths
+        );
+        let whole = shown_count(files, "whole");
+        assert_eq!(shown_count(files, "omitted"), paths.len() - whole);
+        assert_eq!(
+            output["diff"],
+            paths[..whole]
+                .iter()
+                .map(|path| format!("{path}\n"))
+                .collect::<String>()
+        );
+        for (file, path) in files.iter().zip(&paths) {
+            assert_eq!(file["bytes"], path.len() + 1);
+        }
+    }
+
+    #[test]
+    fn a_cut_diff_lists_the_path_git_quoted_or_spaced_not_its_display_form() {
+        let (_, sections) = many_files();
+        let odd = [
+            "diff --git \"a/caf\\303\\251\" \"b/caf\\303\\251\"\nindex 1..2 100644\n--- \"a/caf\\303\\251\"\n+++ \"b/caf\\303\\251\"\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/data b/file b/data b/file\nindex 1..2 100644\n--- a/data b/file\t\n+++ b/data b/file\t\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/old b/new b/kept b/new\nsimilarity index 90%\nrename from old b/new\nrename to kept b/new\n",
+            "diff --git a/gone b/x b/gone b/x\ndeleted file mode 100644\nindex 1..0\n--- a/gone b/x\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n",
+            "diff --git a/img b/y.png b/img b/y.png\nnew file mode 100644\nindex 0..1\nBinary files /dev/null and b/img b/y.png differ\n",
+        ];
+        let text = [sections.concat(), odd.concat()].concat();
+        let (output, _) = cut_output(&text, json!({"owner":"octo","repo":"hello","number":7}));
+        let files = output["files"].as_array().expect("files");
+        assert_eq!(
+            files[52..]
+                .iter()
+                .map(|file| (file["path"].as_str().expect("path"), file["shown"].as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("café", Some("omitted")),
+                ("data b/file", Some("omitted")),
+                ("kept b/new", Some("omitted")),
+                ("gone b/x", Some("omitted")),
+                ("img b/y.png", Some("omitted")),
+            ]
+        );
     }
 }

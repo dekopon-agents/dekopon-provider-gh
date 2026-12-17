@@ -281,7 +281,7 @@ capability!(
     PrDiffInput,
     "gh.pull-request.diff",
     "pull-request.diff",
-    "Reads one pull request's unified diff, truncated with a marker",
+    "Reads one pull request's unified diff, cut at 192 KiB with a notice",
     crate::pulls::diff,
     EffectKind::ReadOnly,
     RiskLevel::Low
