@@ -3,7 +3,7 @@
 use crate::error::ProviderError;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{HttpError, Request, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -553,11 +553,113 @@ pub(crate) fn list(
 // gh.pull-request.diff
 // ---------------------------------------------------------------------------
 
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub(crate) enum DiffOutput {
+    Whole {
+        diff: String,
+        diff_truncated: bool,
+        number: u32,
+    },
+    Cut {
+        notice: String,
+        number: u32,
+        diff_truncated: bool,
+        diff_bytes: usize,
+        files: Vec<crate::diff::File>,
+        diff: String,
+    },
+}
+
+pub(crate) fn view_command(number: u32, owner: &str, repo: &str) -> String {
+    format!("gh pr view {number} -R {owner}/{repo} --json baseRefOid,headRefOid")
+}
+
+pub(crate) fn read_command(path: &str, owner: &str, repo: &str, sha: &str) -> String {
+    format!("gh repo read-file {path} -R {owner}/{repo} --ref {sha}")
+}
+
+fn grouped(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn files_phrase(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{count} files")
+    }
+}
+
+fn diff_notice(
+    number: u32,
+    owner: &str,
+    repo: &str,
+    files: &[crate::diff::File],
+    shown_bytes: usize,
+    total_bytes: usize,
+) -> String {
+    use crate::diff::Shown;
+    let count = |shown| files.iter().filter(|file| file.shown == shown).count();
+    let mut notice = format!(
+        "[dekopon: this diff is incomplete: {} of {} shown whole ({} of {} bytes)",
+        count(Shown::Whole),
+        files_phrase(files.len()),
+        grouped(shown_bytes),
+        grouped(total_bytes),
+    );
+    if count(Shown::Cut) > 0 {
+        notice.push_str(&format!(
+            "; {} shown in part, listed in files with shown \"cut\"",
+            files_phrase(count(Shown::Cut))
+        ));
+    }
+    if count(Shown::Omitted) > 0 {
+        notice.push_str(&format!(
+            "; {} not shown, listed in files with shown \"omitted\"",
+            files_phrase(count(Shown::Omitted))
+        ));
+    }
+    notice.push_str(&format!(
+        ". Read each one you need: get the two commits with {}, then either git clone --bare {owner}/{repo} pr.git, git -C pr.git fetch origin BASE, git -C pr.git diff BASE HEAD -- PATH, or {} at each commit. If you can't read them, say in your answer which files you did not read, and send the operator a note with suggest_improvement, category limits.]",
+        view_command(number, owner, repo),
+        read_command("PATH", owner, repo, "SHA"),
+    ));
+    notice
+}
+
 pub(crate) fn diff(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Value, ProviderError> {
+    serde_json::to_value(diff_output(input, base, send)?).map_err(|_| invalid_response())
+}
+
+pub(crate) fn execute_diff(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    out: &mut dyn std::io::Write,
+) -> Result<(), ProviderError> {
+    let output = diff_output(input, base, send)?;
+    serde_json::to_writer(&mut *out, &output).map_err(|_| invalid_response())?;
+    out.write_all(b"\n").map_err(|_| invalid_response())
+}
+
+fn diff_output(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<DiffOutput, ProviderError> {
     let input = serde_json::from_value::<crate::diff::Input>(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
@@ -607,13 +709,30 @@ pub(crate) fn diff(
     } else {
         text
     };
-    let (diff, truncated) = truncate_text(text, MAX_DIFF_OUT_BYTES);
-
-    Ok(json!({
-        "number": input.number,
-        "diff": diff,
-        "diffTruncated": truncated,
-    }))
+    Ok(
+        match crate::diff::cut(text, input.name_only, MAX_DIFF_OUT_BYTES)? {
+            None => DiffOutput::Whole {
+                diff: text.to_owned(),
+                diff_truncated: false,
+                number: input.number,
+            },
+            Some(cut) => DiffOutput::Cut {
+                notice: diff_notice(
+                    input.number,
+                    &input.owner,
+                    &input.repo,
+                    &cut.files,
+                    cut.diff.len(),
+                    text.len(),
+                ),
+                number: input.number,
+                diff_truncated: true,
+                diff_bytes: text.len(),
+                files: cut.files,
+                diff: cut.diff,
+            },
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1737,5 +1856,224 @@ mod tests {
         )
         .expect_err("wrong status head");
         assert_eq!(error.code(), "invalid-response");
+    }
+
+    fn section(path: &str, lines: usize) -> String {
+        let mut text = format!(
+            "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n"
+        );
+        for line in 0..lines {
+            text.push_str(&format!("+let value_{line} = \"{}\";\n", "x".repeat(60)));
+        }
+        text
+    }
+
+    fn many_files() -> (Vec<String>, Vec<String>) {
+        let paths = (0..52)
+            .map(|index| format!("src/module_{index:02}.rs"))
+            .collect::<Vec<_>>();
+        let sections = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| section(path, 60 + index % 7))
+            .collect::<Vec<_>>();
+        (paths, sections)
+    }
+
+    fn cut_output(text: &str, input: Value) -> (Value, Vec<u8>) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let body = text.as_bytes().to_vec();
+        let mut send = counted_script(
+            vec![step(
+                |request| {
+                    assert_eq!(request.method, "GET");
+                    assert_eq!(accept_of(request), b"application/vnd.github.diff");
+                    assert_eq!(
+                        request.uri,
+                        "https://api.github.com/repos/octo/hello/pulls/7"
+                    );
+                    assert!(
+                        !request
+                            .headers
+                            .iter()
+                            .any(|header| header.name.eq_ignore_ascii_case("authorization"))
+                    );
+                },
+                Ok(crate::Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body,
+                }),
+            )],
+            std::rc::Rc::clone(&calls),
+        );
+        let mut bytes = Vec::new();
+        super::execute_diff(input, &crate::GITHUB_API, &mut send, &mut bytes)
+            .expect("diff succeeds");
+        assert_eq!(calls.get(), 1);
+        let value = serde_json::from_slice(&bytes).expect("one JSON object");
+        (value, bytes)
+    }
+
+    fn shown_count(files: &[Value], shown: &str) -> usize {
+        files.iter().filter(|file| file["shown"] == shown).count()
+    }
+
+    #[test]
+    fn a_cut_diff_keeps_whole_files_in_order_lists_every_file_and_opens_with_its_notice() {
+        let (paths, sections) = many_files();
+        let text = sections.concat();
+        assert!(
+            (260 * 1024..280 * 1024).contains(&text.len()),
+            "{}",
+            text.len()
+        );
+        let (output, bytes) = cut_output(&text, json!({"owner":"octo","repo":"hello","number":7}));
+
+        assert!(bytes.starts_with(br#"{"notice":"[dekopon: this diff is incomplete: "#));
+        assert_eq!(output["diffTruncated"], true);
+        assert_eq!(output["number"], 7);
+        assert_eq!(output["diffBytes"], text.len());
+        let diff = output["diff"].as_str().expect("diff");
+        let files = output["files"].as_array().expect("files");
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["path"].as_str().expect("path"))
+                .collect::<Vec<_>>(),
+            paths
+        );
+        let whole = shown_count(files, "whole");
+        assert!(whole > 0 && whole < 52);
+        assert_eq!(shown_count(files, "omitted"), 52 - whole);
+        assert!(files[..whole].iter().all(|file| file["shown"] == "whole"));
+        assert_eq!(diff, sections[..whole].concat());
+        assert!(diff.len() <= crate::MAX_DIFF_OUT_BYTES);
+        assert!(diff.len() + sections[whole].len() > crate::MAX_DIFF_OUT_BYTES);
+        for (file, section) in files.iter().zip(&sections) {
+            assert_eq!(file["bytes"], section.len());
+        }
+        assert_eq!(
+            files[..whole]
+                .iter()
+                .map(|file| file["bytes"].as_u64().expect("bytes"))
+                .sum::<u64>(),
+            diff.len() as u64
+        );
+        let notice = output["notice"].as_str().expect("notice");
+        assert_eq!(
+            notice,
+            format!(
+                "[dekopon: this diff is incomplete: {whole} of 52 files shown whole ({} of {} bytes); {} files not shown, listed in files with shown \"omitted\". Read each one you need: get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then either git clone --bare octo/hello pr.git, git -C pr.git fetch origin BASE, git -C pr.git diff BASE HEAD -- PATH, or gh repo read-file PATH -R octo/hello --ref SHA at each commit. If you can't read them, say in your answer which files you did not read, and send the operator a note with suggest_improvement, category limits.]",
+                super::grouped(diff.len()),
+                super::grouped(text.len()),
+                52 - whole,
+            )
+        );
+    }
+
+    #[test]
+    fn a_first_file_over_the_bound_is_shown_in_part_and_every_later_file_is_omitted() {
+        let (_, sections) = many_files();
+        let first = section("src/huge.rs", 3200);
+        assert!(first.len() > crate::MAX_DIFF_OUT_BYTES);
+        let text = format!("{first}{}", sections[..3].concat());
+        let (output, _) = cut_output(&text, json!({"owner":"octo","repo":"hello","number":7}));
+        let files = output["files"].as_array().expect("files");
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0]["path"], "src/huge.rs");
+        assert_eq!(files[0]["shown"], "cut");
+        assert_eq!(files[0]["bytes"], first.len());
+        assert_eq!(shown_count(files, "omitted"), 3);
+        let diff = output["diff"].as_str().expect("diff");
+        assert_eq!(diff.len(), crate::MAX_DIFF_OUT_BYTES);
+        assert!(first.starts_with(diff));
+        let notice = output["notice"].as_str().expect("notice");
+        assert!(
+            notice.starts_with(&format!(
+                "[dekopon: this diff is incomplete: 0 of 4 files shown whole ({} of {} bytes); 1 file shown in part, listed in files with shown \"cut\"; 3 files not shown, listed in files with shown \"omitted\". Read each one you need: ",
+                super::grouped(diff.len()),
+                super::grouped(text.len()),
+            )),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn an_uncut_diff_is_number_diff_and_false_with_no_other_field() {
+        let text = section("src/lib.rs", 3);
+        let (output, bytes) = cut_output(&text, json!({"owner":"octo","repo":"hello","number":7}));
+        assert_eq!(
+            output,
+            json!({"number": 7, "diff": text, "diffTruncated": false})
+        );
+        assert_eq!(
+            bytes,
+            format!(
+                "{}\n",
+                json!({"diff": text, "diffTruncated": false, "number": 7})
+            )
+            .into_bytes()
+        );
+    }
+
+    #[test]
+    fn an_excluded_file_is_not_listed_in_a_cut_diff() {
+        let (paths, sections) = many_files();
+        let text = sections.concat();
+        let (output, _) = cut_output(
+            &text,
+            json!({"owner":"octo","repo":"hello","number":7,"exclude":["module_0*.rs"]}),
+        );
+        let files = output["files"].as_array().expect("files");
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["path"].as_str().expect("path"))
+                .collect::<Vec<_>>(),
+            paths[10..]
+        );
+        assert_eq!(output["diffBytes"], sections[10..].concat().len());
+        let whole = shown_count(files, "whole");
+        assert_eq!(output["diff"], sections[10..10 + whole].concat());
+    }
+
+    #[test]
+    fn a_path_with_a_quote_backslash_or_newline_is_only_a_json_string_in_files() {
+        let special = r#""a/q\"\\\nz" "b/q\"\\\nz""#;
+        let plain_path = "Q".repeat(r#"q\"\\\nz"#.len() + 2);
+        let plain = format!("a/{plain_path} b/{plain_path}");
+        assert_eq!(special.len(), plain.len());
+        let (_, sections) = many_files();
+        let header = |names: &str| format!("diff --git {names}\nnew file mode 100644\n");
+        let notices = [special, plain.as_str()].map(|names| {
+            let text = [
+                sections[..40].concat(),
+                header(names),
+                sections[40..].concat(),
+            ]
+            .concat();
+            let (output, bytes) =
+                cut_output(&text, json!({"owner":"octo","repo":"hello","number":7}));
+            let files = output["files"].as_array().expect("files");
+            let expected = if names == special {
+                r#""q\"\\\nz""#.to_owned()
+            } else {
+                plain_path.clone()
+            };
+            assert_eq!(files[40]["path"], expected.as_str());
+            assert_eq!(files[40]["shown"], "omitted");
+            let notice = output["notice"].as_str().expect("notice").to_owned();
+            assert!(!notice.contains("q\\"), "{notice}");
+            let serialized = String::from_utf8(bytes).expect("utf-8");
+            assert_eq!(
+                serialized
+                    .matches(&serde_json::to_string(&expected).expect("json")[1..])
+                    .count(),
+                1
+            );
+            notice
+        });
+        assert_eq!(notices[0], notices[1]);
     }
 }

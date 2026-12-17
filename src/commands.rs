@@ -656,7 +656,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 )
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
-                .after_help("Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. The diff is cut at 192 KiB.")
+                .after_help("Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. A diff over 192 KiB is cut at a file boundary, and its JSON starts with notice: how many bytes and files were left out and how to read each, then files lists every file as whole, cut or omitted.")
         },
     },
     Leaf {
@@ -2012,6 +2012,49 @@ mod tests {
         let (stdout, stderr, status) = rendered(&words);
         assert_eq!(status, 0, "{help}: {stderr}");
         assert!(stdout.contains("Usage: gh pr view"));
+    }
+
+    #[test]
+    fn every_gh_line_a_cut_diff_notice_names_parses_to_the_read_it_names() {
+        let sha = "a".repeat(40);
+        let notice = crate::pulls::diff(
+            json!({"owner":"octo","repo":"hello","number":7}),
+            &crate::GITHUB_API,
+            &mut |_| {
+                Ok(crate::Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: format!("diff --git a/x b/x\n{}", "+x\n".repeat(70_000)).into_bytes(),
+                })
+            },
+        )
+        .expect("cut diff")["notice"]
+            .as_str()
+            .expect("notice")
+            .to_owned();
+        for (template, concrete, expected) in [
+            (
+                crate::pulls::view_command(7, "octo", "hello"),
+                crate::pulls::view_command(7, "octo", "hello"),
+                crate::ids::PR_READ,
+            ),
+            (
+                crate::pulls::read_command("PATH", "octo", "hello", "SHA"),
+                crate::pulls::read_command("src/a.rs", "octo", "hello", &sha),
+                crate::ids::CONTENT_READ,
+            ),
+        ] {
+            assert!(notice.contains(&template), "{notice}");
+            let words = concrete
+                .strip_prefix("gh ")
+                .expect("gh line")
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            let (id, input) = dispatch(&words);
+            assert_eq!(id, expected, "{concrete}");
+            assert_eq!(input["owner"], "octo");
+            assert_eq!(input["repo"], "hello");
+        }
     }
 
     #[test]

@@ -53,6 +53,12 @@ GitHub does not include head/base refs in that response, so those selected field
 `pr diff --patch` selects the patch Accept header; `--name-only` extracts names from the same
 single diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
 file sections, matching a full path or basename. Diff commands retain their JSON result envelope.
+A diff over 192 KiB (after `--exclude` and `--name-only`) keeps whole file sections in order while
+they fit and stops before the first that does not; only a first section alone over the bound is shown
+in part. Its result then starts with `notice`, fixed text with the counts of files and bytes shown and
+left out and the read commands for each missing file, followed by `diffBytes` and `files`, every
+section in order as `{path, bytes, shown}` with `shown` one of `whole`, `cut` or `omitted`. File paths
+appear only in `files`. An uncut diff is `number`, `diff` and `diffTruncated: false` alone.
 `--allow-escape-sequences` on `pr diff` and `repo read-file` is a documented no-op:
 base output already preserves ESC, so output bytes are identical with or without the flag.
 `pr merge --body` (or `--body-file -`) and `--subject` set the merge commit message/title.

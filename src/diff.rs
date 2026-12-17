@@ -1,6 +1,6 @@
 use crate::error::ProviderError;
 use crate::{invalid_input, invalid_response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -79,13 +79,22 @@ pub(crate) fn patterns(values: &[String]) -> Result<Vec<regex::Regex>, ProviderE
     values.iter().map(|value| pattern(value)).collect()
 }
 
+fn header() -> Result<regex::Regex, ProviderError> {
+    regex::Regex::new(r#"(?:^|\n)diff\s--git.*\s("?)b/(.*)"#).map_err(|_| invalid_response())
+}
+
+fn name(header: &regex::Regex, section: &str) -> Option<String> {
+    header
+        .captures(section)
+        .map(|capture| format!("{}{}", &capture[1], &capture[2]).trim().to_owned())
+}
+
 pub(crate) fn transform(
     text: &str,
     name_only: bool,
     patterns: &[regex::Regex],
 ) -> Result<String, ProviderError> {
-    let header = regex::Regex::new(r#"(?:^|\n)diff\s--git.*\s("?)b/(.*)"#)
-        .map_err(|_| invalid_response())?;
+    let header = header()?;
     let mut output = String::new();
     for (index, section) in text.split("\ndiff --git ").enumerate() {
         let section = if index == 0 {
@@ -93,9 +102,7 @@ pub(crate) fn transform(
         } else {
             format!("diff --git {section}")
         };
-        let name = header
-            .captures(&section)
-            .map(|capture| format!("{}{}", &capture[1], &capture[2]).trim().to_owned());
+        let name = name(&header, &section);
         if let Some(name) = &name {
             let basename = name.rsplit('/').next().unwrap_or(name);
             if patterns
@@ -118,4 +125,80 @@ pub(crate) fn transform(
         }
     }
     Ok(output)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Shown {
+    Whole,
+    Cut,
+    Omitted,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct File {
+    pub path: Option<String>,
+    pub bytes: usize,
+    pub shown: Shown,
+}
+
+pub(crate) struct Cut {
+    pub diff: String,
+    pub files: Vec<File>,
+}
+
+fn sections(text: &str, name_only: bool) -> Result<Vec<(Option<String>, &str)>, ProviderError> {
+    if name_only {
+        return Ok(text
+            .split_inclusive('\n')
+            .map(|line| (Some(line.trim_end_matches('\n').to_owned()), line))
+            .collect());
+    }
+    let header = header()?;
+    let mut starts = text
+        .match_indices("\ndiff --git ")
+        .map(|(index, _)| index + 1)
+        .collect::<Vec<_>>();
+    if text.starts_with("diff --git ") || starts.is_empty() {
+        starts.insert(0, 0);
+    } else {
+        starts[0] = 0;
+    }
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
+    Ok(starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| {
+            let section = &text[start..end];
+            (name(&header, section), section)
+        })
+        .collect())
+}
+
+pub(crate) fn cut(text: &str, name_only: bool, max: usize) -> Result<Option<Cut>, ProviderError> {
+    if text.len() <= max {
+        return Ok(None);
+    }
+    let mut diff = String::new();
+    let mut files = Vec::new();
+    let mut open = true;
+    for (index, (path, section)) in sections(text, name_only)?.into_iter().enumerate() {
+        let shown = if open && diff.len() + section.len() <= max {
+            diff.push_str(section);
+            Shown::Whole
+        } else if open && index == 0 {
+            diff = crate::truncate_text(section, max).0;
+            open = false;
+            Shown::Cut
+        } else {
+            open = false;
+            Shown::Omitted
+        };
+        files.push(File {
+            path,
+            bytes: section.len(),
+            shown,
+        });
+    }
+    Ok(Some(Cut { diff, files }))
 }

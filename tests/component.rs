@@ -1490,6 +1490,60 @@ fn component_checks_http_host_refusal_is_not_a_verdict() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn native_cli_cut_diff_opens_with_its_notice_in_the_first_kibibyte() {
+    let words = ["pr", "diff", "7", "-R", "o/r"];
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = provider::command::<Gh>(&words.map(str::to_owned), false)
+    else {
+        panic!("pr diff proposes")
+    };
+    assert_eq!(capability.as_str(), "gh.pull-request.diff");
+    let body = (0..52)
+        .map(|index| {
+            format!(
+                "diff --git a/src/f{index}.rs b/src/f{index}.rs\n{}",
+                format!("+{}\n", "x".repeat(80)).repeat(64)
+            )
+        })
+        .collect::<String>();
+    assert!(body.len() > 256 * 1024);
+    let native = Native::<Gh>::new().http(HttpScript::new(
+        "api.github.com",
+        "GET",
+        Response {
+            status: 200,
+            headers: vec![],
+            body: body.clone().into_bytes(),
+        },
+    ));
+    let output = native.call(capability.as_str(), &input.to_string());
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    let requests = native.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].uri, "https://api.github.com/repos/o/r/pulls/7");
+    assert!(
+        !requests[0]
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("authorization"))
+    );
+    let head = String::from_utf8_lossy(&output.stdout[..1024]);
+    assert!(
+        head.starts_with("{\"notice\":\"[dekopon: this diff is incomplete: "),
+        "{head}"
+    );
+    assert!(
+        head.contains("send the operator a note with suggest_improvement, category limits.]"),
+        "{head}"
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(value["diffTruncated"], true);
+    assert_eq!(value["diffBytes"], body.len());
+    assert_eq!(value["files"].as_array().map(Vec::len), Some(52));
+}
+
+#[test]
 fn component_checks_upstream_refusal_exits_three() -> Result<(), Box<dyn std::error::Error>> {
     let result = scripted_component_get(
         Response {
