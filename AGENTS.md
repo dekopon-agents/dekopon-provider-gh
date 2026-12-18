@@ -1,7 +1,7 @@
 # Guidance for coding agents
 
-The GitHub provider for Dekopon: one Wasm component, forty-six narrow capabilities and one independently granted
-credential-wide GraphQL execution capability. Foundation helpers add no production capability; batch 1 adds three issue-comment lifecycle capabilities; batch 4a adds two Actions reads; job logs add one separately granted Actions read; batch 4b adds eleven Actions write/workflow/cache capabilities. [README.md](README.md) is the design; read the section your change touches.
+The GitHub provider for Dekopon: one Wasm component of narrow capabilities, one independently granted
+credential-wide GraphQL execution capability, and one separately granted Actions job-log read. [README.md](README.md) is the design; read the section your change touches.
 
 ## Contract
 
