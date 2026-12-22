@@ -66,37 +66,6 @@ async fn broker_for(
     max_requests: u32,
     policy: &str,
 ) -> Broker<InMemoryAuditLog> {
-    let registry = BrokerProviderRegistry::load_with_options(
-        [path],
-        BrokerHostLimits::default(),
-        None,
-        &BrokerHostOptions {
-            plaintext_hosts: PlaintextHosts::new(["127.0.0.1"]).expect("loopback"),
-            provider_settings: Arc::new(BTreeMap::from([(
-                "gh".parse().expect("id"),
-                json!({"baseUrl":base}).to_string(),
-            )])),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("registry");
-    let policy = policy
-        .replace("api.github.com", "127.0.0.1")
-        .replace("/repos/octo/", "/gh/repos/octo/")
-        .replace("\"/graphql\"", "\"/gh/graphql\"");
-    let world = PolicyWorld::new(
-        ["content-writer", "other"].map(|s| s.parse().expect("principal")),
-        std::collections::BTreeSet::from([capability, "gh.content.read"])
-            .into_iter()
-            .map(|s| {
-                (
-                    s.parse().expect("capability"),
-                    "gh".parse().expect("provider"),
-                )
-            }),
-    )
-    .expect("world");
     let constraints = ExecutionConstraints {
         timeout_ms: 10000,
         http: Some(HttpConstraints {
@@ -120,18 +89,69 @@ async fn broker_for(
         storage: None,
         secret_use: None,
     };
-    let catalog = ConstraintCatalog::new([(
-        capability.parse().expect("id"),
-        ConstraintSet {
-            provider: "gh".parse().expect("provider"),
-            effect,
-            risk,
-            default_secret_use: None,
-            egress_profile: None,
-            route: CapabilityRoute::Generic,
-            constraints,
+    broker_with(
+        path,
+        base,
+        BrokerHostLimits::default(),
+        (effect, risk),
+        [(capability, constraints)],
+        policy,
+    )
+    .await
+}
+
+async fn broker_with<'a>(
+    path: &Path,
+    base: &str,
+    limits: BrokerHostLimits,
+    (effect, risk): (EffectKind, RiskLevel),
+    grants: impl IntoIterator<Item = (&'a str, ExecutionConstraints)>,
+    policy: &str,
+) -> Broker<InMemoryAuditLog> {
+    let registry = BrokerProviderRegistry::load_with_options(
+        [path],
+        limits,
+        None,
+        &BrokerHostOptions {
+            plaintext_hosts: PlaintextHosts::new(["127.0.0.1"]).expect("loopback"),
+            provider_settings: Arc::new(BTreeMap::from([(
+                "gh".parse().expect("id"),
+                json!({"baseUrl":base}).to_string(),
+            )])),
+            ..Default::default()
         },
-    )])
+    )
+    .await
+    .expect("registry");
+    let policy = policy
+        .replace("api.github.com", "127.0.0.1")
+        .replace("/repos/", "/gh/repos/")
+        .replace("\"/graphql\"", "\"/gh/graphql\"");
+    let grants: Vec<_> = grants.into_iter().collect();
+    let world = PolicyWorld::new(
+        ["content-writer", "other"].map(|s| s.parse().expect("principal")),
+        grants.iter().map(|(id, _)| {
+            (
+                id.parse().expect("capability"),
+                "gh".parse().expect("provider"),
+            )
+        }),
+    )
+    .expect("world");
+    let catalog = ConstraintCatalog::new(grants.into_iter().map(|(id, constraints)| {
+        (
+            id.parse().expect("id"),
+            ConstraintSet {
+                provider: "gh".parse().expect("provider"),
+                effect,
+                risk,
+                default_secret_use: None,
+                egress_profile: None,
+                route: CapabilityRoute::Generic,
+                constraints,
+            },
+        )
+    }))
     .expect("catalog");
     Broker::new(
         registry,
@@ -173,6 +193,17 @@ async fn invoke_for(
     capability: &str,
     input: Value,
 ) -> (InvocationResult, Vec<u8>) {
+    invoke_with_stdin(broker, principal, agent, capability, input, None).await
+}
+
+async fn invoke_with_stdin(
+    broker: &Broker<InMemoryAuditLog>,
+    principal: &str,
+    agent: &str,
+    capability: &str,
+    input: Value,
+    stdin: Option<Vec<u8>>,
+) -> (InvocationResult, Vec<u8>) {
     let peer = AuthenticatedContext::new(
         "content-write-gateway".parse().expect("principal"),
         Actor::Service {
@@ -205,6 +236,14 @@ async fn invoke_for(
         reader.read_to_end(&mut bytes).expect("capture");
         bytes
     });
+    let (stdin, feed) = stdin
+        .map(|bytes| {
+            let (mut writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdin");
+            let feed =
+                tokio::task::spawn_blocking(move || std::io::Write::write_all(&mut writer, &bytes));
+            (Some(reader.into()), Some(feed))
+        })
+        .unwrap_or_default();
     let result = broker
         .invoke(
             &peer,
@@ -213,7 +252,7 @@ async fn invoke_for(
             request,
             AssetInputs {
                 streams: Some(Streams {
-                    stdin: None,
+                    stdin,
                     stdout: writer.into(),
                 }),
                 ..Default::default()
@@ -221,6 +260,11 @@ async fn invoke_for(
         )
         .await
         .expect("accounted invocation");
+    if let Some(feed) = feed
+        && let Err(error) = feed.await.expect("joined stdin")
+    {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
     (result.result, capture.await.expect("capture joined"))
 }
 
@@ -515,3 +559,6 @@ async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_an
         server.finish().await;
     }
 }
+
+#[path = "support/proposals.rs"]
+mod proposals;

@@ -117,10 +117,20 @@ pub(crate) fn validate_target(
     branch: &str,
     message: &str,
 ) -> Result<(), ProviderError> {
+    validate_file_path(path)?;
+    validate_branch(branch)?;
+    validate_body(message)
+}
+
+pub(crate) fn validate_file_path(path: &str) -> Result<(), ProviderError> {
     validate_path(path)?;
     if path.is_empty() || path.contains(['%', '\\']) {
         return Err(invalid_input());
     }
+    Ok(())
+}
+
+pub(crate) fn validate_branch(branch: &str) -> Result<(), ProviderError> {
     validate_ref(branch)?;
     if branch == "HEAD"
         || branch.contains("..")
@@ -131,7 +141,7 @@ pub(crate) fn validate_target(
     {
         return Err(invalid_input());
     }
-    validate_body(message)
+    Ok(())
 }
 
 #[derive(Deserialize)]

@@ -598,7 +598,7 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
         ),
         (
             vec!["pr", "create"],
-            "error: unrecognized subcommand 'create'",
+            "error: name --base and --head because there is no local checkout; supply -R OWNER/REPO, --title and either --body or --body-file -",
         ),
         (
             vec![

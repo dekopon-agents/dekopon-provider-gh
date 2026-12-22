@@ -208,7 +208,7 @@ syntax	issue develop	-	base/b:value branch-repo:value issue-repo/i:value list/l:
 syntax	issue status	-	json:value repo/R:value
 syntax	label list	-	json:value limit/L:value order:value repo/R:value search/S:value sort:value
 syntax	pr comment	-	body/b:value body-file/F:value create-if-none:bool delete-last:bool edit-last:bool repo/R:value yes:bool
-syntax	pr create	-	assignee/a:value base/B:value body/b:value body-file/F:value draft/d:bool dry-run:bool head/H:value label/l:value milestone/m:value no-maintainer-edit:bool project/p:value repo/R:value reviewer/r:value template/T:value title/t:value
+flag	pr create	B1	assignee/a:value dry-run:bool label/l:value milestone/m:value no-maintainer-edit:bool project/p:value reviewer/r:value template/T:value
 syntax	pr edit	-	title/t:value body/b:value body-file/F:value base/B:value add-reviewer:value remove-reviewer:value add-assignee:value remove-assignee:value add-label:value remove-label:value add-project:value remove-project:value milestone/m:value remove-milestone:bool repo/R:value
 syntax	pr status	-	conflict-status/c:bool json:value repo/R:value
 syntax	project close	-	format:value owner:value undo:bool

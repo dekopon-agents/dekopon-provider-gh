@@ -17,6 +17,18 @@ fn each_example_capability_has_one_github_app_binding_and_a_valid_cedar_policy()
             "drn:secret:prod/github/org",
         ),
         (
+            include_str!("../examples/proposals/constraints.yaml"),
+            include_str!("../examples/proposals/secret-map.yaml.example"),
+            include_str!("../examples/proposals/policies.cedar"),
+            "content-writer",
+            &[
+                "gh.branch.create",
+                "gh.commit.create",
+                "gh.pull-request.create",
+            ][..],
+            "drn:secret:prod/github/proposals",
+        ),
+        (
             include_str!("../examples/pins/constraints.yaml"),
             include_str!("../examples/pins/secret-map.yaml.example"),
             include_str!("../examples/pins/policies.cedar"),
@@ -82,7 +94,14 @@ fn each_example_capability_has_one_github_app_binding_and_a_valid_cedar_policy()
             assert_eq!(source["drn"], expected_source);
             assert_eq!(source["source"]["kind"], "githubApp");
             assert_eq!(source["destinations"], json!(["api.github.com"]));
-            if *id != "gh.pull-request.enqueue" {
+            if id.ends_with(".create") {
+                assert_eq!(source["source"]["repositories"], json!(["example-config"]));
+                assert_eq!(binding["capabilities"], json!([id]));
+                assert_eq!(
+                    binding["allowedPaths"],
+                    json!([{"match":"segmentPrefix","path":"/repos/example-org/example-config"}])
+                );
+            } else if *id != "gh.pull-request.enqueue" {
                 assert_eq!(
                     binding["allowedPaths"],
                     json!([{"match":"segmentPrefix","path":"/repos/xrl/rpi-homelab"}])

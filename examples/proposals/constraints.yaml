@@ -1,0 +1,39 @@
+hostLimits:
+  maxHttpRequestBytes: 4194304
+
+capabilities:
+  gh:
+    capabilities:
+      gh.branch.create:
+        defaultSecretUse: {drn: "drn:secret:prod/github/proposals", sink: httpBearer}
+        constraints:
+          timeoutMs: 10000
+          http:
+            allowedHosts: [api.github.com]
+            allowedMethods: [POST]
+            maxRequests: 1
+            maxRequestBytes: 16384
+            maxResponseBytes: 65536
+            allowPlaintextLoopback: false
+      gh.commit.create:
+        defaultSecretUse: {drn: "drn:secret:prod/github/proposals", sink: httpBearer}
+        constraints:
+          timeoutMs: 30000
+          http:
+            allowedHosts: [api.github.com]
+            allowedMethods: [GET, POST, PATCH]
+            maxRequests: 5
+            maxRequestBytes: 4194304
+            maxResponseBytes: 1048576
+            allowPlaintextLoopback: false
+      gh.pull-request.create:
+        defaultSecretUse: {drn: "drn:secret:prod/github/proposals", sink: httpBearer}
+        constraints:
+          timeoutMs: 10000
+          http:
+            allowedHosts: [api.github.com]
+            allowedMethods: [POST]
+            maxRequests: 1
+            maxRequestBytes: 32768
+            maxResponseBytes: 262144
+            allowPlaintextLoopback: false

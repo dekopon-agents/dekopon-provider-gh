@@ -29,6 +29,21 @@ use serde_json::{Map, Value, json};
 
 use crate::ids;
 
+const BRANCH_HELP: &str = "Use a branch name of 1–256 bytes without refs/. Read the SHA with gh api repos/example-org/example-config/branches/main (gh.branch.read).
+  gh repo create-branch proposals/theme -R example-org/example-config --from 0123456789abcdef0123456789abcdef01234567
+Next, pipe files to gh repo commit.";
+
+const COMMIT_HELP: &str = r#"Pipe 1–100 distinct paths (up to 1024 bytes each) as JSON up to 4 MiB. UTF-8 content up to 64 KiB per file and 512 KiB total.
+Writes default to mode 100644. Set "mode":"100755" or editing a script drops its executable bit.
+  echo '{"files":[{"path":"theme","content":"dark"},{"path":"old","delete":true}]}' | gh repo commit -R example-org/example-config --branch proposals/theme --message "Change theme"
+Next, open a pull request with gh pr create."#;
+
+const PULL_USAGE: &str = "gh pr create -R OWNER/REPO --base BASE --head HEAD --title TEXT (--body TEXT | --body-file -) [--draft]";
+
+const PULL_HELP: &str = "Name both branches (1–256 bytes, no refs/). There is no local checkout. The whole JSON request must fit 16 KiB including escaping.
+  gh pr create -R example-org/example-config -B main -H proposals/theme -t 'Change theme' -b 'Use dark mode'
+Next, use the returned number with gh pr view NUMBER -R example-org/example-config.";
+
 const API_LIMITS: &str = "Only graphql takes -f, -F, --input, --paginate, --slurp and --silent; other routes refuse them as not available in this environment.
 graphql: a request is at most 64 KiB. -F reads no @file except query=@- (the piped document) and fills in no {owner} or {repo}.
 --paginate: the query declares $endCursor and selects pageInfo{hasNextPage endCursor}. Only the outermost list pages; a longer list inside each row is cut, and only its totalCount shows it.
@@ -50,10 +65,6 @@ const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and
 /// `argv` holds only the arguments after the command word: the broker selects the declaring
 /// provider by the word before the guest runs and carries it in its own protocol field, so
 /// `gh pr view 7` arrives as `["pr", "view", "7"]`.
-///
-/// `stdin` is the value piped into the word, `None` when nothing was piped. It is read by
-/// `--body-file -`, the one place text of unbounded length is an argument; the rest of the
-/// surface is flags and identifiers.
 pub struct GhArgs(ArgMatches, Option<Usage>);
 impl CommandFactory for GhArgs {
     fn command() -> Command {
@@ -97,6 +108,21 @@ fn validate_supported_arguments(
 ) -> Result<(), clap::Error> {
     let (words, given) = crate::unavailable::selected(matches);
     let selected = words.join(" ");
+    if selected == "pr create" {
+        if refusal.is_some() {
+            return Ok(());
+        }
+        if !["repo", "base", "head", "title"]
+            .iter()
+            .all(|key| given.contains_id(key))
+            || !(given.contains_id("body") || given.contains_id("body-file"))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "name --base and --head because there is no local checkout; supply -R OWNER/REPO, --title and either --body or --body-file -\n",
+            ));
+        }
+    }
     match supported_leaf(&selected) {
         Some(leaf)
             if leaf
@@ -391,6 +417,46 @@ const AUTH: &[Leaf] = &[Leaf {
 
 const REPOSITORIES: &[Leaf] = &[
     Leaf {
+        name: "create-branch",
+        about: Some("Create a branch at a commit in one POST"),
+        grammar: |command| {
+            command
+                .arg(Arg::new("name").required(true).value_name("NAME"))
+                .arg(repo_arg(true))
+                .arg(
+                    Arg::new("from")
+                        .long("from")
+                        .value_name("SHA")
+                        .help("Required 40-hex commit SHA"),
+                )
+                .override_usage("gh repo create-branch NAME -R OWNER/REPO --from SHA")
+                .after_help(BRANCH_HELP)
+        },
+    },
+    Leaf {
+        name: "commit",
+        about: Some("Commit files from JSON stdin in five requests"),
+        grammar: |command| {
+            command
+                .arg(repo_arg(true))
+                .arg(
+                    Arg::new("branch")
+                        .long("branch")
+                        .required(true)
+                        .value_name("NAME")
+                        .help("Existing branch, 1–256 bytes without refs/"),
+                )
+                .arg(
+                    Arg::new("message")
+                        .long("message")
+                        .required(true)
+                        .value_name("TEXT")
+                        .help("Commit message, 1–4096 UTF-8 bytes"),
+                )
+                .after_help(COMMIT_HELP)
+        },
+    },
+    Leaf {
         name: "write-file",
         about: Some("Provider extension: create or SHA-pinned update of one file"),
         grammar: |command| {
@@ -571,6 +637,46 @@ fn search(command: Command, verb: &str) -> Command {
 }
 
 const PULL_REQUESTS: &[Leaf] = &[
+    Leaf {
+        name: "create",
+        about: Some("Open a same-repository pull request in one POST"),
+        grammar: |command| {
+            command
+                .arg(repo_arg(false))
+                .arg(
+                    Arg::new("base")
+                        .long("base")
+                        .short('B')
+                        .value_name("BASE")
+                        .help("Target branch"),
+                )
+                .arg(
+                    Arg::new("head")
+                        .long("head")
+                        .short('H')
+                        .value_name("HEAD")
+                        .help("Source branch in the same repository"),
+                )
+                .arg(
+                    Arg::new("title")
+                        .long("title")
+                        .short('t')
+                        .value_name("TEXT")
+                        .allow_hyphen_values(true)
+                        .help("Title, 1–4096 UTF-8 bytes"),
+                )
+                .args(body())
+                .arg(
+                    Arg::new("draft")
+                        .long("draft")
+                        .short('d')
+                        .action(ArgAction::SetTrue)
+                        .help("Open as a draft"),
+                )
+                .override_usage(PULL_USAGE)
+                .after_help(PULL_HELP)
+        },
+    },
     Leaf {
         name: "list",
         about: Some("List pull requests"),
@@ -916,6 +1022,18 @@ fn dispatch(
                 ids::RUN_READ
             }
         }
+        ("pr", "create") => {
+            insert_repo(&mut input, matches)?;
+            for key in ["base", "head", "title"] {
+                insert_required_text(&mut input, key, matches);
+            }
+            let body = body_text(matches, stdin_piped)?
+                .ok_or_else(|| usage("gh pr create: supply --body or --body-file -"))?;
+            input.insert("body".into(), Value::String(body));
+            mark_piped_body(&mut input, matches);
+            input.insert("draft".into(), json!(matches.get_flag("draft")));
+            ids::PR_CREATE
+        }
         ("pr", "list") => {
             insert_repo(&mut input, matches)?;
             insert_text(&mut input, "state", matches.get_one::<String>("state"));
@@ -1060,6 +1178,25 @@ fn dispatch(
             input.insert("owner".to_owned(), Value::String(owner));
             input.insert("repo".to_owned(), Value::String(repo));
             ids::REPO_READ
+        }
+        ("repo", "create-branch") => {
+            insert_repo(&mut input, matches)?;
+            insert_required_text(&mut input, "name", matches);
+            let from = matches
+                .get_one::<String>("from")
+                .filter(|sha| crate::is_sha(sha))
+                .ok_or_else(|| usage(crate::proposals::FROM_HINT))?;
+            insert_text(&mut input, "from", Some(from));
+            ids::BRANCH_CREATE
+        }
+        ("repo", "commit") => {
+            insert_repo(&mut input, matches)?;
+            insert_required_text(&mut input, "branch", matches);
+            insert_required_text(&mut input, "message", matches);
+            if !stdin_piped {
+                return Err(usage(crate::proposals::FILES_HINT));
+            }
+            ids::COMMIT_CREATE
         }
         ("repo", "write-file") => {
             insert_repo(&mut input, matches)?;
@@ -1362,6 +1499,9 @@ pub(crate) const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("repo", "view", ids::REPO_READ),
     ("repo", "list", ids::REPO_LIST),
     ("repo", "read-file", ids::CONTENT_READ),
+    ("repo", "create-branch", ids::BRANCH_CREATE),
+    ("repo", "commit", ids::COMMIT_CREATE),
+    ("pr", "create", ids::PR_CREATE),
     ("repo", "write-file", ids::CONTENT_WRITE),
     ("repo", "read-dir", ids::CONTENT_READ),
     ("issue", "view", ids::ISSUE_READ),
@@ -1916,6 +2056,42 @@ mod tests {
     }
 
     #[test]
+    fn native_proposal_usage_names_missing_inputs_and_never_ignores_dry_run() {
+        let repo = "example-org/example-config";
+        let missing = refuse(&["repo", "create-branch", "proposals/theme", "-R", repo]);
+        assert!(
+            missing
+                .message()
+                .contains("gh api repos/example-org/example-config/branches/main")
+        );
+        assert!(missing.message().contains("gh.branch.read"));
+        let missing = refuse(&[
+            "repo",
+            "commit",
+            "-R",
+            repo,
+            "--branch",
+            "proposals/theme",
+            "--message",
+            "theme",
+        ]);
+        assert!(missing.message().contains("pipe {\"files\""));
+        let args = ["pr", "create", "-R", repo, "-t", "theme", "-b", "body"];
+        for branch in ["--base", "--head"] {
+            let (_, stderr, status) = rendered(&[args.as_slice(), &[branch, "main"]].concat());
+            assert_eq!(status, 2);
+            assert!(stderr.contains("name --base and --head because there is no local checkout"));
+        }
+        let full = [args.as_slice(), &["-B", "main", "-H", "proposals/theme"]].concat();
+        assert!(
+            refuse(&[full.as_slice(), &["--dry-run"]].concat())
+                .message()
+                .contains("--dry-run")
+        );
+        assert_eq!(rendered(&[full.as_slice(), &["-F", "-"]].concat()).2, 2);
+    }
+
+    #[test]
     fn a_version_renders_on_stdout_at_status_zero() {
         let (stdout, _, status) = rendered(&["--version"]);
         assert_eq!(status, 0);
@@ -1951,7 +2127,7 @@ mod tests {
         }
         let (_, stderr, _) = rendered(&["pr", "create", "-R", "o/r"]);
         assert!(
-            stderr.starts_with("error: unrecognized subcommand 'create'"),
+            stderr.contains("name --base and --head because there is no local checkout"),
             "{stderr:?}"
         );
         let (_, stderr, _) = rendered(&["pr", "view", "7"]);
