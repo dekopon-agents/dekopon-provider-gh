@@ -4,6 +4,8 @@ use std::fmt;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WriteOutcome {
     Conflict,
+    BranchExists,
+    BranchMoved,
     Unknown,
 }
 
@@ -11,13 +13,17 @@ impl WriteOutcome {
     fn label(self) -> &'static str {
         match self {
             Self::Conflict => "content-conflict",
+            Self::BranchExists => "branch-exists",
+            Self::BranchMoved => "branch-moved",
             Self::Unknown => "write-outcome-unknown",
         }
     }
 
     fn code(self) -> Code {
         match self {
-            Self::Conflict => Code::new(self.label()).exiting(4),
+            Self::Conflict | Self::BranchExists | Self::BranchMoved => {
+                Code::new(self.label()).exiting(4)
+            }
             Self::Unknown => Code::new(self.label()).exiting(5),
         }
     }
@@ -52,11 +58,21 @@ impl ProviderError {
             message: message.into(),
         }
     }
+    pub(crate) fn unconfirmed(cause: impl fmt::Display) -> Self {
+        Self {
+            code: ErrorCode::Write(WriteOutcome::Unknown),
+            message: format!("write outcome is unknown, read state first ({cause})"),
+        }
+    }
     pub(crate) fn write(outcome: WriteOutcome) -> Self {
         let message = match outcome {
             WriteOutcome::Conflict => {
                 "file write refused: content conflict or repository rule violation"
             }
+            WriteOutcome::BranchExists => {
+                "branch exists; choose a new name or read the existing branch"
+            }
+            WriteOutcome::BranchMoved => "branch moved; read it again",
             WriteOutcome::Unknown => {
                 "file write outcome is unknown; read state before deciding what to do next"
             }

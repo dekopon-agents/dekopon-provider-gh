@@ -13,7 +13,7 @@ fn component() -> std::path::PathBuf {
 #[test]
 fn manifest_keeps_read_and_write_grants_independent() {
     let manifest = provider::manifest::<Gh>().expect("closed manifest");
-    assert_eq!(manifest.capabilities.len(), 47);
+    assert_eq!(manifest.capabilities.len(), 50);
     assert!(
         manifest
             .capabilities
@@ -38,6 +38,9 @@ fn manifest_keeps_read_and_write_grants_independent() {
     }
     let writes = [
         "gh.content.write",
+        "gh.branch.create",
+        "gh.commit.create",
+        "gh.pull-request.create",
         "gh.run.cancel",
         "gh.run.force-cancel",
         "gh.run.rerun",
@@ -101,7 +104,7 @@ fn manifest_keeps_read_and_write_grants_independent() {
             .iter()
             .filter(|c| c.risk == RiskLevel::High)
             .count(),
-        7
+        10
     );
     assert!((<Http as Needs>::IMPORTS).contains(ImportSet::HTTP));
     assert_eq!(<Gh as Provider>::COMMAND_WORDS, &["gh"]);
@@ -109,6 +112,7 @@ fn manifest_keeps_read_and_write_grants_independent() {
         let marker = capability.input_schema["properties"].get("_stdinBody");
         if [
             "gh.content.write",
+            "gh.pull-request.create",
             "gh.issue.comment",
             "gh.issue.comment-edit",
             "gh.issue.comment-edit-or-create",

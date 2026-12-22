@@ -914,14 +914,21 @@ fn upstream_shorthands_and_four_finite_routes_keep_their_typed_proposals_in_the_
             ),
         )?
         else {
-            panic!("unbuilt command must retain clap error: {words:?}")
+            panic!("expected clap error: {words:?}")
         };
         assert_eq!(status, 2);
         assert!(stdout.is_empty());
-        assert!(
-            stderr.starts_with("error: unrecognized subcommand"),
-            "{stderr}"
-        );
+        if words.starts_with(&["pr", "create"]) {
+            assert!(
+                stderr.contains("name --base and --head because there is no local checkout"),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                stderr.starts_with("error: unrecognized subcommand"),
+                "{stderr}"
+            );
+        }
         assert!(!stderr.contains("not implemented"));
     }
     let CommandRunOutcome::Rendered { stdout, status, .. } = runtime

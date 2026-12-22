@@ -472,3 +472,61 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
     let root = page(&runtime, &registry, &["--help"]);
     assert!(!root.contains("IDEA-"), "{root}");
 }
+
+#[test]
+fn the_component_lists_each_proposal_step_with_cost_limits_example_and_next_command() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for (group, verb, phrases) in [
+        (
+            "repo",
+            "create-branch",
+            &[
+                "one POST",
+                "40-hex",
+                "1–256 bytes",
+                "gh.branch.read",
+                "gh repo commit",
+            ][..],
+        ),
+        (
+            "repo",
+            "commit",
+            &[
+                "five requests",
+                "1–100",
+                "64 KiB",
+                "512 KiB",
+                "100644",
+                "100755",
+                "executable bit",
+                "gh pr create",
+            ],
+        ),
+        (
+            "pr",
+            "create",
+            &[
+                "one POST",
+                "16 KiB",
+                "--draft",
+                "--body-file",
+                "no local checkout",
+                "gh pr view",
+            ],
+        ),
+    ] {
+        let menu = page(&runtime, &registry, &[group, "--help"]);
+        assert!(
+            menu.lines()
+                .any(|line| line.split_whitespace().next() == Some(verb)),
+            "{menu}"
+        );
+        let help = page(&runtime, &registry, &[group, verb, "--help"]);
+        eprintln!("{help}");
+        assert!(help.contains("example-org/example-config"));
+        for phrase in phrases {
+            assert!(help.contains(phrase), "{phrase} missing from {help}");
+        }
+    }
+}

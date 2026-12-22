@@ -92,26 +92,7 @@ macro_rules! capability {
                     {
                         return Err(crate::invalid_input());
                     }
-                    input.as_object_mut().expect("input is an object").remove(STDIN_BODY_FIELD);
-                    let mut reader = provider::stdin().ok_or_else(|| {
-                        ProviderError::new(
-                            "usage",
-                            "gh: --body-file -: nothing was piped into the word",
-                        )
-                    })?;
-                    let mut body = Vec::new();
-                    reader
-                        .by_ref()
-                        .take((crate::MAX_BODY_IN_BYTES + 1) as u64)
-                        .read_to_end(&mut body)
-                        .map_err(|_| {
-                            ProviderError::new("invalid-input", "could not read piped body")
-                        })?;
-                    if body.len() > crate::MAX_BODY_IN_BYTES {
-                        return Err(crate::invalid_input());
-                    }
-                    let body = String::from_utf8(body).map_err(|_| crate::invalid_input())?;
-                    input["body"] = Value::String(body);
+                    read_piped_body($id, &mut input)?;
                 }
                 let selection = input.as_object_mut().and_then(|object| object.remove("_cliOutput"));
                 let kind = input.as_object_mut().and_then(|object| object.remove("_cliKind"));
@@ -172,10 +153,43 @@ macro_rules! capability {
 pub(crate) const STDIN_BODY: &str = "\u{0}gh:body-file:-\u{0}";
 pub(crate) const STDIN_BODY_FIELD: &str = "_stdinBody";
 
+fn read_piped_body(id: &str, input: &mut Value) -> Result<(), ProviderError> {
+    input
+        .as_object_mut()
+        .ok_or_else(crate::invalid_input)?
+        .remove(STDIN_BODY_FIELD);
+    let limit = if id == crate::ids::PR_CREATE {
+        crate::proposals::MAX_PULL_BYTES
+    } else {
+        crate::MAX_BODY_IN_BYTES
+    };
+    let reader = provider::stdin().ok_or_else(|| {
+        ProviderError::new(
+            "usage",
+            "gh: --body-file -: nothing was piped into the word",
+        )
+    })?;
+    let mut body = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|_| ProviderError::new("invalid-input", "could not read piped body"))?;
+    if body.len() > limit {
+        return Err(if id == crate::ids::PR_CREATE {
+            crate::proposals::pull_too_large()
+        } else {
+            crate::invalid_input()
+        });
+    }
+    input["body"] = Value::String(String::from_utf8(body).map_err(|_| crate::invalid_input())?);
+    Ok(())
+}
+
 fn has_piped_body(id: &str) -> bool {
     matches!(
         id,
         "gh.content.write"
+            | crate::ids::PR_CREATE
             | "gh.issue.comment"
             | "gh.issue.comment-edit"
             | "gh.issue.comment-edit-or-create"
@@ -225,6 +239,36 @@ capability!(
     crate::auth::status,
     EffectKind::ReadOnly,
     RiskLevel::Low
+);
+capability!(
+    BranchCreate,
+    BranchCreateInput,
+    crate::ids::BRANCH_CREATE,
+    "branch.create",
+    "Create a branch from a commit SHA (one POST)",
+    crate::proposals::branch,
+    EffectKind::ExternalWrite,
+    RiskLevel::High
+);
+capability!(
+    CommitCreate,
+    CommitCreateInput,
+    crate::ids::COMMIT_CREATE,
+    "commit.create",
+    "Commit 1–100 files from JSON stdin, 64 KiB each and 512 KiB total (five requests)",
+    crate::proposals::commit,
+    EffectKind::ExternalWrite,
+    RiskLevel::High
+);
+capability!(
+    PrCreate,
+    PrCreateInput,
+    crate::ids::PR_CREATE,
+    "pull-request.create",
+    "Open a same-repository pull request (one POST, 16 KiB JSON)",
+    crate::proposals::pull,
+    EffectKind::ExternalWrite,
+    RiskLevel::High
 );
 capability!(
     ContentWrite,
@@ -601,6 +645,9 @@ pub(crate) fn proposal(id: &str, input: Value) -> Proposal<Gh> {
         crate::ids::LOGS_READ => Proposal::to::<LogsRead>(LogsReadInput(input)),
         crate::ids::AUTH_STATUS => Proposal::to::<AuthStatus>(AuthStatusInput(input)),
         "gh.content.read" => Proposal::to::<ContentRead>(ContentReadInput(input)),
+        crate::ids::BRANCH_CREATE => Proposal::to::<BranchCreate>(BranchCreateInput(input)),
+        crate::ids::COMMIT_CREATE => Proposal::to::<CommitCreate>(CommitCreateInput(input)),
+        crate::ids::PR_CREATE => Proposal::to::<PrCreate>(PrCreateInput(input)),
         crate::ids::CONTENT_WRITE => Proposal::to::<ContentWrite>(ContentWriteInput(input)),
         "gh.pull-request.list" => Proposal::to::<PrList>(PrListInput(input)),
         "gh.pull-request.read-linked" => Proposal::to::<PrLinked>(PrLinkedInput(input)),

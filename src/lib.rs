@@ -53,6 +53,7 @@ mod logs;
 mod output;
 mod pins;
 mod pr_view;
+mod proposals;
 mod pulls;
 mod qualifiers;
 mod repos;
@@ -164,6 +165,9 @@ pub(crate) mod ids {
     pub(crate) const LOGS_READ: &str = "gh.actions.logs.read";
     pub(crate) const RUN_READ: &str = "gh.run.read";
     pub(crate) const AUTH_STATUS: &str = "gh.auth.status";
+    pub(crate) const BRANCH_CREATE: &str = "gh.branch.create";
+    pub(crate) const COMMIT_CREATE: &str = "gh.commit.create";
+    pub(crate) const PR_CREATE: &str = "gh.pull-request.create";
     pub(crate) const CONTENT_WRITE: &str = "gh.content.write";
     pub(crate) const CONTENT_READ: &str = "gh.content.read";
     pub(crate) const PR_LIST: &str = "gh.pull-request.list";
@@ -223,6 +227,9 @@ impl Provider for Gh {
         typed::LogsRead,
         typed::ContentRead,
         typed::ContentWrite,
+        typed::BranchCreate,
+        typed::CommitCreate,
+        typed::PrCreate,
         typed::PrList,
         typed::PrRead,
         typed::PrLinked,
@@ -298,6 +305,9 @@ where
         ids::RUN_LIST => actions::list(input, base, send),
         ids::RUN_READ => actions::read(input, base, send),
         ids::CONTENT_READ => content::read(input, base, send),
+        ids::BRANCH_CREATE => proposals::branch(input, base, send),
+        ids::COMMIT_CREATE => proposals::commit(input, base, send),
+        ids::PR_CREATE => proposals::pull(input, base, send),
         ids::CONTENT_WRITE => content_write::write(input, base, send),
         ids::PR_LIST => pulls::list(input, base, send),
         ids::PR_LINKED => pulls::read_linked(input, base, send),
@@ -443,6 +453,24 @@ fn capabilities() -> Vec<ProviderCapability> {
             <typed::ContentWrite as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
             RiskLevel::Medium,
             content_write::schema(),
+        ),
+        write(
+            ids::BRANCH_CREATE,
+            <typed::BranchCreate as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            RiskLevel::High,
+            proposals::branch_schema(),
+        ),
+        write(
+            ids::COMMIT_CREATE,
+            <typed::CommitCreate as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            RiskLevel::High,
+            proposals::commit_schema(),
+        ),
+        write(
+            ids::PR_CREATE,
+            <typed::PrCreate as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            RiskLevel::High,
+            proposals::pull_schema(),
         ),
         // Tier 1 — the review workflow slice.
         read(
@@ -1902,7 +1930,7 @@ mod tests {
     fn manifest_covers_the_full_designed_surface() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
         assert_eq!(manifest.id.as_str(), "gh");
-        assert_eq!(manifest.capabilities.len(), 47);
+        assert_eq!(manifest.capabilities.len(), 50);
 
         let external_writes = manifest
             .capabilities
@@ -1922,6 +1950,9 @@ mod tests {
                 "gh.run.force-cancel",
                 "gh.run.cancel",
                 "gh.content.write",
+                "gh.branch.create",
+                "gh.commit.create",
+                "gh.pull-request.create",
                 "gh.pull-request.approve",
                 "gh.pull-request.comment",
                 "gh.pull-request.request-changes",
@@ -1967,6 +1998,9 @@ mod tests {
             high_risk,
             vec![
                 "gh.workflow.run",
+                "gh.branch.create",
+                "gh.commit.create",
+                "gh.pull-request.create",
                 "gh.pull-request.approve",
                 "gh.pull-request.merge",
                 "gh.pull-request.enqueue",
@@ -2067,7 +2101,7 @@ mod tests {
     #[test]
     fn no_capability_schema_names_an_origin() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
-        assert_eq!(manifest.capabilities.len(), 47);
+        assert_eq!(manifest.capabilities.len(), 50);
         for capability in &manifest.capabilities {
             let properties = capability.input_schema["properties"]
                 .as_object()

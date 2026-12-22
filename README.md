@@ -2,7 +2,7 @@
 
 The GitHub provider for [Dekopon](https://github.com/dekopon-agents/dekopon), as a WebAssembly component.
 
-The provider exposes 46 purpose-specific capabilities and one separate opt-in GraphQL grant.
+The provider exposes 49 purpose-specific capabilities and one separate opt-in GraphQL grant.
 **Granting `gh.graphql.execute` allows agent-written queries and mutations with the full
 GraphQL permissions of the bound GitHub credential.** [Operator guidance](#agent-written-graphql)
 
@@ -33,8 +33,9 @@ Every supported operation maps to exactly one `gh.*` capability. The rewrite is 
 `gh.pull-request.read --number 7` takes. Naming a capability the caller was not granted produces a
 denial, not an escalation.
 
-`--body-file -` and `gh workflow run --json` consume piped input. Proposal records only a
-marker; the authorized invocation reads at most 4 KiB of UTF-8 from stdin before any HTTP call.
+Only the authorized invocation reads piped input. The 4 KiB limit for `--body-file -` and
+`gh workflow run --json` has two [proposal](#proposing-changes-by-pull-request) exceptions.
+`gh pr create` fits the entire JSON request in 16 KiB and `gh repo commit` reads a file batch.
 Nothing piped is a usage error rather than an empty comment. The REST form of `gh api` accepts four named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches/BRANCH`,
 `repos/OWNER/REPO/commits/REF`). `gh api user` requires the separate `gh.user-self.read` grant;
 `gh api users/LOGIN` requires `gh.user.read`. REST paths and flags are constrained by the selected route.
@@ -164,6 +165,7 @@ taken effect even if the response reports an error.
 | `gh.graphql.execute` | external-write, high risk, credential-wide queries and mutations |
 | `gh.content.read` | read-only |
 | `gh.content.write` | external-write |
+| `gh.branch.create` / `gh.commit.create` / `gh.pull-request.create` | external-write, separate grants |
 | `gh.pull-request.list` / `.read` / `.read-linked` / `.diff` / `.status` | read-only |
 | `gh.pull-request.approve` | external-write (GraphQL) |
 | `gh.pull-request.comment` / `.request-changes` / `.merge` | external-write |
@@ -210,7 +212,7 @@ mutation, the provider reports the permission or GraphQL error and stops.
 `pr checks --required`, `pr merge --author-email`, `repo view --branch` and
 `repo read-file --output` remain unbuilt: their implementations would exceed the corresponding
 base grant. Required checks retain the existing GraphQL-only refusal. Batch 2 merge modes,
-new commands, local uploads and arbitrary REST routes remain unavailable.
+local uploads and arbitrary REST routes remain unavailable.
 
 ## Using it
 
@@ -314,7 +316,8 @@ capabilities you enable (Read unless marked Write):
 | `gh.run.read` | Actions: Read; Checks: Read for annotations (GitHub Apps only; fine-grained PATs have none, classic PATs use `repo`) |
 | `gh.repo.read`, `gh.repo.list` | Metadata: Read |
 | `gh.content.read`, `gh.branch.read`, `gh.commit.read` | Contents: Read |
-| `gh.content.write` | Contents: Write |
+| `gh.content.write`, `gh.branch.create`, `gh.commit.create` | Contents: Write |
+| `gh.pull-request.create` | Pull requests: Write |
 | `gh.pull-request.list`, `.read`, `.diff` | Pull requests: Read |
 | `gh.pull-request.status` | Pull requests: Read; Actions: Read; Commit statuses: Read; Checks: Read (GitHub Apps only; fine-grained PATs have none, classic PATs use `repo`) |
 | `gh.pull-request.approve`, `.comment`, `.request-changes` | Pull requests: Write |
@@ -628,7 +631,7 @@ method.
 | `gh.cache.delete` | external-write | GET, DELETE | 31 | Actions: Write |
 
 The provider and isolated fixture use published Dekopon 0.106.0 dependencies.
-The SDK supports up to 64 capabilities; this provider exports 47.
+The SDK supports up to 64 capabilities; this provider exports 50.
 
 Batch 4b recorded four authenticated GETs against `dekopon-agents/gh-parity-scratch`
 with cassette `4308b585`: repository, empty workflow/cache lists and a missing workflow
@@ -732,5 +735,49 @@ Grant `gh.content.write` separately: external-write, Medium risk, Contents: Writ
 one request, existing GitHub API authority and broker-owned credential. The
 [disabled fence fixture](examples/content-write/README.md) pins authenticated principal, agent,
 file URL and run branch. It includes a separate GET read fence with the exact encoded ref query.
-The PR reviewer grants no file writes. CI creates the branch; this capability creates neither
-branches nor repositories and supplies no workflow, secret, PR, delete or multi-file operation.
+The PR reviewer grants no file writes. This example expects CI to create the branch.
+The following grants are independent of `gh.content.write`.
+
+## Proposing changes by pull request
+
+Use a known commit SHA for the starting point. With a separate `gh.branch.read` grant,
+`gh api repos/example-org/example-config/branches/main` returns the current commit.
+Replace the sample SHA with that value.
+
+```sh
+gh repo create-branch proposals/theme -R example-org/example-config --from 0123456789abcdef0123456789abcdef01234567
+echo '{"files":[{"path":"theme","content":"dark"},{"path":"old","delete":true}]}' | gh repo commit -R example-org/example-config --branch proposals/theme --message "Change theme"
+gh pr create -R example-org/example-config -B main -H proposals/theme -t "Change theme" -b "Use dark mode"
+```
+
+Each command needs its own High-risk external-write grant. The disabled example has one
+[GitHub App binding per capability](examples/proposals/secret-map.yaml.example),
+[HTTP constraints](examples/proposals/constraints.yaml) and separate
+[Cedar permits and request fences](examples/proposals/policies.cedar). Replace the sample
+gateway, principal, agent and App settings. Limit the installation to `example-org/example-config`.
+
+| Grant | HTTP cost | What the fence checks |
+|---|---|---|
+| `gh.branch.create` | One POST to `git/refs` | `body.ref` matches `refs/heads/proposals/*` |
+| `gh.commit.create` | Two GETs, tree and commit POSTs, one PATCH | The PATCH path matches `/repos/example-org/example-config/git/refs/heads/proposals/*` |
+| `gh.pull-request.create` | One POST to `pulls` | `body.head` matches `proposals/*` and `body.base` equals `main` |
+
+A branch can start at **any commit** and a commit can change **any path**. Review the
+entire pull request diff before approving. These grants provide no merge operation.
+
+Pipe up to 4 MiB of JSON with 1–100 distinct file paths and UTF-8 content up to 64 KiB
+per file and 512 KiB total. Use `"mode":"100755"` to keep scripts executable. Writes
+default to `100644`. The commit uses the observed head as parent and its tree as the
+base. The example sets the host and commit request ceilings to 4 MiB to accommodate
+JSON escaping and headers even at the content limit. Other grants keep their own
+request limits. The tree can exceed Cedar's 16 KiB JSON inspection limit. The branch remains
+visible in the final URL. A denial there can leave an unreferenced tree and commit.
+The update permits only a fast-forward. If the branch moved, read it again before
+preparing a new commit.
+
+Name both branches in the same repository. Use `--draft` for a draft or `--body-file -`
+for a piped description. The provider limits the entire serialized request to 16 KiB
+including JSON escaping so Cedar can inspect both branch names. The HTTP grant allows
+additional room for headers. Success prints the pull request number and URL.
+An unconfirmed write exits 5. Read state first, including after a broker timeout.
+No command retries a write.
