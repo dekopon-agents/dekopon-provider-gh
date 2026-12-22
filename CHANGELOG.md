@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-22
+
+### Changed
+
+- `gh search code` prints each matching line as `OWNER/REPO:PATH: LINE`, and the path alone when GitHub sends no text. `--json textMatches` has the fragments.
+- Code and commit searches print only the repository fields the real `gh` does, so results are much shorter.
+
 ## [0.18.0] - 2026-12-22
 
 ### Changed
