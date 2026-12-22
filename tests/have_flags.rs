@@ -39,10 +39,15 @@ async fn recorded_have_flags_replay_through_production_capabilities_with_exact_r
             .map(|name| {
                 let name = name.as_str().expect("filename");
                 covered.insert(name.to_owned());
-                serde_json::from_slice(
+                let mut exchange: Value = serde_json::from_slice(
                     &std::fs::read(root.join("gh").join(name)).expect("recording"),
                 )
-                .expect("exchange")
+                .expect("exchange");
+                if name == "0028-GET-search-code.json" {
+                    exchange["request"]["headers"]["accept"] =
+                        json!("application/vnd.github.text-match+json");
+                }
+                exchange
             })
             .collect();
         let (status, stderr, stdout) = invoke(

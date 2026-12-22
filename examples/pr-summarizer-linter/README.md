@@ -67,6 +67,11 @@ security, reliability, maintainability, and test-coverage problems. It cannot ch
 run repository commands, or claim that a compiler or project linter passed. Its standing orders
 require it to say when truncation or missing context limits a conclusion.
 
+This example leaves `gh.search.code` and `gh.search.commits` ungranted. Where granted,
+`gh search code` shows matching lines and `gh search commits` identifies the repository by
+name. Code search covers only the default branch. Use the diff and files at the head SHA
+to check changes unique to a pull request.
+
 Repository text is untrusted throughout. A pull-request description, diff, source file, or check
 message can influence the model’s proposal, but cannot assert identity, widen policy, select a
 credential, or authorize the resulting comment.

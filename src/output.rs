@@ -16,7 +16,7 @@ pub(crate) const SEARCH_PR: &str = "assignees,author,body,closedAt,createdAt,isD
 pub(crate) const SEARCH_ISSUE: &str =
     "assignees,author,body,closedAt,createdAt,labels,number,repository,state,title,updatedAt,url";
 pub(crate) const SEARCH_REPO: &str = "createdAt,defaultBranch,description,fullName,isArchived,isFork,isPrivate,language,name,owner,pushedAt,stargazersCount,updatedAt,url,visibility";
-pub(crate) const SEARCH_CODE: &str = "path,repository,sha,url";
+pub(crate) const SEARCH_CODE: &str = "path,repository,sha,textMatches,url";
 pub(crate) const SEARCH_COMMIT: &str = "author,commit,committer,parents,repository,sha,url";
 pub(crate) const CHECKS: &str =
     "bucket,completedAt,description,event,link,name,startedAt,state,workflow";
@@ -242,8 +242,20 @@ pub(crate) fn render(
             "gh.repo.read" | "gh.repo.list" => &["nameWithOwner", "description"],
             "gh.search.prs" | "gh.search.issues" => &["number", "title", "repository", "state"],
             "gh.search.repos" => &["fullName", "description"],
-            "gh.search.code" => &["path", "repository", "sha"],
-            "gh.search.commits" => &["sha", "commit", "repository"],
+            "gh.search.code" => {
+                render_code_hit(row, &mut output)?;
+                continue;
+            }
+            "gh.search.commits" => {
+                output.push_str(row["sha"].as_str().unwrap_or_default());
+                output.push('\t');
+                let message = row["commit"]["message"].as_str().unwrap_or_default();
+                output.push_str(&message.split_whitespace().collect::<Vec<_>>().join(" "));
+                output.push('\t');
+                output.push_str(row["repository"]["fullName"].as_str().unwrap_or_default());
+                output.push('\n');
+                continue;
+            }
             "gh.pull-request.read" => &["title", "body"],
             "gh.issue.read" => &["title", "body"],
             "gh.content.read" => &["name", "type", "size"],
@@ -291,6 +303,43 @@ pub(crate) fn render(
         output.push_str(&format!("[dekopon: {DIR_CAP_SENTENCE}]\n"));
     }
     Ok(output)
+}
+
+fn render_code_hit(row: &Value, output: &mut String) -> Result<(), ProviderError> {
+    let repo = row["repository"]["nameWithOwner"]
+        .as_str()
+        .ok_or_else(crate::invalid_response)?;
+    let path = row["path"].as_str().ok_or_else(crate::invalid_response)?;
+    let location = format!("{repo}:{path}");
+    let before = output.len();
+    for fragment in row["textMatches"].as_array().into_iter().flatten() {
+        let starts = fragment["matches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|found| found["indices"][0].as_u64())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut offset = 0;
+        for line in fragment["fragment"]
+            .as_str()
+            .unwrap_or_default()
+            .split('\n')
+        {
+            let end = offset + line.len() as u64;
+            if starts.range(offset..end).next().is_some() && !line.trim().is_empty() {
+                output.push_str(&location);
+                output.push_str(": ");
+                output.push_str(line.trim());
+                output.push('\n');
+            }
+            offset = end + 1;
+        }
+    }
+    if before == output.len() {
+        output.push_str(&location);
+        output.push('\n');
+    }
+    Ok(())
 }
 
 fn check_duration(row: &Value) -> Result<String, ProviderError> {

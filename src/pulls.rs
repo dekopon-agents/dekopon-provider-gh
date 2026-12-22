@@ -866,6 +866,7 @@ pub(crate) fn status(
             crate::Listing {
                 limit: crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS,
                 projection: crate::Projection::KeepsEveryRow,
+                accept: ACCEPT_JSON,
             },
             |body| checks_page(body, "check_runs", &mut check_total),
             crate::list_key,
@@ -907,6 +908,7 @@ pub(crate) fn status(
             crate::Listing {
                 limit: crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS,
                 projection: crate::Projection::KeepsEveryRow,
+                accept: ACCEPT_JSON,
             },
             |body| checks_page(body, "workflow_runs", &mut action_total),
             crate::list_key,

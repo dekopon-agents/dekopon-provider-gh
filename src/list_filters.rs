@@ -235,6 +235,7 @@ pub(crate) fn run(
             crate::Listing {
                 limit: input.limit.unwrap_or(30),
                 projection,
+                accept: crate::ACCEPT_JSON,
             },
             |body| {
                 let raw: Value = crate::decode(body)?;
