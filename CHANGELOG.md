@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-22
+
+### Changed
+
+- `gh pr diff` says first when a diff was cut. The result opens with a `notice`, ends at a file boundary, and lists every file with its size and whether it was shown, so a reviewer can read what is missing. An uncut diff is unchanged.
+- `gh repo read-file` and `gh repo read-dir` say whether the path or the repository is missing. A 404 is followed by one lookup of the repository under the same grant, so `gh.content.read` needs `maxRequests: 2`.
+
 ## [0.17.0] - 2026-12-15
 
 ### Changed
