@@ -446,7 +446,12 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         ),
         (
             &["search", "code", "--help"],
-            &["At most 100; 30 if omitted"],
+            &[
+                "At most 100; 30 if omitted",
+                "GitHub indexes only the default branch",
+                "changes unique to a pull request won't appear",
+                "10 code searches per minute for the whole account",
+            ],
         ),
         (
             &["cache", "list", "--help"],

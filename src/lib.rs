@@ -1231,6 +1231,7 @@ impl Projection {
 struct Listing {
     limit: usize,
     projection: Projection,
+    accept: &'static str,
 }
 
 impl Listing {
@@ -1259,7 +1260,11 @@ fn collect_pages(
         send,
         base,
         path,
-        Listing { limit, projection },
+        Listing {
+            limit,
+            projection,
+            accept: ACCEPT_JSON,
+        },
         decode::<Vec<Value>>,
         list_key,
         project,
@@ -1284,7 +1289,7 @@ fn collect_pages_with(
     let per_page = listing.per_page();
     for page in 1..=MAX_LIST_REQUESTS {
         let uri = url(base, &format!("{path}&page={page}&per_page={per_page}"))?;
-        let response = send_get(send, uri, ACCEPT_JSON)?;
+        let response = send_get(send, uri, listing.accept)?;
         let items = extract(&response.body)?;
         if items.len() > per_page {
             return Err(invalid_response());

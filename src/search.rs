@@ -295,6 +295,11 @@ pub(crate) fn run(
         crate::Listing {
             limit: input.limit.unwrap_or(30),
             projection: crate::Projection::KeepsEveryRow,
+            accept: if id == crate::ids::SEARCH_CODE {
+                "application/vnd.github.text-match+json"
+            } else {
+                crate::ACCEPT_JSON
+            },
         },
         |body| {
             let page: Value = crate::decode(body)?;
@@ -328,9 +333,70 @@ pub(crate) fn run(
     Ok(Value::Array(rows))
 }
 
+fn search_repository(id: &str, repo: &Value) -> Value {
+    let mut result = json!({
+        "id": repo["node_id"].as_str().unwrap_or_default(),
+        "isFork": repo["fork"].as_bool().unwrap_or_default(),
+        "isPrivate": repo["private"].as_bool().unwrap_or_default(),
+        "url": repo["html_url"].as_str().unwrap_or_default(),
+    });
+    let full_name = repo["full_name"].as_str().unwrap_or_default();
+    if id == crate::ids::SEARCH_CODE {
+        result["nameWithOwner"] = json!(full_name);
+    } else {
+        result["fullName"] = json!(full_name);
+        result["name"] = json!(repo["name"].as_str().unwrap_or_default());
+        result["description"] = json!(repo["description"].as_str().unwrap_or_default());
+        let owner = &repo["owner"];
+        let id = owner["node_id"].as_str().unwrap_or_default();
+        let login = owner["login"].as_str().unwrap_or_default();
+        result["owner"] = json!({
+            "id": id, "is_bot": id.is_empty(),
+            "login": if id.is_empty() { format!("app/{login}") } else { login.to_owned() },
+            "type": owner["type"].as_str().unwrap_or_default(),
+            "url": owner["html_url"].as_str().unwrap_or_default(),
+        });
+    }
+    result
+}
+
+fn text_matches(value: &Value) -> Value {
+    let text = |value: &Value| {
+        crate::marked_text(
+            value.as_str().unwrap_or_default(),
+            crate::MAX_PR_BODY_OUT_BYTES,
+        )
+    };
+    let mut fragments = Vec::new();
+    for fragment in value.as_array().into_iter().flatten().take(100) {
+        let mut matches = Vec::new();
+        for found in fragment["matches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(100)
+        {
+            let indices = &found["indices"];
+            matches.push(json!({
+                "indices": [indices[0].as_u64(), indices[1].as_u64()],
+                "text": text(&found["text"]),
+            }));
+        }
+        fragments.push(json!({
+            "fragment": text(&fragment["fragment"]), "matches": matches,
+            "property": text(&fragment["property"]), "type": text(&fragment["object_type"]),
+        }));
+    }
+    Value::Array(fragments)
+}
+
 fn project(id: &str, fields: &str, item: Value) -> Result<Option<Value>, ProviderError> {
     let mut row = serde_json::Map::new();
     for field in fields.split(',') {
+        if field == "textMatches" {
+            row.insert(field.to_owned(), text_matches(&item["text_matches"]));
+            continue;
+        }
         let upstream = match field {
             "fullName" => "full_name",
             "defaultBranch" => "default_branch",
@@ -356,6 +422,8 @@ fn project(id: &str, fields: &str, item: Value) -> Result<Option<Value>, Provide
             crate::validate_login(owner).map_err(|_| invalid_response())?;
             crate::validate_repo(name).map_err(|_| invalid_response())?;
             json!({"name": name, "nameWithOwner": format!("{owner}/{name}")})
+        } else if field == "repository" {
+            search_repository(id, &item["repository"])
         } else {
             item.get(upstream).cloned().unwrap_or(Value::Null)
         };
@@ -458,6 +526,15 @@ mod tests {
 
     #[test]
     fn native_search_collects_two_pages_and_refuses_inconsistent_index() {
+        fn check_page(req: &crate::Request, uri: &str) {
+            assert_eq!(req.uri, uri);
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|header| header.name.eq_ignore_ascii_case("accept")
+                        && header.value == b"application/vnd.github.text-match+json")
+            );
+        }
         let path = "/search/code?q=fix%20repo%3Aocto%2Fhello";
         let first = format!("https://api.github.com{path}&page=1&per_page=2");
         let second = format!("https://api.github.com{path}&page=2&per_page=2");
@@ -468,7 +545,7 @@ mod tests {
             step(
                 {
                     let first = first.clone();
-                    move |req| assert_eq!(req.uri, first)
+                    move |req| check_page(req, &first)
                 },
                 response_with_headers(
                     200,
@@ -477,7 +554,7 @@ mod tests {
                 ),
             ),
             step(
-                move |req| assert_eq!(req.uri, second),
+                move |req| check_page(req, &second),
                 json_response(
                     200,
                     &json!({"total_count":2,"incomplete_results":false,"items":[{"repository":{"full_name":"octo/hello"},"path":"src/b.rs","sha":"b"}]}),
@@ -487,6 +564,12 @@ mod tests {
         let rows =
             super::run(ids::SEARCH_CODE, input.clone(), &GITHUB_API, &mut send).expect("two pages");
         assert_eq!(rows.as_array().expect("rows").len(), 2);
+        assert_eq!(
+            rows[1]["repository"],
+            json!({
+                "nameWithOwner":"octo/hello","id":"","url":"","isPrivate":false,"isFork":false
+            })
+        );
         let mut send = scripted(vec![step(
             move |req| assert_eq!(req.uri, first),
             json_response(
@@ -530,27 +613,31 @@ mod tests {
 
     #[test]
     fn native_commit_search_deduplicates_sha_without_numeric_id() {
-        let uri = "https://api.github.com/search/commits?q=fix%20user%3Adekopon-agents&page=1&per_page=30";
+        let uri = "https://api.github.com/search/commits?q=fix%20user%3Amoss&page=1&per_page=30";
         let mut send = scripted(vec![step(
             move |request| assert_eq!(request.uri, uri),
             json_response(
                 200,
                 &json!({"total_count":2,"incomplete_results":false,"items":[
-                    {"sha":"abc","repository":{"full_name":"dekopon-agents/dekopon"}},
-                    {"sha":"abc","repository":{"full_name":"dekopon-agents/dekopon"}}
+                    {"sha":"abc","repository":{"full_name":"moss/pebble"}},
+                    {"sha":"abc","repository":{"full_name":"moss/pebble"}}
                 ]}),
             ),
         )]);
         let rows = super::run(
             ids::SEARCH_COMMITS,
-            json!({"owner":"dekopon-agents","query":"fix","_cliOutput":"sha"}),
+            json!({"owner":"moss","query":"fix","_cliOutput":"sha"}),
             &GITHUB_API,
             &mut send,
         )
         .expect("commit result without id");
         assert_eq!(
             rows,
-            json!([{"sha":"abc","author":null,"commit":null,"committer":null,"parents":null,"repository":{"full_name":"dekopon-agents/dekopon"},"url":null}])
+            json!([{"sha":"abc","author":null,"commit":null,"committer":null,"parents":null,
+                "repository":{"fullName":"moss/pebble","description":"","id":"","name":"",
+                    "isFork":false,"isPrivate":false,"url":"",
+                    "owner":{"id":"","login":"app/","is_bot":true,"type":"","url":""}},
+                "url":null}])
         );
     }
 }

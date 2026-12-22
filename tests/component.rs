@@ -427,6 +427,140 @@ fn component_search_scope_and_grant_are_independent() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+fn search_repository() -> Value {
+    json!({
+        "id":89, "node_id":"R_mock", "name":"pebble", "full_name":"moss/pebble",
+        "fork":true, "private":false, "description":"Stone tools",
+        "url":"https://api.invalid/repos/moss/pebble", "html_url":"https://web.invalid/moss/pebble",
+        "owner":{
+            "id":37, "node_id":"O_mock", "login":"moss", "type":"Organization",
+            "url":"https://api.invalid/users/moss", "html_url":"https://web.invalid/moss",
+            "avatar_url":"ignored", "events_url":"ignored"
+        },
+        "commits_url":"ignored", "issues_url":"ignored", "git_url":"ignored",
+        "forks_url":"ignored", "contents_url":"ignored", "keys_url":"ignored", "tags_url":"ignored"
+    })
+}
+
+fn component_search(
+    verb: &str,
+    items: &[Value],
+    flags: &[&str],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut words = vec!["search", verb, "fix", "-R", "moss/pebble"];
+    words.extend_from_slice(flags);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = provider::command::<Gh>(
+        &words.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+        false,
+    )
+    else {
+        panic!("search must propose")
+    };
+    assert_eq!(capability.as_str(), format!("gh.search.{verb}"));
+    let output = scripted_component_get(
+        Response {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(
+                &json!({"total_count":items.len(),"incomplete_results":false,"items":items}),
+            )?,
+        },
+        capability.as_str(),
+        input,
+        &format!("/search/{verb}?q=fix%20repo%3Amoss%2Fpebble&page=1&per_page=30"),
+    )?;
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    let text = String::from_utf8(output.stdout)?;
+    assert!(!text.contains("_url"), "{text}");
+    Ok(text)
+}
+
+#[test]
+fn component_code_search_prints_only_matching_lines_and_exports_gh_fields()
+-> Result<(), Box<dyn std::error::Error>> {
+    let first = "before\n  fix(1); fix(2);  \nother\n\tfix(3);\nafter";
+    let items = [
+        json!({"path":"src/one.rs","sha":"abc","repository":search_repository(),"text_matches":[{
+            "object_type":"FileContent","object_url":"ignored","property":"content","fragment":first,
+            "matches":[{"indices":[9,12],"text":"fix","other":"ignored"},
+                       {"indices":[17,20],"text":"fix"},{"indices":[34,37],"text":"fix"}]
+        }]}),
+        json!({"path":"src/two.rs","sha":"def","repository":search_repository(),"text_matches":[
+            {"object_type":"FileContent","property":"content","fragment":"fix();\r\nnext",
+             "matches":[{"indices":[0,3],"text":"fix"}]},
+            {"object_type":"FileContent","property":"content","fragment":"context\n  fix(4);",
+             "matches":[{"indices":[10,13],"text":"fix"}]}
+        ]}),
+    ];
+    assert_eq!(
+        component_search("code", &items, &[])?,
+        "moss/pebble:src/one.rs: fix(1); fix(2);\nmoss/pebble:src/one.rs: fix(3);\n\
+         moss/pebble:src/two.rs: fix();\nmoss/pebble:src/two.rs: fix(4);\n"
+    );
+    let repository = json!({"id":"R_mock","isFork":true,"isPrivate":false,
+        "nameWithOwner":"moss/pebble","url":"https://web.invalid/moss/pebble"});
+    let output = component_search("code", &items, &["--json", "path,repository,textMatches"])?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&output)?,
+        json!([
+            {"path":"src/one.rs","repository":repository,"textMatches":[{
+                "fragment":first,"type":"FileContent","property":"content",
+                "matches":[{"indices":[9,12],"text":"fix"},{"indices":[17,20],"text":"fix"},
+                           {"indices":[34,37],"text":"fix"}]
+            }]},
+            {"path":"src/two.rs","repository":repository,"textMatches":[
+                {"fragment":"fix();\r\nnext","type":"FileContent","property":"content",
+                 "matches":[{"indices":[0,3],"text":"fix"}]},
+                {"fragment":"context\n  fix(4);","type":"FileContent","property":"content",
+                 "matches":[{"indices":[10,13],"text":"fix"}]}
+            ]}
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn component_code_search_keeps_paths_without_matching_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let items = [json!({"path":"src/file.rs","sha":"abc","repository":search_repository()})];
+    assert_eq!(
+        component_search("code", &items, &[])?,
+        "moss/pebble:src/file.rs\n"
+    );
+    let output = component_search("code", &items, &["--json", "textMatches"])?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&output)?,
+        json!([{"textMatches":[]}])
+    );
+    Ok(())
+}
+
+#[test]
+fn component_commit_search_prints_the_repository_name_and_exports_gh_fields()
+-> Result<(), Box<dyn std::error::Error>> {
+    let items = [
+        json!({"sha":"abcd01234","commit":{"message":"fix it\n\ndetails","tree_url":"ignored"},
+        "repository":search_repository()}),
+    ];
+    assert_eq!(
+        component_search("commits", &items, &[])?,
+        "abcd01234\tfix it details\tmoss/pebble\n"
+    );
+    let output = component_search("commits", &items, &["--json", "repository"])?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&output)?,
+        json!([{"repository":{
+            "id":"R_mock","fullName":"moss/pebble","name":"pebble","description":"Stone tools",
+            "isFork":true,"isPrivate":false,"url":"https://web.invalid/moss/pebble",
+            "owner":{"id":"O_mock","is_bot":false,"login":"moss","type":"Organization",
+                     "url":"https://web.invalid/moss"}
+        }}])
+    );
+    Ok(())
+}
+
 #[test]
 fn component_owner_scope_and_login_only_assignees_are_projected()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1582,6 +1716,22 @@ fn scripted_component_get(
             .iter()
             .any(|header| header.name.eq_ignore_ascii_case("authorization"))
     );
+    if capability.starts_with("gh.search.") {
+        let accept = if capability == "gh.search.code" {
+            "application/vnd.github.text-match+json"
+        } else {
+            "application/vnd.github+json"
+        };
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("accept"))
+                .map(|h| h.value.as_slice())
+                .collect::<Vec<_>>(),
+            [accept.as_bytes()]
+        );
+    }
     Ok(output)
 }
 

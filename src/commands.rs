@@ -505,6 +505,10 @@ const fn pure(name: &'static str, about: &'static str) -> Leaf {
     }
 }
 
+const CODE_SEARCH_LIMITS: &str =
+    "GitHub indexes only the default branch, so changes unique to a pull request won't appear.
+GitHub allows 10 code searches per minute for the whole account.";
+
 const SEARCHES: &[Leaf] = &[
     Leaf {
         name: "prs",
@@ -524,7 +528,7 @@ const SEARCHES: &[Leaf] = &[
     Leaf {
         name: "code",
         about: None,
-        grammar: |command| search(command, "code"),
+        grammar: |command| search(command, "code").after_help(CODE_SEARCH_LIMITS),
     },
     Leaf {
         name: "commits",
