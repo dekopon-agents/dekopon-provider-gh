@@ -344,8 +344,12 @@ against the entire selected attempt's job count. Ordinary run reads fetch no log
 `maxRequests: 32`, `signedDownload: github-actions-logs-v1` and
 `maxResponseBytes: 131072`. The dedicated `assets.rootPath` spool is broker-owned, 0700,
 and separate from broker state and provider paths. It retains API-only credential destinations; storage redirects
-are native and unauthenticated. Use `--log` or `--log-failed` and inspect window and collection
-coverage. Signed storage is covered by scripted signed-download component tests and has no cassette.
+are native and unauthenticated. Allow 30 seconds for the shared request budget.
+Search with `gh run view 7 -R octo/hello --log-failed | grep FAILED`, or use `--log` for all jobs.
+Each plain log line starts with the job name and a tab. The command reads backwards in
+64 KiB windows and prints each job in file order. Check stderr for `--job` commands for
+unread jobs (exit 3) and `--log-cursor` commands for earlier lines (exit 0 if otherwise
+successful). Retry by job ID if hints were omitted. Signed storage is covered by scripted signed-download component tests and has no cassette.
 
 Caller-chosen run-list limits, including the default 20, stop collection once that many
 eligible runs are available and appear as coverage notes with exit 0. The 21-GET grant is

@@ -338,7 +338,7 @@ const SURFACE: &[Node] = &[
     )),
     Node::Leaf(pure(
         "actions",
-        "GitHub Actions: gh run list/view/cancel/rerun/delete; gh workflow list/view/run/enable/disable; gh cache list/delete. Bounded job logs (gh.actions.logs.read): gh run view --log or --log-failed; continue with --log-cursor.",
+        "Show Actions commands and how to search job logs",
     )),
     Node::Leaf(pure(
         "accessibility",
@@ -553,9 +553,12 @@ fn pure_text(name: &str) -> Option<&'static str> {
             "\n",
             include_str!("../LICENSE-APACHE")
         )),
-        "actions" => Some(
-            "GitHub Actions: gh run list/view/cancel/rerun/delete; gh workflow list/view/run/enable/disable; gh cache list/delete. Bounded job logs (gh.actions.logs.read): gh run view --log or --log-failed; continue with --log-cursor.",
-        ),
+        "actions" => Some(concat!(
+            "GitHub Actions: gh run list/view/cancel/rerun/delete, gh workflow list/view/run/enable/disable, gh cache list/delete.\n",
+            "Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\n",
+            "Use --log for all jobs. Both print job-labelled lines from the end (gh.actions.logs.read, 32 requests shared). ",
+            "Follow stderr commands with --log-cursor for earlier lines or --job for unread jobs."
+        )),
         "accessibility" => Some(
             "This provider uses plain text and JSON over pipes; it has no interactive terminal or browser.",
         ),
