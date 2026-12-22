@@ -776,6 +776,7 @@ pub(crate) fn read(
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LogMetadataError {
+    SourceChanged,
     NotFound,
     PermissionDenied,
     RateLimited,
@@ -879,6 +880,7 @@ impl LogMetadataReads<'_> {
 
 pub(crate) fn log_metadata(
     input: &crate::logs::Input,
+    pinned_sha: Option<&str>,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Value, LogMetadataError> {
@@ -896,14 +898,28 @@ pub(crate) fn log_metadata(
         .as_u64()
         .ok_or(LogMetadataError::InvalidResponse)? as u32;
     let attempt = input.attempt.map_or(latest_attempt, |v| v.0);
+    if let Some(sha) = pinned_sha
+        && (latest["headSha"] != sha || attempt > latest_attempt)
+    {
+        return Err(LogMetadataError::SourceChanged);
+    }
     if attempt > latest_attempt {
         return Err(LogMetadataError::NotFound);
     }
+    let check_source = |raw: &Value| {
+        if let Some(sha) = pinned_sha
+            && (raw["run_attempt"] != attempt || raw["head_sha"] != sha)
+        {
+            return Err(LogMetadataError::SourceChanged);
+        }
+        Ok(())
+    };
     let run = if input.attempt.is_some() {
         let raw = reads.value(&format!(
             "{root}/actions/runs/{}/attempts/{attempt}",
             input.run_id
         ))?;
+        check_source(&raw)?;
         let row = run_row(&raw, Some(input.run_id.0), Some(attempt))
             .map_err(|_| LogMetadataError::InvalidResponse)?;
         if row["headSha"] != latest["headSha"] {
@@ -918,6 +934,7 @@ pub(crate) fn log_metadata(
         if positive(&raw, "id").map_err(|_| LogMetadataError::InvalidResponse)? != job.0 {
             return Err(LogMetadataError::InvalidResponse);
         }
+        check_source(&raw)?;
         (vec![raw], Coverage::default())
     } else {
         reads.jobs(&format!(
@@ -1259,14 +1276,15 @@ pub(crate) fn view_args(command: Command) -> Command {
                 .short('j')
                 .value_parser(clap::value_parser!(u64).range(1..)),
         )
-        .arg(boolean("log", None).conflicts_with_all([
+        .after_help("Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\nLogs share 32 requests. Check stderr for earlier lines and unread jobs.")
+        .arg(boolean("log", None).help("Print job names and plain log lines, starting with the last 64 KiB per job").conflicts_with_all([
             "log-failed",
             "json",
             "verbose",
             "exit-status",
         ]))
-        .arg(boolean("log-failed", None).conflicts_with_all(["json", "verbose", "exit-status"]))
-        .arg(Arg::new("log-cursor").long("log-cursor"))
+        .arg(boolean("log-failed", None).help("Print plain log lines for unsuccessful jobs only").conflicts_with_all(["json", "verbose", "exit-status"]))
+        .arg(Arg::new("log-cursor").long("log-cursor").value_name("CURSOR").help("Read earlier lines for one job with the same log flag and the cursor from stderr"))
         .arg(boolean("verbose", Some('v')))
         .arg(boolean("exit-status", None))
         .arg(
@@ -1397,7 +1415,7 @@ mod tests {
             )
             .unwrap();
             let mut calls = 0;
-            let error = log_metadata(&input, &crate::GITHUB_API, &mut |request| {
+            let error = log_metadata(&input, None, &crate::GITHUB_API, &mut |request| {
                 calls += 1;
                 assert_eq!(request.uri, "https://api.github.com/repos/octo/hello");
                 assert_eq!(request.method, "GET");

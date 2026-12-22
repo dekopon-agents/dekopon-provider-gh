@@ -428,11 +428,7 @@ fn capabilities() -> Vec<ProviderCapability> {
             RiskLevel::Medium,
             action_writes::schema(ids::RUN_CANCEL),
         ),
-        read(
-            ids::LOGS_READ,
-            "Bounded Actions job logs (shared 32-request budget)",
-            logs::schema(),
-        ),
+        read(ids::LOGS_READ, crate::logs::DESCRIPTION, logs::schema()),
         read(
             ids::RUN_LIST,
             "Bounded Actions run history (at most 21 GETs)",
