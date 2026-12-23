@@ -1,5 +1,6 @@
 use crate::{
-    Base, HttpError, Request, Response, error::ProviderError, invalid_input, invalid_response,
+    Base, HttpError, HttpErrorCode, Request, Response, error::ProviderError, invalid_input,
+    invalid_response,
 };
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::Deserialize;
@@ -272,7 +273,7 @@ impl Reads<'_> {
             crate::url(self.base, path)?,
             crate::ACCEPT_JSON,
         )?)
-        .map_err(|_| crate::http_failed())?;
+        .map_err(|error| crate::http_failed(error.code))?;
         if response.status == 200 {
             return Ok(response);
         }
@@ -781,7 +782,7 @@ pub(crate) enum LogMetadataError {
     PermissionDenied,
     RateLimited,
     RequestLimit,
-    Transport,
+    Transport(HttpErrorCode),
     InvalidRequest,
     InvalidResponse,
     Unauthorized,
@@ -804,7 +805,8 @@ impl LogMetadataReads<'_> {
         let request = crate::github_request("GET", uri, crate::ACCEPT_JSON)
             .map_err(|_| LogMetadataError::InvalidRequest)?;
         self.used += 1;
-        let response = (self.send)(request).map_err(|_| LogMetadataError::Transport)?;
+        let response =
+            (self.send)(request).map_err(|error| LogMetadataError::Transport(error.code))?;
         match response.status {
             200 => Ok(response),
             401 => Err(LogMetadataError::Unauthorized),

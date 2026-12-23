@@ -4,6 +4,8 @@ use dekopon_provider_sdk::provider::{HttpError, Request, Response, method};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+const MAX_ERROR_BYTES: usize = 1024;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryVariables {
@@ -35,25 +37,12 @@ pub fn repository_node(
 ) -> Result<RepositoryNode, ProviderError> {
     crate::validate_login(&variables.owner)?;
     crate::validate_repo(&variables.name)?;
-    let body = json!({
-        "query": "query RepositoryNode($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }",
-        "variables": variables,
-    });
-    let request = crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
-    let response = send(request).map_err(|_| crate::http_failed())?;
-    if response.status != 200 {
-        return Err(crate::status_error(&response));
-    }
-    let envelope: Envelope = crate::decode(&response.body)?;
-    if !envelope.errors.is_empty() {
-        return Err(ProviderError::new(
-            "graphql-error",
-            "GitHub GraphQL reported an error",
-        ));
-    }
-    let data: RepositoryData =
-        serde_json::from_value(envelope.data.ok_or_else(crate::invalid_response)?)
-            .map_err(|_| crate::invalid_response())?;
+    let data: RepositoryData = execute(
+        "query RepositoryNode($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }",
+        &variables,
+        base,
+        send,
+    )?;
     let node = data.repository;
     if node.id.is_empty() || node.id.len() > 256 || node.id.chars().any(char::is_control) {
         return Err(crate::invalid_response());
@@ -79,20 +68,57 @@ pub(crate) fn request<V: Serialize>(
 ) -> Result<Envelope, ProviderError> {
     let body = json!({"query":document,"variables":variables});
     let request = crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
-    let response = send(request).map_err(|_| crate::http_failed())?;
+    crate::decode(&post(document, request, send)?.body)
+}
+
+pub(crate) fn post(
+    document: &str,
+    request: Request,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Response, ProviderError> {
+    let response = send(request).map_err(|error| {
+        if mentions_mutation(document) {
+            crate::write_failed(error.code)
+        } else {
+            crate::http_failed(error.code)
+        }
+    })?;
     if response.status != 200 {
         return Err(crate::status_error(&response));
     }
-    crate::decode(&response.body)
+    Ok(response)
+}
+
+fn mentions_mutation(document: &str) -> bool {
+    document
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| word == "mutation")
+}
+
+pub(crate) fn reported(errors: &[serde_json::Value]) -> ProviderError {
+    let line = |key: &str, max| {
+        let text = errors.first()?.get(key)?.as_str()?;
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = crate::actions::clean(&words, max).replace('\n', " ");
+        (!line.is_empty()).then_some(line)
+    };
+    let mut message = match (line("type", 64), line("message", MAX_ERROR_BYTES)) {
+        (Some(kind), Some(text)) => format!("GitHub GraphQL: {kind}: {text}"),
+        (None, Some(text)) => format!("GitHub GraphQL: {text}"),
+        (_, None) => {
+            return ProviderError::new("graphql-error", "GitHub GraphQL reported an error");
+        }
+    };
+    if errors.len() > 1 {
+        message.push_str(&format!(" ({} more)", errors.len() - 1));
+    }
+    ProviderError::new("graphql-error", message)
 }
 
 impl Envelope {
     pub(crate) fn complete(self) -> Result<serde_json::Value, ProviderError> {
         if !self.errors.is_empty() {
-            return Err(ProviderError::new(
-                "graphql-error",
-                "GitHub GraphQL reported an error",
-            ));
+            return Err(reported(&self.errors));
         }
         self.data.ok_or_else(crate::invalid_response)
     }
@@ -122,7 +148,7 @@ mod tests {
                     Ok(Response {
                         status: 200,
                         headers: vec![],
-                        body: json!({"data":data,"errors":[{"message":"private error"}]})
+                        body: json!({"data":data,"errors":[{"message":"partial failure"}]})
                             .to_string()
                             .into_bytes(),
                     })
@@ -140,7 +166,63 @@ mod tests {
                     .any(|header| header.name.eq_ignore_ascii_case("authorization"))
             );
             assert_eq!(Failure::code(&error).as_str(), "graphql-error");
-            assert_eq!(error.message(), "GitHub GraphQL reported an error");
+            assert_eq!(error.message(), "GitHub GraphQL: partial failure");
+        }
+    }
+
+    #[test]
+    fn the_first_error_becomes_one_bounded_line_that_counts_the_rest() {
+        let missing = json!({"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository with the name 'example/none'."});
+        let long = format!("first\nsecond\u{1b}[31m{}", "x".repeat(10 * 1024));
+        for (errors, expected) in [
+            (
+                json!([missing, {"message":"second"}, {"type":"FORBIDDEN"}]),
+                "GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)".to_owned(),
+            ),
+            (
+                json!([{"message":"Field 'nme' doesn't exist on type 'Repository'"}]),
+                "GitHub GraphQL: Field 'nme' doesn't exist on type 'Repository'".to_owned(),
+            ),
+            (
+                json!([{"type":"NOT\u{7}_FOUND\n","message":"gone"}]),
+                "GitHub GraphQL: NOT_FOUND: gone".to_owned(),
+            ),
+            (
+                json!([{"message":long}, {}]),
+                format!(
+                    "GitHub GraphQL: first second[31m{} [dekopon: truncated to 1024 bytes of 10256] (1 more)",
+                    "x".repeat(1024 - "first second[31m".len())
+                ),
+            ),
+            (
+                json!([{"path":["repository"]}]),
+                "GitHub GraphQL reported an error".to_owned(),
+            ),
+            (
+                json!([{"type":"NOT_FOUND","message":" \n\u{1b}"}, missing]),
+                "GitHub GraphQL reported an error".to_owned(),
+            ),
+            (json!(["text"]), "GitHub GraphQL reported an error".to_owned()),
+        ] {
+            let error = reported(errors.as_array().expect("list"));
+            assert_eq!(error.message(), expected);
+            assert_eq!(Failure::code(&error).as_str(), "graphql-error");
+            assert_eq!(Failure::code(&error).status().get(), 3);
+        }
+    }
+
+    #[test]
+    fn a_document_counts_as_a_write_wherever_the_word_mutation_stands() {
+        for (document, write) in [
+            ("mutation{ a }", true),
+            (
+                "# note\nfragment F on User { id } query Q { a } mutation M { b }",
+                true,
+            ),
+            ("{ viewer { login } }", false),
+            ("{ __schema { mutationType { name } } }", false),
+        ] {
+            assert_eq!(mentions_mutation(document), write, "{document}");
         }
     }
 }

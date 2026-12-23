@@ -689,7 +689,7 @@ fn diff_output(
         uri,
         accept,
     )?)
-    .map_err(|_| crate::http_failed())?;
+    .map_err(|error| crate::http_failed(error.code))?;
     if response.status == 406 {
         return Err(ProviderError::new(
             "diff-too-large",
@@ -1165,7 +1165,10 @@ mod tests {
             .expect_err("host limit fails the read");
             assert_eq!(count, 3);
             assert_eq!(error.code(), "http-failed");
-            assert_eq!(error.message(), "broker HTTP request failed");
+            assert_eq!(
+                error.message(),
+                format!("request to GitHub failed ({code})")
+            );
         }
     }
 

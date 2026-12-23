@@ -2,7 +2,7 @@ use crate::actions::JobId;
 use crate::error::ProviderError;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_provider_sdk::{
-    provider::{HttpError, Request, Response, endpoint::Base},
+    provider::{HttpError, HttpErrorCode, Request, Response, endpoint::Base},
     signed_download as sd,
 };
 use serde::{Deserialize, Serialize};
@@ -66,9 +66,8 @@ enum Outcome {
     Unauthorized,
     Unprocessable,
     UnexpectedStatus,
-    HttpFailed,
+    HttpFailed(HttpErrorCode),
     RequestLimit,
-    Timeout,
 }
 impl Outcome {
     fn error(self) -> ProviderError {
@@ -84,7 +83,9 @@ impl Outcome {
             ),
             Self::Unprocessable => ("unprocessable", "endpoint refused the request as invalid"),
             Self::UnexpectedStatus => return crate::unexpected_status(),
-            Self::HttpFailed => return crate::http_failed(),
+            Self::HttpFailed(code) => {
+                return crate::no_answer(code, "ask for one job with --job ID");
+            }
             Self::JobRunning => ("job-running", "job still running; logs not final."),
             Self::ExpiredLogs => ("expired-logs", "expired-logs"),
             Self::PermissionDenied => ("permission-denied", "permission-denied"),
@@ -103,7 +104,6 @@ impl Outcome {
             Self::RedirectRefused => ("redirect-refused", "redirect-refused"),
             Self::StorageError => ("storage-error", "storage-error"),
             Self::RequestLimit => ("request-ceiling", "log request reservation exhausted"),
-            Self::Timeout => ("http-failed", "log download timeout"),
         };
         ProviderError::new(code, label)
     }
@@ -184,7 +184,7 @@ fn download_error(error: sd::DownloadError) -> Outcome {
         sd::ErrorCode::Denied => Outcome::PermissionDenied,
         sd::ErrorCode::RedirectRefused => Outcome::RedirectRefused,
         sd::ErrorCode::RequestLimit => Outcome::RequestLimit,
-        sd::ErrorCode::Timeout => Outcome::Timeout,
+        sd::ErrorCode::Timeout => Outcome::HttpFailed(HttpErrorCode::Timeout),
         sd::ErrorCode::ResponseTooLarge | sd::ErrorCode::Incomplete => Outcome::IncompleteRead,
         sd::ErrorCode::Storage | sd::ErrorCode::Internal => Outcome::StorageError,
     }
@@ -500,7 +500,7 @@ fn metadata_outcome(error: crate::actions::LogMetadataError) -> Outcome {
         LogMetadataError::PermissionDenied => Outcome::PermissionDenied,
         LogMetadataError::RateLimited => Outcome::RateLimited,
         LogMetadataError::RequestLimit => Outcome::RequestLimit,
-        LogMetadataError::Transport => Outcome::HttpFailed,
+        LogMetadataError::Transport(code) => Outcome::HttpFailed(code),
         LogMetadataError::InvalidRequest => Outcome::InvalidRequest,
         LogMetadataError::InvalidResponse => Outcome::InvalidResponse,
         LogMetadataError::Unauthorized => Outcome::Unauthorized,
@@ -660,7 +660,10 @@ mod tests {
             (Error::PermissionDenied, Outcome::PermissionDenied),
             (Error::RateLimited, Outcome::RateLimited),
             (Error::RequestLimit, Outcome::RequestLimit),
-            (Error::Transport, Outcome::HttpFailed),
+            (
+                Error::Transport(HttpErrorCode::Tls),
+                Outcome::HttpFailed(HttpErrorCode::Tls),
+            ),
             (Error::InvalidRequest, Outcome::InvalidRequest),
             (Error::InvalidResponse, Outcome::InvalidResponse),
             (Error::Unauthorized, Outcome::Unauthorized),
@@ -761,6 +764,10 @@ mod tests {
             (sd::ErrorCode::RedirectRefused, Outcome::RedirectRefused),
             (sd::ErrorCode::RequestLimit, Outcome::RequestLimit),
             (sd::ErrorCode::Storage, Outcome::StorageError),
+            (
+                sd::ErrorCode::Timeout,
+                Outcome::HttpFailed(HttpErrorCode::Timeout),
+            ),
         ] {
             assert_eq!(download_error(sd::DownloadError { code }), expected);
         }

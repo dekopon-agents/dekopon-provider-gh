@@ -113,7 +113,7 @@ pub(crate) fn read(
     }
     let endpoint = format!("GET {route}");
     let request = github_request(method::GET, url(base, &route)?, ACCEPT_JSON)?;
-    let response = send(request).map_err(|_| http_failed())?;
+    let response = send(request).map_err(|error| http_failed(error.code))?;
     match response.status {
         200 => {}
         404 => return Err(not_found(&input, lookup(&input, base, send))),
@@ -156,7 +156,7 @@ fn lookup(
         };
     let response = match send(request) {
         Ok(response) => response,
-        Err(_) => return Lookup::Failed(http_failed()),
+        Err(error) => return Lookup::Failed(http_failed(error.code)),
     };
     match response.status {
         200 => {}
@@ -878,7 +878,7 @@ mod tests {
                     code: dekopon_provider_sdk::provider::HttpErrorCode::Denied,
                     message: "request ceiling".to_owned(),
                 }),
-                "broker HTTP request failed",
+                "request to GitHub failed (denied)",
             ),
             (
                 json_response(200, &repository("other")),
@@ -926,7 +926,7 @@ mod tests {
             json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
         )
         .expect_err("transport failure fails");
-        assert_eq!(error.message(), "broker HTTP request failed");
+        assert_eq!(error.message(), "request to GitHub failed (denied)");
     }
 
     #[test]

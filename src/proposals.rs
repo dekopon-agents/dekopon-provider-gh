@@ -94,7 +94,7 @@ impl Write {
         if max_bytes.is_some_and(|limit| request.body.len() > limit) {
             return Err(pull_too_large());
         }
-        let response = send(request).map_err(|error| ProviderError::unconfirmed(error.code))?;
+        let response = send(request).map_err(|error| crate::write_failed(error.code))?;
         if response.status == status {
             return decode(&response.body).map_err(ProviderError::unconfirmed);
         }

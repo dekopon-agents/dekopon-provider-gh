@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use crate::{
     ACCEPT_JSON, MAX_LABELS, MAX_LIST_ITEMS, MAX_PR_BODY_OUT_BYTES, MAX_TITLE_OUT_BYTES, RawUser,
-    bounded_optional, decode, github_json_request, has_next_link, http_failed, invalid_input,
-    invalid_response, login_out, marked_optional, marked_text, percent_encode, send_get,
-    status_error, timestamp, truncate_text, url, validate_body, validate_login, validate_number,
-    validate_page, validate_repo,
+    bounded_optional, decode, github_json_request, has_next_link, invalid_input, invalid_response,
+    login_out, marked_optional, marked_text, percent_encode, send_get, status_error, timestamp,
+    truncate_text, url, validate_body, validate_login, validate_number, validate_page,
+    validate_repo,
 };
 
 #[derive(Debug, Deserialize)]
@@ -300,8 +300,8 @@ pub(crate) fn comment(
         ),
     )?;
     let body = json!({"body": &input.body});
-    let response =
-        send(github_json_request(method::POST, uri, &body)?).map_err(|_| http_failed())?;
+    let response = send(github_json_request(method::POST, uri, &body)?)
+        .map_err(|error| crate::write_failed(error.code))?;
     if response.status != 201 {
         return Err(status_error(&response));
     }
