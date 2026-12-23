@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-23
+
+### Added
+
+- Create a branch, commit several files at once and open a pull request, each under its own grant.
+
+### Changed
+
+- `gh run view --log` and `--log-failed` print each job's lines in file order, prefixed by the job's name, so they can be searched. Commands for reading earlier lines go to stderr. Older `--log-cursor` values are refused.
+- `gh search prs`, `issues` and `repos` run with only a scope, and `commits` with a scope and `--author`. A search that still needs words says what to add, and a second `--owner` is refused with a line that says to run the search once for each.
+- A write that got no answer exits 5 and says to read the state first. One that was never sent exits 3.
+
+### Fixed
+
+- A failed request says why: GitHub's first GraphQL error and how many more there were, a time limit, or a failed connection.
+
 ## [0.19.0] - 2026-12-22
 
 ### Changed
