@@ -117,6 +117,7 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
     for route in [
         "user",
         "users/LOGIN",
+        "repos/OWNER/REPO/branches,",
         "repos/OWNER/REPO/branches/BRANCH",
         "repos/OWNER/REPO/commits/REF",
     ] {
@@ -382,6 +383,9 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             &["api", "--help"][..],
             &[
                 "Only graphql takes -f, -F, --input, --paginate, --slurp and --silent; other routes refuse them",
+                "REST routes, one GET each: user, users/LOGIN, repos/O/R/branches, repos/O/R/branches/BRANCH, repos/O/R/commits/REF.",
+                "?per_page= takes 1 to 100, 30 if omitted; stderr gives the command for the next page",
+                "gh api 'repos/example-org/example-config/branches?per_page=100'",
                 "a request is at most 64 KiB",
                 "-F reads no @file except query=@-",
                 "fills in no {owner} or {repo}",

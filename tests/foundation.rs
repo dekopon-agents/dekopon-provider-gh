@@ -712,7 +712,7 @@ fn moved_heads_refuse_rest_pr_writes_after_one_get() -> Result<(), Box<dyn std::
 }
 
 #[test]
-fn upstream_shorthands_and_four_finite_routes_keep_their_typed_proposals_in_the_component()
+fn upstream_shorthands_and_the_finite_routes_keep_their_typed_proposals_in_the_component()
 -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     let registry = runtime.block_on(BrokerProviderRegistry::load(
@@ -947,6 +947,16 @@ fn upstream_shorthands_and_four_finite_routes_keep_their_typed_proposals_in_the_
         ("user", "gh.user-self.read", json!({})),
         ("users/octo", "gh.user.read", json!({"login":"octo"})),
         (
+            "repos/octo/hello/branches",
+            "gh.branch.read",
+            json!({"owner":"octo","repo":"hello"}),
+        ),
+        (
+            "repos/octo/hello/branches?page=51&per_page=1",
+            "gh.branch.read",
+            json!({"owner":"octo","repo":"hello","page":51,"perPage":1}),
+        ),
+        (
             "repos/octo/hello/branches/main",
             "gh.branch.read",
             json!({"owner":"octo","repo":"hello","branch":"main"}),
@@ -966,22 +976,104 @@ fn upstream_shorthands_and_four_finite_routes_keep_their_typed_proposals_in_the_
         assert_eq!(capability.as_str(), id);
         assert_eq!(input, expected);
     }
-    for route in [
-        "repos/octo/hello/pulls",
-        "user?x=1",
-        "https://other.example/user",
+    Ok(())
+}
+
+fn api_refusal(words: &[&str]) -> String {
+    static REGISTRY: std::sync::OnceLock<(tokio::runtime::Runtime, BrokerProviderRegistry)> =
+        std::sync::OnceLock::new();
+    let (runtime, registry) = REGISTRY.get_or_init(|| {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let registry = runtime
+            .block_on(BrokerProviderRegistry::load(
+                [component()],
+                BrokerHostLimits::default(),
+            ))
+            .expect("registry");
+        (runtime, registry)
+    });
+    let argv: Vec<_> = std::iter::once("api")
+        .chain(words.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    match runtime
+        .block_on(registry.run_command("gh", &argv, false))
+        .expect("command")
+    {
+        CommandRunOutcome::Failed { error } => {
+            assert_eq!(error.code, "usage", "{words:?}");
+            error.message
+        }
+        other => panic!("{words:?} must refuse: {other:?}"),
+    }
+}
+
+#[test]
+fn an_api_route_nobody_built_names_the_routes_there_are_and_never_policy() {
+    for (route, flags) in [
+        ("repos/o/r/tags", &[][..]),
+        ("repos/o/r/tags", &["--paginate"]),
+        ("repos/octo/hello/pulls", &["-f", "x=y"]),
+        ("repos/octo/hello", &[]),
+        ("user?x=1", &[]),
+        ("repos/octo/hello/branches/main?page=2", &[]),
+        ("https://other.example/user", &[]),
     ] {
-        let CommandRunOutcome::Failed { error } =
-            runtime.block_on(registry.run_command("gh", &["api".into(), route.into()], false))?
-        else {
-            panic!("arbitrary API route must refuse")
-        };
+        let words: Vec<_> = std::iter::once(route)
+            .chain(flags.iter().copied())
+            .collect();
         assert_eq!(
-            error.message,
-            "gh api: not available in this environment (by policy)"
+            api_refusal(&words),
+            format!(
+                "gh api: this provider has no route for {route}. It has: user, users/LOGIN, repos/O/R/branches, repos/O/R/branches/BRANCH, repos/O/R/commits/REF"
+            )
         );
     }
-    Ok(())
+}
+
+#[test]
+fn a_branch_list_refuses_paginate_with_the_next_page_and_keeps_policy_for_the_other_flags() {
+    for route in ["repos/o/r/branches", "repos/o/r/branches?per_page=50"] {
+        assert_eq!(
+            api_refusal(&[route, "--paginate"]),
+            "gh api --paginate: this route answers one page a call. Run gh api 'repos/o/r/branches?per_page=100', then gh api 'repos/o/r/branches?page=2&per_page=100' if stderr says there are more"
+        );
+    }
+    for (route, flag) in [
+        ("repos/o/r/branches", "--silent"),
+        ("repos/o/r/branches/main", "--paginate"),
+        ("user", "--paginate"),
+    ] {
+        assert_eq!(
+            api_refusal(&[route, flag]),
+            format!("gh api {flag}: not available in this environment (by policy)")
+        );
+    }
+}
+
+#[test]
+fn a_branch_list_query_outside_its_two_keys_and_bounds_is_refused_naming_both() {
+    for query in [
+        "protected=true",
+        "page",
+        "page=0",
+        "page=x",
+        "page=4294967296",
+        "page=1&page=2",
+        "per_page=0",
+        "per_page=101",
+        "per_page=100&sort=name",
+    ] {
+        assert_eq!(
+            api_refusal(&[&format!("repos/o/r/branches?{query}")]),
+            "gh api: repos/O/R/branches takes only ?page= (1 or more) and ?per_page= (1 to 100), each once",
+            "{query}"
+        );
+    }
+    assert_eq!(
+        api_refusal(&["repos/bad..owner/r/branches"]),
+        "gh api: invalid owner"
+    );
 }
 
 #[test]

@@ -347,6 +347,75 @@ fn retained_reads_succeed_only_with_their_own_http_grant() -> Result<(), Box<dyn
 }
 
 #[test]
+fn a_branch_list_is_one_get_that_prints_githubs_rows_and_names_the_next_page_only_when_there_is_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let next = r#"<https://api.github.com/repositories/1/branches?page=2>; rel="next", <https://api.github.com/repositories/1/branches?page=3>; rel="last""#;
+    let last = r#"<https://api.github.com/repositories/1/branches?page=1>; rel="prev", <https://api.github.com/repositories/1/branches?page=1>; rel="first""#;
+    for (route, path, link, stderr) in [
+        (
+            "repos/octo/hello/branches",
+            "/repos/octo/hello/branches",
+            Some(next),
+            "there are more branches; next page: gh api 'repos/octo/hello/branches?page=2'\n",
+        ),
+        (
+            "repos/octo/hello/branches?per_page=100&page=2",
+            "/repos/octo/hello/branches?page=2&per_page=100",
+            Some(next),
+            "there are more branches; next page: gh api 'repos/octo/hello/branches?page=3&per_page=100'\n",
+        ),
+        (
+            "repos/octo/hello/branches?page=2",
+            "/repos/octo/hello/branches?page=2",
+            Some(last),
+            "",
+        ),
+        (
+            "repos/octo/hello/branches",
+            "/repos/octo/hello/branches",
+            None,
+            "",
+        ),
+    ] {
+        let CommandRunOutcome::Proposed {
+            capability, input, ..
+        } = provider::command::<Gh>(&["api".to_owned(), route.to_owned()], false)
+        else {
+            panic!("{route} must propose")
+        };
+        let rows = json!([
+            {"name":"main","commit":{"sha":"a".repeat(40),"url":"https://api.github.com/a"},"protected":true,"protection":{"enabled":true},"protection_url":"https://api.github.com/p"},
+            {"name":"release/1.2","commit":{"sha":"b".repeat(40),"url":"https://api.github.com/b"},"protected":false},
+        ]);
+        let output = scripted_component_get(
+            Response {
+                status: 200,
+                headers: link
+                    .map(|link| Header::text("link", link).expect("link header"))
+                    .into_iter()
+                    .collect(),
+                body: rows.to_string().into_bytes(),
+            },
+            capability.as_str(),
+            input,
+            path,
+        )?;
+        assert_eq!(output.status, 0, "{route}: {}", output.stderr);
+        assert_eq!(output.stderr, stderr, "{route}");
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            format!(
+                "[{{\"name\":\"main\",\"commit\":{{\"sha\":\"{}\"}},\"protected\":true}},{{\"name\":\"release/1.2\",\"commit\":{{\"sha\":\"{}\"}},\"protected\":false}}]\n",
+                "a".repeat(40),
+                "b".repeat(40)
+            ),
+            "{route}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn component_search_scope_and_grant_are_independent() -> Result<(), Box<dyn std::error::Error>> {
     for (verb, id, scope, path) in [
         (

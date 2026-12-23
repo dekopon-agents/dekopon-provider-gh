@@ -3,13 +3,14 @@
 use crate::error::ProviderError;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{HttpError, Request, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    ACCEPT_JSON, MAX_DESCRIPTION_OUT_BYTES, RawUser, bounded_optional, decode, encode_path,
-    invalid_input, invalid_response, is_sha, login_out, marked_optional, percent_encode, send_get,
-    timestamp, url, validate_login, validate_ref, validate_repo,
+    ACCEPT_JSON, MAX_DESCRIPTION_OUT_BYTES, MAX_MESSAGE_OUT_BYTES, MAX_REST_PAGE, RawUser,
+    bounded_optional, decode, encode_path, has_next_link, invalid_input, invalid_response, is_sha,
+    login_out, marked_optional, percent_encode, send_get, timestamp, truncate_text, url,
+    validate_login, validate_ref, validate_repo,
 };
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +47,27 @@ struct BranchInput {
     owner: String,
     repo: String,
     branch: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct BranchListInput {
+    owner: String,
+    repo: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct BranchRow {
+    name: String,
+    commit: BranchTip,
+    protected: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct BranchTip {
+    sha: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,6 +313,83 @@ pub(crate) fn branch(
         return Err(invalid_response());
     }
     Ok(body)
+}
+
+pub(crate) fn execute_branch_list(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    out: &mut dyn std::io::Write,
+) -> Result<(), ProviderError> {
+    let input = serde_json::from_value::<BranchListInput>(input).map_err(|_| invalid_input())?;
+    validate_login(&input.owner)?;
+    validate_repo(&input.repo)?;
+    if input.page == Some(0)
+        || input
+            .per_page
+            .is_some_and(|size| !(1..=MAX_REST_PAGE as u32).contains(&size))
+    {
+        return Err(invalid_input());
+    }
+
+    let path = branch_list_path(&input.owner, &input.repo, input.page, input.per_page);
+    let response = send_get(send, url(base, &format!("/{path}"))?, ACCEPT_JSON)?;
+    let invalid = |cause: String| {
+        let message = format!("endpoint GET /{path} returned an invalid resource: {cause}");
+        ProviderError::new(
+            "invalid-response",
+            truncate_text(&message, MAX_MESSAGE_OUT_BYTES).0,
+        )
+    };
+    let rows = serde_json::from_slice::<Vec<BranchRow>>(&response.body)
+        .map_err(|error| invalid(error.to_string()))?;
+    if let Some(row) = rows.iter().find(|row| !is_sha(&row.commit.sha)) {
+        return Err(invalid(format!(
+            "branch {:?} has no 40-hex commit.sha",
+            row.name
+        )));
+    }
+
+    let unwritten = |cause: String| {
+        ProviderError::new(
+            "invalid-response",
+            format!("could not write output: {cause}"),
+        )
+    };
+    serde_json::to_writer(&mut *out, &rows).map_err(|error| unwritten(error.to_string()))?;
+    out.write_all(b"\n")
+        .map_err(|error| unwritten(error.to_string()))?;
+
+    let mut hint = String::new();
+    if has_next_link(&response) {
+        let next = input.page.unwrap_or(1).saturating_add(1);
+        let path = branch_list_path(&input.owner, &input.repo, Some(next), input.per_page);
+        hint = format!("there are more branches; next page: gh api '{path}'\n");
+    }
+    if !hint.is_empty() {
+        #[cfg(target_arch = "wasm32")]
+        dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(&hint);
+    }
+    Ok(())
+}
+
+pub(crate) fn branch_list_path(
+    owner: &str,
+    repo: &str,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> String {
+    let query = [("page", page), ("per_page", per_page)]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| format!("{key}={value}")))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!(
+        "repos/{}/{}/branches{}{query}",
+        percent_encode(owner),
+        percent_encode(repo),
+        if query.is_empty() { "" } else { "?" },
+    )
 }
 
 pub(crate) fn commit(

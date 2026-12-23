@@ -1742,3 +1742,77 @@ async fn the_review_query_api_help_prints_runs_as_printed_over_two_pages_of_open
         .collect::<Vec<_>>();
     assert_eq!(numbers, [1, 2, 3, 4, 5, 6]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_list_refuses_bad_input_before_http_and_prints_no_rows_from_a_bad_reply() {
+    for extra in [
+        json!({"page":0}),
+        json!({"perPage":0}),
+        json!({"perPage":101}),
+        json!({"branch":null}),
+        json!({"branch":"main","page":1}),
+        json!({"branch":"main","perPage":30}),
+        json!({"protected":true}),
+        json!({"owner":"a/b"}),
+    ] {
+        let mut input = json!({"owner":"o","repo":"r"});
+        input
+            .as_object_mut()
+            .expect("input")
+            .extend(extra.as_object().expect("extra").clone());
+        let (status, stderr, stdout) = invoke("gh.branch.read", input, vec![]).await;
+        assert_ne!(status, 0, "{extra}");
+        assert_eq!(
+            stderr, "input does not match the capability contract\n",
+            "{extra}"
+        );
+        assert!(stdout.is_empty(), "{extra}");
+    }
+    let good = json!({"name":"main","commit":{"sha":"a".repeat(40)},"protected":false});
+    for (reply, cause) in [
+        (
+            json!({"message":"moved"}),
+            "invalid type: map, expected a sequence",
+        ),
+        (
+            json!([good, {"name":"next","commit":{"sha":"a".repeat(40)}}]),
+            "missing field `protected`",
+        ),
+        (
+            json!([good, {"name":"next","commit":{"sha":"abc"},"protected":false}]),
+            "branch \"next\" has no 40-hex commit.sha",
+        ),
+    ] {
+        let (status, stderr, stdout) = invoke(
+            "gh.branch.read",
+            json!({"owner":"o","repo":"r","perPage":2}),
+            vec![exchange(
+                "/repos/o/r/branches?per_page=2",
+                "GET",
+                Value::Null,
+                reply,
+            )],
+        )
+        .await;
+        assert_eq!(status, 3, "{stderr}");
+        let prefix = "endpoint GET /repos/o/r/branches?per_page=2 returned an invalid resource: ";
+        assert!(
+            stderr.starts_with(&format!("{prefix}{cause}")),
+            "{cause}: {stderr}"
+        );
+        assert!(stdout.is_empty());
+    }
+    let mut missing = exchange("/repos/o/r/branches", "GET", Value::Null, json!({}));
+    missing["response"]["status"] = json!(404);
+    let (status, stderr, stdout) = invoke(
+        "gh.branch.read",
+        json!({"owner":"o","repo":"r"}),
+        vec![missing],
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (3, "not found, or not visible to this credential\n")
+    );
+    assert!(stdout.is_empty());
+}

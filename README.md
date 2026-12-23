@@ -36,9 +36,13 @@ denial, not an escalation.
 Only the authorized invocation reads piped input. The 4 KiB limit for `--body-file -` and
 `gh workflow run --json` has two [proposal](#proposing-changes-by-pull-request) exceptions.
 `gh pr create` fits the entire JSON request in 16 KiB and `gh repo commit` reads a file batch.
-Nothing piped is a usage error rather than an empty comment. The REST form of `gh api` accepts four named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches/BRANCH`,
-`repos/OWNER/REPO/commits/REF`). `gh api user` requires the separate `gh.user-self.read` grant;
+Nothing piped is a usage error rather than an empty comment. The REST form of `gh api` accepts five named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches`,
+`repos/OWNER/REPO/branches/BRANCH`, `repos/OWNER/REPO/commits/REF`). Any other route is refused by a message that names these. `gh api user` requires the separate `gh.user-self.read` grant;
 `gh api users/LOGIN` requires `gh.user.read`. REST paths and flags are constrained by the selected route.
+Both branch routes run under `gh.branch.read`. `gh api 'repos/OWNER/REPO/branches?per_page=100&page=2'` is one GET
+that prints a JSON array of `name`, `commit.sha` and `protected`. `per_page` is 1 to 100, or GitHub's 30 if omitted.
+When GitHub reports another page, stderr gives the command for it. A policy that fences `gh.branch.read` by path
+must allow `/repos/OWNER/REPO/branches` as well as the paths below it, or the list is denied.
 
 Supported `gh pr list/view`, `gh issue list/view`, `gh repo view/list/read-file/read-dir` commands
 accept closed, comma-separated `--json FIELDS`; bare, unknown and repeated fields refuse as usage.
@@ -114,8 +118,8 @@ flag declarations let clap resolve aliases, inherited options, values, shorthand
 separators before selecting a refusal. They expose no new capability inputs or HTTP authority.
 The component uses the standard SDK export and clap parser, with no second argv tokenizer.
 Supported upstream shorthands include `-F` for `--body-file`, review `-a/-c/-r`, merge `-m/-r/-s`,
-list `-s`, and PR-list `-A`, alongside `-R`, `-L`, and `-b`. The four finite `gh api` REST reads
-return bounded upstream JSON objects. Direct typed invocation retains JSON output; failures
+list `-s`, and PR-list `-A`, alongside `-R`, `-L`, and `-b`. The finite `gh api` REST reads
+return bounded upstream JSON. Direct typed invocation retains JSON output; failures
 write to stderr with a nonzero status. Filter stdout with the shell's
 `jq` builtin.
 

@@ -240,8 +240,9 @@ $ gh pr review 7 -R owner/repo --comment \
 Each `gh` command is one capability proposal, not an operating-system process. There is no real
 `gh` executable, checkout, or filesystem. Arbitrary `gh api` routes are refused because a generic
 GET would collapse separately authorized capabilities into everything the token can read.
-The finite `gh api user` route requires its own `gh.user-self.read` grant, which this reviewer
-example does not request.
+The finite `gh api user` route requires its own `gh.user-self.read` grant, and listing or reading
+branches with `gh api repos/OWNER/REPO/branches[/BRANCH]` requires `gh.branch.read`. This reviewer
+example requests neither.
 
 The comment capability pre-reads the pull request and pins the head it observed in its POST.
 The agent supplies the metadata head SHA using `--match-head-commit`, so a moved head refuses
