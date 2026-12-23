@@ -597,7 +597,7 @@ const SEARCHES: &[Leaf] = &[
     Leaf {
         name: "code",
         about: None,
-        grammar: |command| search(command, "code").after_help(CODE_SEARCH_LIMITS),
+        grammar: |command| search(command, "code"),
     },
     Leaf {
         name: "commits",
@@ -607,14 +607,51 @@ const SEARCHES: &[Leaf] = &[
 ];
 
 fn search(command: Command, verb: &str) -> Command {
+    let (words, example) = match verb {
+        "prs" => (
+            "Words to find; optional",
+            "gh search prs --owner example-org --state open",
+        ),
+        "issues" => (
+            "Words to find; optional",
+            "gh search issues --owner example-org --state open",
+        ),
+        "repos" => (
+            "Words to find; optional",
+            "gh search repos --owner example-org",
+        ),
+        "commits" => (
+            "Words to find; optional with --author",
+            "gh search commits --owner example-org --author octocat",
+        ),
+        _ => (
+            "Words to find",
+            "gh search code parse_config --owner example-org",
+        ),
+    };
+    let limits = if verb == "code" {
+        format!("\n{CODE_SEARCH_LIMITS}")
+    } else {
+        String::new()
+    };
     let mut sub = command
+        .after_help(format!(
+            "Example: {example}\nUsually one request, at most ten.{limits}"
+        ))
         .arg(
             Arg::new("query")
-                .required(true)
                 .num_args(1..)
-                .value_name("QUERY"),
+                .value_name("QUERY")
+                .help(words),
         )
-        .arg(Arg::new("owner").long("owner").value_name("OWNER"))
+        .arg(
+            Arg::new("owner")
+                .long("owner")
+                .value_name("OWNER")
+                .action(ArgAction::Append)
+                .value_delimiter(',')
+                .help("The one user or organization to search"),
+        )
         .arg(limit_arg())
         .arg(json_arg());
     if verb != "repos" {
@@ -631,12 +668,7 @@ fn search(command: Command, verb: &str) -> Command {
         sub = sub.arg(Arg::new("author").long("author").value_name("LOGIN"));
     }
     let command_name = format!("search {verb}");
-    let extra = crate::qualifiers::args(&command_name);
-    sub = sub.mut_arg("query", |arg| {
-        arg.required(false)
-            .required_unless_present_any(crate::qualifiers::flag_names(&command_name))
-    });
-    sub.args(extra)
+    sub.args(crate::qualifiers::args(&command_name))
 }
 
 const PULL_REQUESTS: &[Leaf] = &[
@@ -1311,16 +1343,27 @@ fn dispatch(
             }
         }
         ("search", "prs" | "issues" | "repos" | "code" | "commits") => {
-            let owner = matches.get_one::<String>("owner");
+            let mut owners = matches.get_many::<String>("owner").unwrap_or_default();
+            if owners.len() > 1 {
+                return Err(usage(format!(
+                    "gh {command}: a search here takes one owner; run it once for each owner"
+                )));
+            }
+            let owner = owners.next();
             let repo = if verb == "repos" {
                 None
             } else {
                 matches.get_one::<String>("repo")
             };
             if owner.is_some() == repo.is_some() {
-                return Err(usage(
-                    "gh search: name --owner or -R; there is no global search here",
-                ));
+                let scope = if verb == "repos" {
+                    "--owner"
+                } else {
+                    "--owner or -R"
+                };
+                return Err(usage(format!(
+                    "gh search: name {scope}; there is no global search here"
+                )));
             }
             if let Some(slug) = repo {
                 let (owner, repo) = parse_repo(slug)?;
@@ -1337,8 +1380,7 @@ fn dispatch(
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             let query = keywords.join(" ");
-            if (query.is_empty() && !crate::qualifiers::has_flags(&command, matches))
-                || query.len() > 512
+            if query.len() > 512
                 || query.chars().any(char::is_control)
                 || query.split_whitespace().any(|word| {
                     let word = word.to_ascii_lowercase();
@@ -1385,6 +1427,16 @@ fn dispatch(
 
     if area == "search" || command == "pr list" || command == "issue list" {
         crate::qualifiers::dispatch(&command, matches, &mut input)?;
+    }
+    if area == "search"
+        && input["query"] == ""
+        && !crate::qualifiers::runs_without_words(&command, &input)
+    {
+        return Err(usage(if verb == "commits" {
+            "gh search commits: add words to find, or --author LOGIN; GitHub refuses a commit search with only an owner or repository"
+        } else {
+            "gh search code: add words to find; GitHub refuses a code search with only an owner or repository"
+        }));
     }
     if matches!(area, "search")
         || matches!(command.as_str(), "pr list" | "issue list" | "repo list")
@@ -2637,14 +2689,12 @@ mod tests {
         assert_eq!(capability, "gh.pull-request.approve");
     }
     #[test]
-    fn native_missing_search_queries_keep_clap_errors_unless_a_new_qualifier_is_supplied() {
-        let (_, stderr, status) = rendered(&["search", "repos", "--owner", "o"]);
-        assert_eq!(status, 2);
+    fn native_repository_searches_need_only_an_owner() {
+        let (_, input) = dispatch(&["search", "repos", "--owner", "o"]);
         assert_eq!(
-            stderr.lines().next(),
-            Some("error: the following required arguments were not provided:")
+            input,
+            json!({"owner": "o", "query": "", "_cliLimit": 30, "_cliOutput": ""})
         );
-        assert!(stderr.contains("<QUERY>..."));
         let (_, input) = dispatch(&["search", "repos", "--owner", "o", "--stars", ">=1"]);
         assert_eq!(input["query"], "");
         assert_eq!(input["stars"], ">=1");

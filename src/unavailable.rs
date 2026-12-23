@@ -435,7 +435,7 @@ pub(crate) fn refusal(matches: &ArgMatches) -> Option<Usage> {
     let command = words.join(" ");
     for entry in entries().filter(|entry| entry.command == command) {
         match entry.kind {
-            Kind::Syntax | Kind::Unlisted => {}
+            Kind::Syntax | Kind::Unlisted | Kind::UnscopedSearch => {}
             Kind::Command => return Some(Usage::new(message(&entry, ""))),
             Kind::Flag => {
                 for flag in entry.flags() {
@@ -445,21 +445,6 @@ pub(crate) fn refusal(matches: &ArgMatches) -> Option<Usage> {
                     ) {
                         return Some(Usage::new(message(&entry, &format!(" --{}", flag.name))));
                     }
-                }
-            }
-            Kind::UnscopedSearch => {
-                if current
-                    .try_get_one::<String>("owner")
-                    .ok()
-                    .flatten()
-                    .is_none()
-                    && current
-                        .try_get_one::<String>("repo")
-                        .ok()
-                        .flatten()
-                        .is_none()
-                {
-                    return Some(Usage::new(message(&entry, " without --owner or -R")));
                 }
             }
         }

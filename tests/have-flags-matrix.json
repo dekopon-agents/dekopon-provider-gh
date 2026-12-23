@@ -2903,5 +2903,146 @@
     },
     "path": "/repos/o/r/pulls?state=open&base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&page=1&per_page=100",
     "search": false
+  },
+  {
+    "name": "search prs with an owner and state but no words",
+    "argv": [
+      "search",
+      "prs",
+      "--owner",
+      "octo",
+      "--state",
+      "open"
+    ],
+    "capability": "gh.search.prs",
+    "input": {
+      "owner": "octo",
+      "state": "open",
+      "query": "",
+      "_cliLimit": 30,
+      "_cliOutput": ""
+    },
+    "path": "/search/issues?q=user%3Aocto%20is%3Apr%20state%3Aopen&page=1&per_page=30",
+    "search": true
+  },
+  {
+    "name": "search prs with only a repository",
+    "argv": [
+      "search",
+      "prs",
+      "-R",
+      "octo/hello"
+    ],
+    "capability": "gh.search.prs",
+    "input": {
+      "owner": "octo",
+      "repo": "hello",
+      "query": "",
+      "_cliLimit": 30,
+      "_cliOutput": ""
+    },
+    "path": "/search/issues?q=repo%3Aocto%2Fhello%20is%3Apr&page=1&per_page=30",
+    "search": true
+  },
+  {
+    "name": "search issues with only an owner",
+    "argv": [
+      "search",
+      "issues",
+      "--owner",
+      "octo"
+    ],
+    "capability": "gh.search.issues",
+    "input": {
+      "owner": "octo",
+      "query": "",
+      "_cliLimit": 30,
+      "_cliOutput": ""
+    },
+    "path": "/search/issues?q=user%3Aocto%20is%3Aissue&page=1&per_page=30",
+    "search": true
+  },
+  {
+    "name": "search issues with a repository and author but no words",
+    "argv": [
+      "search",
+      "issues",
+      "-R",
+      "octo/hello",
+      "--author",
+      "hubot"
+    ],
+    "capability": "gh.search.issues",
+    "input": {
+      "owner": "octo",
+      "repo": "hello",
+      "author": "hubot",
+      "query": "",
+      "_cliLimit": 30,
+      "_cliOutput": ""
+    },
+    "path": "/search/issues?q=repo%3Aocto%2Fhello%20is%3Aissue%20author%3Ahubot&page=1&per_page=30",
+    "search": true
+  },
+  {
+    "name": "search repos with only an owner",
+    "argv": [
+      "search",
+      "repos",
+      "--owner",
+      "octo"
+    ],
+    "capability": "gh.search.repos",
+    "input": {
+      "owner": "octo",
+      "query": "",
+      "_cliLimit": 30,
+      "_cliOutput": ""
+    },
+    "path": "/search/repositories?q=user%3Aocto&page=1&per_page=30",
+    "search": true
+  },
+  {
+    "name": "search commits with an owner and author but no words",
+    "argv": [
+      "search",
+      "commits",
+      "--owner",
+      "octo",
+      "--author",
+      "hubot"
+    ],
+    "capability": "gh.search.commits",
+    "input": {
+      "owner": "octo",
+      "author": "hubot",
+      "query": "",
+      "_cliLimit": 30,
+      "_cliOutput": ""
+    },
+    "path": "/search/commits?q=user%3Aocto%20author%3Ahubot&page=1&per_page=30",
+    "search": true
+  },
+  {
+    "name": "search commits with a repository and author but no words",
+    "argv": [
+      "search",
+      "commits",
+      "-R",
+      "octo/hello",
+      "--author",
+      "hubot"
+    ],
+    "capability": "gh.search.commits",
+    "input": {
+      "owner": "octo",
+      "repo": "hello",
+      "author": "hubot",
+      "query": "",
+      "_cliLimit": 30,
+      "_cliOutput": ""
+    },
+    "path": "/search/commits?q=repo%3Aocto%2Fhello%20author%3Ahubot&page=1&per_page=30",
+    "search": true
   }
 ]

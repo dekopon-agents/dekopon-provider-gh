@@ -284,7 +284,7 @@ fn non_help_usage_and_refusal_selection_remain_unchanged_in_the_real_component()
         ),
         (
             vec!["search", "prs", "term"],
-            "gh search prs without --owner or -R: not available in this environment (by policy)",
+            "gh search: name --owner or -R; there is no global search here",
         ),
     ] {
         for outcome in run(&argv) {
@@ -442,12 +442,34 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         (&["repo", "list", "--help"], &["At most 100; 30 if omitted"]),
         (
             &["search", "prs", "--help"],
-            &["At most 100; 30 if omitted"],
+            &[
+                "At most 100; 30 if omitted",
+                "Words to find; optional",
+                "The one user or organization to search",
+                "gh search prs --owner example-org --state open",
+                "Usually one request, at most ten.",
+            ],
+        ),
+        (
+            &["search", "issues", "--help"],
+            &["gh search issues --owner example-org --state open"],
+        ),
+        (
+            &["search", "repos", "--help"],
+            &["gh search repos --owner example-org"],
+        ),
+        (
+            &["search", "commits", "--help"],
+            &[
+                "Words to find; optional with --author",
+                "gh search commits --owner example-org --author octocat",
+            ],
         ),
         (
             &["search", "code", "--help"],
             &[
                 "At most 100; 30 if omitted",
+                "gh search code parse_config --owner example-org",
                 "GitHub indexes only the default branch",
                 "changes unique to a pull request won't appear",
                 "10 code searches per minute for the whole account",

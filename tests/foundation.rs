@@ -859,9 +859,11 @@ fn upstream_shorthands_and_four_finite_routes_keep_their_typed_proposals_in_the_
         };
         assert_eq!(
             error.message,
-            format!(
-                "gh search {verb} without --owner or -R: not available in this environment (by policy)"
-            )
+            if verb == "repos" {
+                "gh search: name --owner; there is no global search here"
+            } else {
+                "gh search: name --owner or -R; there is no global search here"
+            }
         );
     }
     for words in [

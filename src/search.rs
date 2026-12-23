@@ -186,6 +186,9 @@ pub(crate) fn run(
             }
         }
     }
+    let words_optional = input
+        .as_object()
+        .is_some_and(|input| crate::qualifiers::runs_without_words(command, input));
     let extra = input.clone();
     let input: SearchInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
@@ -199,7 +202,7 @@ pub(crate) fn run(
         .state
         .as_deref()
         .is_some_and(|s| !matches!(s, "open" | "closed"))
-        || (input.query.is_empty() && !crate::qualifiers::has_values(command, &extra))
+        || (input.query.is_empty() && !words_optional)
         || input.query.len() > 512
         || input.query.chars().any(char::is_control)
         || input.query.split_whitespace().any(|word| {
