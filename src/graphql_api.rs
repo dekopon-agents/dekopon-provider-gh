@@ -259,10 +259,7 @@ pub(crate) fn execute(
         if request.body.len() > MAX_BODY {
             return Err(usage("request exceeds 64 KiB"));
         }
-        let response = send(request).map_err(|_| crate::http_failed())?;
-        if response.status != 200 {
-            return Err(crate::status_error(&response));
-        }
+        let response = crate::graphql::post(&payload.query, request, send)?;
         let envelope: Value = crate::decode(&response.body)?;
         let errors = envelope
             .get("errors")
@@ -298,9 +295,8 @@ pub(crate) fn execute(
         }
         first = false;
         if errors {
-            return Err(ProviderError::new(
-                "graphql-error",
-                "GitHub GraphQL reported an error",
+            return Err(crate::graphql::reported(
+                envelope["errors"].as_array().map_or(&[], Vec::as_slice),
             ));
         }
         let Some(cursor) = cursor else { return Ok(()) };
@@ -313,5 +309,39 @@ pub(crate) fn execute(
             ));
         }
         payload.variables.insert("endCursor".into(), json!(cursor));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::json_response;
+    use dekopon_provider_sdk::provider::Failure;
+
+    #[test]
+    fn errors_that_are_not_a_list_of_messages_keep_the_fixed_sentence() {
+        for errors in [
+            Value::Null,
+            json!({"message":"not a list"}),
+            json!("text"),
+            json!([{}]),
+        ] {
+            let mut calls = 0;
+            let error = execute(
+                json!({"query":"{ viewer { login } }","silent":true}),
+                &crate::GITHUB_API,
+                &mut |request| {
+                    calls += 1;
+                    crate::testutil::assert_standard_headers(&request);
+                    assert_eq!(request.uri, "https://api.github.com/graphql");
+                    json_response(200, &json!({"data":null,"errors":errors}))
+                },
+                &mut Vec::new(),
+            )
+            .expect_err("reported errors fail");
+            assert_eq!(calls, 1);
+            assert_eq!(error.message(), "GitHub GraphQL reported an error");
+            assert_eq!(Failure::code(&error).as_str(), "graphql-error");
+        }
     }
 }

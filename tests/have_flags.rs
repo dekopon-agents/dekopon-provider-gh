@@ -840,7 +840,7 @@ async fn graphql_errors_remain_typed_on_production_comment_capabilities() {
     )
     .await;
     assert_eq!(status, 3);
-    assert_eq!(stderr, "GitHub GraphQL reported an error\n");
+    assert_eq!(stderr, "GitHub GraphQL: partial failure\n");
     assert!(stdout.is_empty());
 }
 
@@ -1295,11 +1295,103 @@ async fn graphql_rejects_invalid_transport_inputs_and_surfaces_github_errors() {
     )
     .await;
     assert_ne!(status, 0);
-    assert!(stderr.contains("GraphQL"));
+    assert_eq!(stderr, "GitHub GraphQL: denied\n");
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
         bad_response
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_command_and_a_silent_graphql_call_print_githubs_first_error_and_count_the_rest() {
+    let reply = json!({"data":{"repository":null},"errors":[
+        {"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository with the name 'example/none'."},
+        {"type":"FORBIDDEN","message":"second"},
+        {"message":"third"}
+    ]});
+    let line = "GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)\n";
+    let words = [
+        "api",
+        "graphql",
+        "--silent",
+        "-f",
+        "query={ viewer { login } }",
+    ]
+    .map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &words, false)
+        .await
+        .expect("command")
+    else {
+        panic!("expected a GraphQL proposal")
+    };
+    let (status, stderr, stdout) = invoke(
+        capability.as_str(),
+        input,
+        vec![exchange(
+            "/graphql",
+            "POST",
+            json!({"query":"{ viewer { login } }"}),
+            reply.clone(),
+        )],
+    )
+    .await;
+    assert_eq!((status, stderr.as_str()), (3, line));
+    assert!(stdout.is_empty());
+
+    let mut lookup: Value =
+        serde_json::from_str(include_str!("cassettes/gh/0011-POST-graphql.json"))
+            .expect("recorded lookup");
+    lookup["response"]["body"]["json"] = reply;
+    let words = [
+        "issue",
+        "comment",
+        "2",
+        "-R",
+        "dekopon-agents/gh-parity-scratch",
+        "--delete-last",
+        "--yes",
+    ]
+    .map(str::to_owned);
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = registry()
+        .await
+        .run_command("gh", &words, false)
+        .await
+        .expect("command")
+    else {
+        panic!("expected a comment proposal")
+    };
+    let (status, stderr, stdout) = invoke(capability.as_str(), input, vec![lookup]).await;
+    assert_eq!((status, stderr.as_str()), (3, line));
+    assert!(stdout.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comment_whose_connection_drops_after_sending_exits_five_and_says_to_read_first() {
+    let mut step = exchange(
+        "/repos/octo/hello/issues/7/comments",
+        "POST",
+        json!({"body":"hi"}),
+        Value::Null,
+    );
+    step["response"]["status"] = json!(0);
+    let (status, stderr, stdout) = invoke(
+        "gh.issue.comment",
+        json!({"owner":"octo","repo":"hello","number":7,"body":"hi"}),
+        vec![step],
+    )
+    .await;
+    assert_eq!(status, 5);
+    assert_eq!(
+        stderr,
+        "write outcome is unknown, read state first (protocol)\n"
+    );
+    assert!(stdout.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

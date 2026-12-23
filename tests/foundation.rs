@@ -623,8 +623,8 @@ fn fixed_graphql_documents_project_data_and_refuse_errors_in_a_real_component()
 -> Result<(), Box<dyn std::error::Error>> {
     for response in [
         json!({"data":{"repository":{"id":"R_fixed","secret":"discarded"}}}),
-        json!({"data":{"repository":{"id":"R_fixed"}},"errors":[{"message":"sensitive upstream text"}]}),
-        json!({"errors":[{"message":"sensitive upstream text"}]}),
+        json!({"data":{"repository":{"id":"R_fixed"}},"errors":[{"message":"partial failure"}]}),
+        json!({"errors":[{"message":"partial failure"}]}),
         json!({"data":null}),
     ] {
         let harness =
@@ -644,7 +644,7 @@ fn fixed_graphql_documents_project_data_and_refuse_errors_in_a_real_component()
         )?;
         if response.get("errors").is_some() {
             assert_eq!(output.status, 3);
-            assert_eq!(output.stderr, "GitHub GraphQL reported an error\n");
+            assert_eq!(output.stderr, "GitHub GraphQL: partial failure\n");
             assert!(output.stdout.is_empty());
         } else if response["data"].is_null() {
             assert_ne!(output.status, 0);

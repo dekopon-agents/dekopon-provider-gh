@@ -81,7 +81,10 @@ pub(crate) fn send(
         None => crate::github_request(method, uri, crate::ACCEPT_JSON)?,
     };
     reads.used += 1;
-    (reads.send)(request).map_err(|_| crate::http_failed())
+    (reads.send)(request).map_err(|error| match method {
+        "GET" => crate::http_failed(error.code),
+        _ => crate::write_failed(error.code),
+    })
 }
 pub(crate) fn write(
     reads: &mut Reads<'_>,

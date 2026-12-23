@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 use crate::pulls::{RawPull, fetch_pull};
 use crate::{
-    MAX_MESSAGE_OUT_BYTES, RawUser, decode, github_json_request, http_failed, invalid_input,
-    invalid_response, is_sha, login_out, percent_encode, status_error, truncate_text, url,
-    validate_body, validate_expected_sha, validate_login, validate_number, validate_repo,
+    MAX_MESSAGE_OUT_BYTES, RawUser, decode, github_json_request, invalid_input, invalid_response,
+    is_sha, login_out, percent_encode, status_error, truncate_text, url, validate_body,
+    validate_expected_sha, validate_login, validate_number, validate_repo,
 };
 
 #[derive(Debug, Deserialize)]
@@ -304,8 +304,8 @@ fn submit_review(
             input.number,
         ),
     )?;
-    let response =
-        send(github_json_request(method::POST, uri, &body)?).map_err(|_| http_failed())?;
+    let response = send(github_json_request(method::POST, uri, &body)?)
+        .map_err(|error| crate::write_failed(error.code))?;
     if response.status != 200 {
         return Err(status_error(&response));
     }
@@ -444,8 +444,8 @@ pub(crate) fn merge(
     if let Some(text) = &input.subject {
         body["commit_title"] = json!(text);
     }
-    let response =
-        send(github_json_request(method::PUT, uri, &body)?).map_err(|_| http_failed())?;
+    let response = send(github_json_request(method::PUT, uri, &body)?)
+        .map_err(|error| crate::write_failed(error.code))?;
     // GitHub refuses a blocked or conflicting merge with 405, and a stale head with 409. The
     // sha pin makes 409 reachable only in the race window between pre-read and merge.
     if matches!(response.status, 405 | 409) {
@@ -702,7 +702,7 @@ mod tests {
     fn native_approval_mutation_errors_keep_graphql_error_without_another_request() {
         for kind in ["FORBIDDEN", "RATE_LIMITED"] {
             let mut response = approval_echo("APPROVED", &"a".repeat(40));
-            response["errors"] = json!([{"type":kind,"message":"untrusted error text"}]);
+            response["errors"] = json!([{"type":kind,"message":"error text"}]);
             let error = invoke_with(
                 &capability("gh.pull-request.approve"),
                 json!({"owner":"octo","repo":"hello","number":7}),
@@ -719,7 +719,10 @@ mod tests {
             )
             .expect_err("GraphQL refusal fails");
             assert_eq!(error.code(), "graphql-error");
-            assert_eq!(error.message(), "GitHub GraphQL reported an error");
+            assert_eq!(
+                error.message(),
+                format!("GitHub GraphQL: {kind}: error text")
+            );
         }
     }
 

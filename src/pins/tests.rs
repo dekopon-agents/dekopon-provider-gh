@@ -204,6 +204,44 @@ fn native_update_batches_chart_and_core_and_writes_each_changed_file_once() {
 }
 
 #[test]
+fn native_update_that_loses_its_branch_reply_says_to_read_first_unless_it_never_connected() {
+    use dekopon_provider_sdk::provider::{Failure, HttpErrorCode};
+    for (code, message, status) in [
+        (
+            HttpErrorCode::Timeout,
+            "write outcome is unknown, read state first (timeout)",
+            5,
+        ),
+        (
+            HttpErrorCode::Connect,
+            "the connection to GitHub failed (connect)",
+            3,
+        ),
+    ] {
+        let text = app_file("0.81.0", &digest("a"));
+        let error = call(
+            update,
+            app_settings(),
+            update_input(&[("dekopon-chart", "0.82.0")]),
+            vec![
+                ref_step(),
+                file_step(APP, "a", "b", &text),
+                step(
+                    |request| assert_eq!(request.uri, format!("{BASE}{REPO}/git/refs")),
+                    Err(HttpError {
+                        code,
+                        message: "host detail".to_owned(),
+                    }),
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), message);
+        assert_eq!(Failure::code(&error).status().get(), status);
+    }
+}
+
+#[test]
 fn native_update_matches_the_provider_digest_only_with_its_literal_list_prefix() {
     let text = include_str!("../../tests/fixtures/pins/providers.yaml");
     let input = update_input(&[("provider-curl", &digest("b"))]);

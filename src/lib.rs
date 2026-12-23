@@ -17,8 +17,8 @@
 //! This guest never sets `authorization`; the host rejects the header from guests by construction,
 //! and broker-owned credential injection is the only path a credential takes — added inside the
 //! native HTTP engine, for destinations inside the binding, where no guest can observe it.
-//! Transport failures are reported as the constant `http-failed` so host detail never reaches a
-//! model.
+//! Transport failures are worded from the host's closed error code, never from its message, so host
+//! detail never reaches a model.
 //!
 //! Unlike the workspace crates, this guest cannot `#![forbid(unsafe_code)]`: the generated
 //! component bindings contain `unsafe` by construction. No hand-written code here is unsafe.
@@ -27,7 +27,7 @@ use crate::error::ProviderError;
 #[cfg(test)]
 use dekopon_provider_sdk::CapabilityId;
 use dekopon_provider_sdk::provider::endpoint::Base;
-use dekopon_provider_sdk::provider::{Header, HttpError, Request, Response, method};
+use dekopon_provider_sdk::provider::{Header, HttpError, HttpErrorCode, Request, Response, method};
 use dekopon_provider_sdk::provider::{Proposal, Provider, Usage};
 use dekopon_provider_sdk::{EffectKind, ProviderCapability, RiskLevel};
 use serde::de::DeserializeOwned;
@@ -1071,7 +1071,8 @@ fn send_get(
     uri: String,
     accept: &'static str,
 ) -> Result<Response, ProviderError> {
-    let response = send(github_request(method::GET, uri, accept)?).map_err(|_| http_failed())?;
+    let response =
+        send(github_request(method::GET, uri, accept)?).map_err(|error| http_failed(error.code))?;
     if response.status != 200 {
         return Err(status_error(&response));
     }
@@ -1447,8 +1448,47 @@ fn invalid_request() -> ProviderError {
     )
 }
 
-fn http_failed() -> ProviderError {
-    ProviderError::new("http-failed", "broker HTTP request failed")
+fn no_answer(code: HttpErrorCode, ask_for_less: &str) -> ProviderError {
+    let message = match code {
+        HttpErrorCode::Timeout => {
+            format!("GitHub didn't answer within this call's time limit; {ask_for_less}")
+        }
+        HttpErrorCode::Dns
+        | HttpErrorCode::Connect
+        | HttpErrorCode::Tls
+        | HttpErrorCode::Protocol => format!("the connection to GitHub failed ({code})"),
+        HttpErrorCode::InvalidMethod
+        | HttpErrorCode::InvalidUri
+        | HttpErrorCode::InvalidHeader
+        | HttpErrorCode::RequestTooLarge
+        | HttpErrorCode::Denied
+        | HttpErrorCode::HostCallLimit
+        | HttpErrorCode::ResponseTooLarge
+        | HttpErrorCode::Internal => format!("request to GitHub failed ({code})"),
+    };
+    ProviderError::new("http-failed", message)
+}
+
+fn http_failed(code: HttpErrorCode) -> ProviderError {
+    no_answer(code, "ask for fewer items or fields")
+}
+
+fn write_failed(code: HttpErrorCode) -> ProviderError {
+    match code {
+        HttpErrorCode::Timeout
+        | HttpErrorCode::Protocol
+        | HttpErrorCode::ResponseTooLarge
+        | HttpErrorCode::Internal => ProviderError::unconfirmed(code),
+        HttpErrorCode::Dns
+        | HttpErrorCode::Connect
+        | HttpErrorCode::Tls
+        | HttpErrorCode::InvalidMethod
+        | HttpErrorCode::InvalidUri
+        | HttpErrorCode::InvalidHeader
+        | HttpErrorCode::RequestTooLarge
+        | HttpErrorCode::Denied
+        | HttpErrorCode::HostCallLimit => http_failed(code),
+    }
 }
 
 fn unexpected_status() -> ProviderError {
@@ -1571,10 +1611,13 @@ mod tests {
     use dekopon_provider_sdk::provider::HttpErrorCode;
     use dekopon_provider_sdk::{EffectKind, RiskLevel};
     use dekopon_provider_sdk_testkit::{HttpScript, Native};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::testutil::{capability, scripted, step};
-    use super::{Gh, HttpError, MAX_MESSAGE_OUT_BYTES, Response, invoke_with, truncate_text};
+    use super::{
+        GITHUB_API, Gh, HttpError, MAX_MESSAGE_OUT_BYTES, ProviderError, Request, Response,
+        graphql_api, invoke_with, logs, truncate_text,
+    };
 
     #[test]
     fn native_lists_stage_sparse_matches_and_refuse_bad_cursors_and_ceilings() {
@@ -2137,7 +2180,233 @@ mod tests {
         )
         .expect_err("host denial fails the invocation");
         assert_eq!(error.code(), "http-failed");
-        assert_eq!(error.message(), "broker HTTP request failed");
+        assert_eq!(error.message(), "request to GitHub failed (denied)");
+    }
+
+    const CODES: [HttpErrorCode; 13] = [
+        HttpErrorCode::InvalidMethod,
+        HttpErrorCode::InvalidUri,
+        HttpErrorCode::InvalidHeader,
+        HttpErrorCode::RequestTooLarge,
+        HttpErrorCode::Denied,
+        HttpErrorCode::HostCallLimit,
+        HttpErrorCode::Dns,
+        HttpErrorCode::Connect,
+        HttpErrorCode::Tls,
+        HttpErrorCode::Timeout,
+        HttpErrorCode::Protocol,
+        HttpErrorCode::ResponseTooLarge,
+        HttpErrorCode::Internal,
+    ];
+
+    fn unanswered(code: HttpErrorCode) -> Result<Response, HttpError> {
+        Err(HttpError {
+            code,
+            message: "secret host detail".to_owned(),
+        })
+    }
+
+    fn read_words(code: HttpErrorCode, ask_for_less: &str) -> String {
+        match code.as_str() {
+            "timeout" => {
+                format!("GitHub didn't answer within this call's time limit; {ask_for_less}")
+            }
+            kind @ ("dns" | "connect" | "tls" | "protocol") => {
+                format!("the connection to GitHub failed ({kind})")
+            }
+            kind => format!("request to GitHub failed ({kind})"),
+        }
+    }
+
+    fn api_graphql(
+        query: &str,
+        send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    ) -> ProviderError {
+        graphql_api::execute(json!({"query":query}), &GITHUB_API, send, &mut Vec::new())
+            .expect_err("no answer")
+    }
+
+    #[test]
+    fn a_read_that_got_no_answer_names_the_reason_and_a_timeout_asks_for_less() {
+        const API: &str = "https://api.github.com";
+        const FEWER: &str = "ask for fewer items or fields";
+        type Read = fn(&mut dyn FnMut(Request) -> Result<Response, HttpError>) -> ProviderError;
+        let reads: [(&str, &str, Read); 5] = [
+            ("/repos/octo/hello", FEWER, |send| {
+                invoke_with(
+                    &capability("gh.repo.read"),
+                    json!({"owner":"octo","repo":"hello"}),
+                    send,
+                )
+                .expect_err("no answer")
+            }),
+            ("/repos/octo/hello", FEWER, |send| {
+                invoke_with(
+                    &capability("gh.run.read"),
+                    json!({"owner":"octo","repo":"hello","runId":7}),
+                    send,
+                )
+                .expect_err("no answer")
+            }),
+            ("/graphql", FEWER, |send| {
+                invoke_with(
+                    &capability("gh.issue.comment-delete"),
+                    json!({"owner":"octo","repo":"hello","number":7}),
+                    send,
+                )
+                .expect_err("no answer")
+            }),
+            ("/graphql", FEWER, |send| {
+                api_graphql("{ viewer { login } }", send)
+            }),
+            (
+                "/repos/octo/hello",
+                "ask for one job with --job ID",
+                |send| {
+                    logs::execute(
+                        json!({"owner":"octo","repo":"hello","runId":7,"mode":"all"}),
+                        &GITHUB_API,
+                        send,
+                        &mut Vec::new(),
+                    )
+                    .expect_err("no answer")
+                },
+            ),
+        ];
+        for code in CODES {
+            for (path, less, read) in &reads {
+                let mut sent = Vec::new();
+                let error = read(&mut |request| {
+                    super::testutil::assert_standard_headers(&request);
+                    sent.push(request.uri);
+                    unanswered(code)
+                });
+                assert_eq!(sent, [format!("{API}{path}")]);
+                assert_eq!(error.message(), read_words(code, less));
+                assert_eq!(error.code(), "http-failed");
+                assert_eq!(provider::Failure::code(&error).status().get(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_that_got_no_answer_may_have_gone_through_unless_it_was_never_sent() {
+        let sha = "a".repeat(40);
+        let pull = json!({
+            "number":7,"node_id":"PR_seven","title":"Ship","state":"open","draft":false,"merged":false,
+            "head":{"ref":"topic","sha":sha},"base":{"ref":"main","sha":"b".repeat(40)},
+            "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"
+        });
+        let approval = json!({"data":{"repository":{"pullRequest":{
+            "id":"PR_seven","number":7,"state":"OPEN","isDraft":false,"headRefOid":sha
+        }}}});
+        let comments = |nodes: Value| {
+            json!({"data":{"viewer":{"login":"octo"},"repository":{"issueOrPullRequest":{
+                "id":"I_seven","comments":{"nodes":nodes,"pageInfo":{"hasPreviousPage":false,"startCursor":null}}
+            }}}})
+        };
+        let own = comments(json!([{"id":"C_one","author":{"login":"octo"}}]));
+        let run = json!({
+            "id":7,"run_attempt":1,"head_sha":sha,"status":"in_progress","conclusion":null,"event":"push",
+            "name":"CI","display_title":"CI","workflow_id":9,"html_url":"https://github.com/octo/hello/actions/runs/7"
+        });
+        let target = |extra: Value| {
+            let mut input = json!({"owner":"octo","repo":"hello"});
+            let fields = input.as_object_mut().expect("object");
+            fields.extend(extra.as_object().expect("object").clone());
+            input
+        };
+        let numbered = |body: &str| target(json!({"number":7,"body":body}));
+        let writes = [
+            ("gh.issue.comment", numbered("hi"), vec![]),
+            (
+                "gh.pull-request.comment",
+                numbered("hi"),
+                vec![pull.clone()],
+            ),
+            (
+                "gh.pull-request.merge",
+                target(json!({"number":7,"mergeMethod":"squash"})),
+                vec![pull.clone()],
+            ),
+            (
+                "gh.pull-request.approve",
+                target(json!({"number":7})),
+                vec![approval],
+            ),
+            (
+                "gh.pull-request.enqueue",
+                target(json!({"number":7,"expectedHeadSha":sha})),
+                vec![pull],
+            ),
+            ("gh.issue.comment-edit", numbered("hi"), vec![own.clone()]),
+            (
+                "gh.issue.comment-delete",
+                target(json!({"number":7})),
+                vec![own],
+            ),
+            (
+                "gh.issue.comment-edit-or-create",
+                numbered("hi"),
+                vec![comments(json!([]))],
+            ),
+            (
+                "gh.run.cancel",
+                target(json!({"runId":7})),
+                vec![json!({"id":42}), run],
+            ),
+            (
+                "gh.branch.create",
+                target(json!({"name":"topic","from":sha})),
+                vec![],
+            ),
+        ];
+        let check = |error: &ProviderError, code: HttpErrorCode, name: &str| {
+            let status = provider::Failure::code(error).status().get();
+            if matches!(
+                code.as_str(),
+                "timeout" | "protocol" | "response-too-large" | "internal"
+            ) {
+                assert_eq!(
+                    error.message(),
+                    format!("write outcome is unknown, read state first ({code})"),
+                    "{name}"
+                );
+                assert_eq!(status, 5, "{name}");
+            } else {
+                assert_eq!(error.message(), read_words(code, ""), "{name}");
+                assert_eq!(status, 3, "{name}");
+            }
+        };
+        for code in CODES {
+            for (name, input, reads) in &writes {
+                let mut sent = 0;
+                let error = invoke_with(&capability(name), input.clone(), |request| {
+                    super::testutil::assert_standard_headers(&request);
+                    sent += 1;
+                    match reads.get(sent - 1) {
+                        Some(body) => super::testutil::json_response(200, body),
+                        None => {
+                            assert_ne!(request.method, "GET", "{name}");
+                            unanswered(code)
+                        }
+                    }
+                })
+                .expect_err("no answer");
+                assert_eq!(sent, reads.len() + 1, "{name}: {}", error.message());
+                check(&error, code, name);
+            }
+            let mut sent = 0;
+            let error = api_graphql(
+                "mutation { addStar(input:{}) { clientMutationId } }",
+                &mut |_| {
+                    sent += 1;
+                    unanswered(code)
+                },
+            );
+            assert_eq!(sent, 1);
+            check(&error, code, "gh api graphql");
+        }
     }
 
     #[test]

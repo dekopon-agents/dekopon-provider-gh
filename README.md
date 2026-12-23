@@ -147,8 +147,24 @@ and optional `variablesJson` containing a serialized JSON object. Each request i
 For a paginated query, declare `$endCursor`, request `pageInfo { hasNextPage endCursor }` on
 one connection and use `--paginate`. This repeats the supplied operation once per page.
 `--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. GitHub GraphQL
-errors preserve the returned JSON envelope and cause a nonzero exit. A mutation may have
-taken effect even if the response reports an error.
+errors preserve the returned JSON envelope and cause a nonzero exit. Stderr then carries GitHub's
+first error, also with `--silent`. A mutation may have taken effect even if the response reports
+an error. A document that holds the word `mutation` counts as a write when no answer comes.
+
+## When a request fails
+
+| What happened | Exit | Stderr |
+|---|---:|---|
+| GitHub's GraphQL answer lists errors | 3 | `GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)` |
+| A read ran out of time | 3 | `GitHub didn't answer within this call's time limit; ask for fewer items or fields` |
+| A job log ran out of time | 3 | `GitHub didn't answer within this call's time limit; ask for one job with --job ID` |
+| The connection failed (`dns`, `connect`, `tls` or, on a read, `protocol`) | 3 | `the connection to GitHub failed (connect)` |
+| A write was sent and no usable answer came back | 5 | `write outcome is unknown, read state first (timeout)` |
+
+After exit 5 the write may have gone through. Read the state before trying again. A write whose
+connection was never made reports the failed connection and exits 3. GitHub's error text is
+untrusted, stripped of control characters and cut at 1024 bytes with a mark. `gh repo write-file`
+keeps [its own sentences](#single-file-writes-on-an-explicit-branch).
 
 ## Capabilities
 
@@ -657,7 +673,8 @@ All three operations are High-risk external writes with separate grants.
 the pull request. A closed pull or moved head stops before the mutation.
 One fixed GraphQL mutation then queues the observed pull node ID with the
 expected head OID. The [enqueue example](examples/pr-enqueue/constraints.yaml)
-binds the org GitHub App source. GitHub GraphQL errors return `graphql-error`.
+binds the org GitHub App source. GitHub GraphQL errors return `graphql-error`
+with GitHub's first message.
 
 The broker owner defines `providerSettings.gh.pins` as a map from pin names
 to `{repo, kind, sites}`. Use lowercase letters, digits and hyphens for
@@ -783,5 +800,6 @@ Name both branches in the same repository. Use `--draft` for a draft or `--body-
 for a piped description. The provider limits the entire serialized request to 16 KiB
 including JSON escaping so Cedar can inspect both branch names. The HTTP grant allows
 additional room for headers. Success prints the pull request number and URL.
-An unconfirmed write exits 5. Read state first, including after a broker timeout.
+An unconfirmed write exits 5 unless the connection was never made. Read state first, including
+after a broker timeout.
 No command retries a write.

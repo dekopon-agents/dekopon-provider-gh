@@ -8,9 +8,8 @@ use self::matcher::{File, Files, MAX_FILE_BYTES, MAX_PINS, NAME_PATTERN, Repo, V
 use crate::error::ProviderError;
 use crate::{
     ACCEPT_JSON, Base, GhSettings, HttpError, Request, Response, content::decode_base64, decode,
-    encode_path, github_json_request, http_failed, invalid_input, invalid_response, is_sha,
-    number_property, object_schema, required_sha_property, send_get, status_error, url,
-    validate_body,
+    encode_path, github_json_request, invalid_input, invalid_response, is_sha, number_property,
+    object_schema, required_sha_property, send_get, status_error, url, validate_body,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_provider_sdk::provider::method;
@@ -147,7 +146,7 @@ impl Api<'_, '_> {
             url(self.base, &self.repo.path(suffix))?,
             body,
         )?)
-        .map_err(|_| http_failed())
+        .map_err(|error| crate::write_failed(error.code))
     }
 
     fn file(&mut self, path: &str, reference: &str) -> Result<File, ProviderError> {
