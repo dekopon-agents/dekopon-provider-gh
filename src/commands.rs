@@ -44,13 +44,24 @@ const PULL_HELP: &str = "Name both branches (1–256 bytes, no refs/). There is 
   gh pr create -R example-org/example-config -B main -H proposals/theme -t 'Change theme' -b 'Use dark mode'
 Next, use the returned number with gh pr view NUMBER -R example-org/example-config.";
 
-const API_LIMITS: &str = "Only graphql takes -f, -F, --input, --paginate, --slurp and --silent; other routes refuse them as not available in this environment.
+macro_rules! api_routes {
+    () => {
+        "user, users/LOGIN, repos/O/R/branches, repos/O/R/branches/BRANCH, repos/O/R/commits/REF"
+    };
+}
+
+const API_LIMITS: &str = concat!("REST routes, one GET each: ", api_routes!(), ".
+repos/O/R/branches (gh.branch.read) lists each branch's name, commit.sha and protected. ?per_page= takes 1 to 100, 30 if omitted; stderr gives the command for the next page when there is one. Quote a route that has a query:
+  gh api 'repos/example-org/example-config/branches?per_page=100'
+repos/O/R/branches/BRANCH, under the same grant, has the branch's last commit with its author and date.
+
+Only graphql takes -f, -F, --input, --paginate, --slurp and --silent; other routes refuse them as not available in this environment.
 graphql: a request is at most 64 KiB. -F reads no @file except query=@- (the piped document) and fills in no {owner} or {repo}.
 --paginate: the query declares $endCursor and selects pageInfo{hasNextPage endCursor}. Only the outermost list pages; a longer list inside each row is cut, and only its totalCount shows it.
 
 Open pull requests and their reviews:
   gh api graphql --paginate -F owner=OWNER -F name=REPO -f query='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){pullRequests(first:50,states:OPEN,after:$endCursor){nodes{number isDraft reviewDecision reviewRequests(first:100){totalCount nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug}}}} reviews(first:100){totalCount nodes{state author{__typename login}}}} pageInfo{hasNextPage endCursor}}}}'
-reviewRequests is who has been asked; a null requestedReviewer is a team this credential can't see. Reviews by a User are the human ones. reviewDecision is whether the branch's rules still require an approval.";
+reviewRequests is who has been asked; a null requestedReviewer is a team this credential can't see. Reviews by a User are the human ones. reviewDecision is whether the branch's rules still require an approval.");
 
 const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:
   \"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.
@@ -58,7 +69,7 @@ const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a 
   \"not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.
 \"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.";
 
-const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
+const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
 
 /// Runs one `gh …` argv the way the upstream tool would.
 ///
@@ -1485,21 +1496,35 @@ fn api_route(matches: &ArgMatches, piped: bool) -> Result<(&'static str, Value),
             crate::graphql_api::cli(matches, piped)?,
         ));
     }
-    for flag in ["raw-field", "field", "input", "paginate", "slurp", "silent"] {
-        if matches.value_source(flag) == Some(clap::parser::ValueSource::CommandLine) {
-            return Err(usage(format!(
-                "gh api --{flag}: not available in this environment (by policy)"
-            )));
-        }
-    }
-    let parts: Vec<_> = route.splitn(5, '/').collect();
-    let (id, input) = match parts.as_slice() {
-        ["user"] => (ids::USER_SELF_READ, serde_json::json!({})),
-        ["users", login] => {
+    let given =
+        |flag: &str| matches.value_source(flag) == Some(clap::parser::ValueSource::CommandLine);
+    let (path, query) = route
+        .split_once('?')
+        .map_or((route, None), |(path, query)| (path, Some(query)));
+    let parts: Vec<_> = path.splitn(5, '/').collect();
+    let (id, input) = match (parts.as_slice(), query) {
+        (["user"], None) => (ids::USER_SELF_READ, serde_json::json!({})),
+        (["users", login], None) => {
             crate::validate_login(login).map_err(|_| usage("gh api: invalid login"))?;
             (ids::USER_READ, serde_json::json!({"login": login}))
         }
-        ["repos", owner, repo, "branches", branch] => {
+        (["repos", owner, repo, "branches"], query) => {
+            crate::validate_login(owner).map_err(|_| usage("gh api: invalid owner"))?;
+            crate::validate_repo(repo).map_err(|_| usage("gh api: invalid repository"))?;
+            if given("paginate") {
+                let page = |page| crate::repos::branch_list_path(owner, repo, page, Some(100));
+                return Err(usage(format!(
+                    "gh api --paginate: this route answers one page a call. Run gh api '{}', then gh api '{}' if stderr says there are more",
+                    page(None),
+                    page(Some(2)),
+                )));
+            }
+            (
+                ids::BRANCH_READ,
+                branch_list(owner, repo, query.unwrap_or_default())?,
+            )
+        }
+        (["repos", owner, repo, "branches", branch], None) => {
             crate::validate_login(owner).map_err(|_| usage("gh api: invalid owner"))?;
             crate::validate_repo(repo).map_err(|_| usage("gh api: invalid repository"))?;
             crate::validate_ref(branch).map_err(|_| usage("gh api: invalid branch"))?;
@@ -1508,7 +1533,7 @@ fn api_route(matches: &ArgMatches, piped: bool) -> Result<(&'static str, Value),
                 serde_json::json!({"owner": owner, "repo": repo, "branch": branch}),
             )
         }
-        ["repos", owner, repo, "commits", reference] => {
+        (["repos", owner, repo, "commits", reference], None) => {
             crate::validate_login(owner).map_err(|_| usage("gh api: invalid owner"))?;
             crate::validate_repo(repo).map_err(|_| usage("gh api: invalid repository"))?;
             crate::validate_ref(reference).map_err(|_| usage("gh api: invalid ref"))?;
@@ -1518,10 +1543,53 @@ fn api_route(matches: &ArgMatches, piped: bool) -> Result<(&'static str, Value),
             )
         }
         _ => {
-            return Err(usage(crate::unavailable::api_refusal()));
+            return Err(usage(format!(
+                concat!(
+                    "gh api: this provider has no route for {}. It has: ",
+                    api_routes!()
+                ),
+                route
+            )));
         }
     };
+    for flag in ["raw-field", "field", "input", "paginate", "slurp", "silent"] {
+        if given(flag) {
+            return Err(usage(format!(
+                "gh api --{flag}: not available in this environment (by policy)"
+            )));
+        }
+    }
     Ok((id, input))
+}
+
+fn branch_list(owner: &str, repo: &str, query: &str) -> Result<Value, ProviderError> {
+    let mut input = Map::from_iter([
+        ("owner".to_owned(), Value::from(owner)),
+        ("repo".to_owned(), Value::from(repo)),
+    ]);
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let (field, most) = match key {
+            "page" => ("page", u32::MAX),
+            "per_page" => ("perPage", crate::MAX_REST_PAGE as u32),
+            _ => return Err(branch_list_usage()),
+        };
+        let value = value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (1..=most).contains(value))
+            .ok_or_else(branch_list_usage)?;
+        if input.insert(field.to_owned(), Value::from(value)).is_some() {
+            return Err(branch_list_usage());
+        }
+    }
+    Ok(Value::Object(input))
+}
+
+fn branch_list_usage() -> ProviderError {
+    usage(
+        "gh api: repos/O/R/branches takes only ?page= (1 or more) and ?per_page= (1 to 100), each once",
+    )
 }
 
 /// Every `(area, verb)` `dispatch` answers, paired with the capability it proposes.
@@ -2021,6 +2089,16 @@ mod tests {
                 &["issue", "comment", "9", "-R", "o/r", "-b", "done"],
                 "gh.issue.comment",
                 json!({"owner": "o", "repo": "r", "number": 9, "body": "done"}),
+            ),
+            (
+                &["api", "repos/o/r/branches"],
+                "gh.branch.read",
+                json!({"owner": "o", "repo": "r"}),
+            ),
+            (
+                &["api", "/repos/o/r/branches?per_page=100&page=2"],
+                "gh.branch.read",
+                json!({"owner": "o", "repo": "r", "page": 2, "perPage": 100}),
             ),
             (
                 &["api", "repos/o/r/branches/main"],

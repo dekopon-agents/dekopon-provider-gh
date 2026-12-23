@@ -600,8 +600,12 @@ fn capabilities() -> Vec<ProviderCapability> {
             ids::BRANCH_READ,
             <typed::BranchRead as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
             repo_schema(
-                json!({"branch": {"type": "string", "maxLength": MAX_REF_BYTES, "description": "Branch name."}}),
-                &["branch"],
+                json!({
+                    "branch": {"type": "string", "maxLength": MAX_REF_BYTES, "description": "Branch name; omit it to list branches."},
+                    "page": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Page of the list, from 1; only without branch."},
+                    "perPage": {"type": "integer", "minimum": 1, "maximum": MAX_REST_PAGE, "description": "Branches a page, GitHub's 30 if omitted; only without branch."},
+                }),
+                &[],
             ),
         ),
         read(

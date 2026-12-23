@@ -560,5 +560,75 @@ async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_an
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn real_broker_lets_one_branch_read_grant_list_and_read_and_denies_both_without_it() {
+    let (agent, _) = include_str!("../examples/content-write/policies.cedar")
+        .split_once("@id(\"run-file-write\")")
+        .expect("agent grant");
+    let policy = format!(
+        r#"{agent}@id("branch-read")
+permit(principal == Dekopon::Principal::"content-writer",
+       action == Dekopon::Action::"gh.branch.read",
+       resource == Dekopon::Provider::"gh")
+when {{ context.via == "content-write-gateway" && context.agent == "content-writer" }};"#
+    );
+    let main = json!({"name":"main","commit":{"sha":"a".repeat(40)},"protected":true});
+    let get = |path: &str, body: Value| {
+        json!({"request":{"method":"GET","path":path,"headers":{"accept":"application/vnd.github+json"}},
+        "response":{"status":200,"headers":{"content-type":"application/json"},"body":{"json":body}}})
+    };
+    let server = github::GitHub::start(vec![
+        get("/repos/octo/config/branches", json!([main])),
+        get("/repos/octo/config/branches/main", main.clone()),
+    ])
+    .await;
+    let broker = broker_for(
+        &component(),
+        &server.base,
+        "gh.branch.read",
+        &["GET"],
+        (EffectKind::ReadOnly, RiskLevel::Low),
+        1,
+        &policy,
+    )
+    .await;
+    let calls = [
+        (json!({"owner":"octo","repo":"config"}), json!([main])),
+        (
+            json!({"owner":"octo","repo":"config","branch":"main"}),
+            main.clone(),
+        ),
+    ];
+    for (input, _) in &calls {
+        let (result, stdout) = invoke_for(
+            &broker,
+            "other",
+            "content-writer",
+            "gh.branch.read",
+            input.clone(),
+        )
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Denied, "{result:?}");
+        assert!(stdout.is_empty());
+        assert_eq!(server.egress(), 0);
+    }
+    for (input, printed) in calls {
+        let (result, stdout) = invoke_for(
+            &broker,
+            "content-writer",
+            "content-writer",
+            "gh.branch.read",
+            input,
+        )
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).expect("output"),
+            printed
+        );
+    }
+    server.finish().await;
+}
+
 #[path = "support/proposals.rs"]
 mod proposals;

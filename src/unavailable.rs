@@ -413,13 +413,6 @@ fn message(entry: &Entry, subject: &str) -> String {
     )
 }
 
-pub(crate) fn api_refusal() -> String {
-    let entry = entries()
-        .find(|entry| entry.command == "api")
-        .expect("API policy entry");
-    message(&entry, "")
-}
-
 pub(crate) fn selected(matches: &ArgMatches) -> (Vec<&str>, &ArgMatches) {
     let mut current = matches;
     let mut words = Vec::new();
