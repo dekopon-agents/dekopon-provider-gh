@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-23
+
+### Added
+
+- `gh api repos/OWNER/REPO/branches` lists branches, with `?page=` and `?per_page=`, under the existing `gh.branch.read` capability.
+
+### Changed
+
+- A `gh api` route the provider does not have names the routes it has, and no longer says it is refused by policy.
+
+### Fixed
+
+- A run with a skipped job that ends before it starts can be read, instead of failing with `endpoint returned an invalid resource`.
+
 ## [0.20.0] - 2026-12-23
 
 ### Added
