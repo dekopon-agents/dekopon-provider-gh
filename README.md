@@ -466,8 +466,9 @@ and workflow name. Job identity includes job/run ids, attempt, head SHA, status,
 and start/completion times. `latestAttempt` and the inclusive `existingAttempts` range describe
 which attempts exist. `wallClockSeconds` measures a completed run's start to update;
 `completedJobDurationSeconds` sums only completed jobs with known durations. These are separate
-measurements and are never added. Missing timing endpoints leave durations null instead of failing
-the read; jobs without known durations do not contribute to the sum. `jobDurationCoverage` names completed jobs, jobs read and the
+measurements and are never added. Missing timing endpoints, and an end before its start (GitHub
+stamps some skipped jobs that way), leave durations null instead of failing the read; jobs without
+known durations do not contribute to the sum. `jobDurationCoverage` names completed jobs, jobs read and the
 selected attempt's total jobs. A selected job uses a one-row jobs count probe, so its duration
 can explicitly cover 1 of 8 jobs; unfinished/unread jobs make the sum partial.
 

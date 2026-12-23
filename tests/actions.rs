@@ -694,7 +694,8 @@ async fn hostile_run_and_job_responses_are_bounded_or_rejected_before_further_re
         ("run_attempt", json!("2")),
         ("head_sha", json!("invalid")),
         ("status", json!(17)),
-        ("updated_at", json!("2025-01-01T00:00:00Z")),
+        ("run_started_at", json!("yesterday")),
+        ("updated_at", json!("2026-13-01T00:00:00Z")),
     ] {
         let mut body = run_body(2);
         body[field] = bad;
@@ -716,6 +717,8 @@ async fn hostile_run_and_job_responses_are_bounded_or_rejected_before_further_re
         ("run_attempt", json!(1)),
         ("head_sha", json!("b".repeat(40))),
         ("steps", json!("wrong type")),
+        ("started_at", json!("yesterday")),
+        ("completed_at", json!("2026-13-01T00:00:00Z")),
     ] {
         let mut body = job_body(2, false);
         body[field] = bad;
@@ -1239,6 +1242,82 @@ async fn null_start_times_preserve_reads_and_report_unknown_durations() {
     assert_eq!(v["jobDurationCoverage"]["completedJobs"], 0);
     assert_eq!(v["jobDurationCoverage"]["totalJobs"], 1);
     assert_eq!(v["jobDurationCoverage"]["partial"], true);
+}
+fn job_skipped_before_it_starts() -> Value {
+    let mut skipped = job_body(2, false);
+    skipped["id"] = json!(12);
+    skipped["name"] = json!("deploy");
+    skipped["conclusion"] = json!("skipped");
+    skipped["started_at"] = json!("2026-01-01T00:49:08Z");
+    skipped["completed_at"] = json!("2026-01-01T00:00:00Z");
+    skipped["steps"] = json!([]);
+    skipped
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_with_a_skipped_job_that_ends_before_it_starts_lists_every_job() {
+    for output in [None, Some("")] {
+        let mut steps = view_steps(2, false, true);
+        steps[2]["response"]["body"]["json"] =
+            json!({"total_count":2,"jobs":[job_body(2, true), job_skipped_before_it_starts()]});
+        let mut input = json!({"owner":"octo","repo":"hello","runId":7});
+        if let Some(output) = output {
+            input["_cliOutput"] = json!(output);
+        }
+        let (status, error, out) = invoke("gh.run.read", input, steps).await;
+        assert_eq!(status, 0, "{error}");
+        if output.is_some() {
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.contains("Completed job duration seconds: 60 (1 of 2 jobs; partial: true)")
+            );
+            assert!(text.contains("Job 11\t"));
+            assert!(text.contains(&format!(
+                "Job 12\trun 7\tattempt 2\t{}\tcompleted\tskipped\t\"2026-01-01T00:49:08Z\"\t\"2026-01-01T00:00:00Z\"\tdeploy\n",
+                "a".repeat(40)
+            )));
+            continue;
+        }
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["jobs"].as_array().unwrap().len(), 2);
+        assert_eq!(v["jobs"][0]["conclusion"], "failure");
+        assert_eq!(v["jobs"][0]["durationSeconds"], 60);
+        let skipped = &v["jobs"][1];
+        assert_eq!(skipped["conclusion"], "skipped");
+        assert_eq!(skipped["startedAt"], "2026-01-01T00:49:08Z");
+        assert_eq!(skipped["completedAt"], "2026-01-01T00:00:00Z");
+        assert_eq!(skipped.get("durationSeconds"), Some(&Value::Null));
+        assert_eq!(v["completedJobDurationSeconds"], 60);
+        assert_eq!(
+            v["jobDurationCoverage"],
+            json!({"completedJobs":1,"jobsRead":2,"totalJobs":2,"partial":true})
+        );
+        assert_eq!(v["coverage"]["incomplete"], false);
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_updated_before_it_started_is_listed_without_a_wall_clock_time() {
+    let mut run = run_body(2);
+    run["run_started_at"] = json!("2026-01-01T00:02:01Z");
+    let (status, error, out) = invoke(
+        "gh.run.list",
+        json!({"owner":"octo","repo":"hello"}),
+        vec![
+            get(ROOT, json!({"id":42})),
+            workflows(),
+            get(
+                &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+                json!({"total_count":1,"workflow_runs":[run]}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(status, 0, "{error}");
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["runs"].as_array().unwrap().len(), 1);
+    let row = &v["runs"][0];
+    assert_eq!(row["startedAt"], "2026-01-01T00:02:01Z");
+    assert_eq!(row["updatedAt"], "2026-01-01T00:02:00Z");
+    assert_eq!(row.get("wallClockSeconds"), Some(&Value::Null));
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn list_page_bounds_and_count_mismatches_remain_incomplete_below_the_requested_limit() {
@@ -1818,6 +1897,30 @@ async fn a_skipped_job_in_an_all_jobs_log_read_sends_no_log_request_and_does_not
     assert_eq!(uris.iter().filter(|uri| uri.ends_with("/logs")).count(), 1);
     assert_eq!(uris.iter().filter(|uri| *uri == LOGS).count(), 1);
     assert_eq!(call.output, "build\tline one\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_job_that_ends_before_it_starts_does_not_hide_the_failed_jobs_log() {
+    for flag in ["--log", "--log-failed"] {
+        let scripts = vec![
+            api_json(json!({"id":42})),
+            api_json(run_body(2)),
+            api_json(
+                json!({"total_count":2,"jobs":[job_skipped_before_it_starts(), job_body(2, true)]}),
+            ),
+            redirect(SIGNED),
+        ];
+        let (capability, input) = proposal(&[flag]).await;
+        assert_eq!(capability, "gh.actions.logs.read");
+        let call = log_call(scripts, storage(200, &[], b"test failed\n"), input).await;
+        assert_eq!(call.status, 0, "{flag}: {}", call.stderr);
+        let mut expected =
+            metadata_uris(None, "/actions/runs/7/attempts/2/jobs?page=1&per_page=100");
+        expected.push(LOGS.to_owned());
+        assert_eq!(call.guest_uris()[..expected.len()], expected[..], "{flag}");
+        assert_eq!(call.requests.len(), expected.len() + 2, "{flag}");
+        assert_eq!(call.output, "build\ttest failed\n", "{flag}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -356,8 +356,8 @@ Caller-chosen run-list limits, including the default 20, stop collection once th
 eligible runs are available and appear as coverage notes with exit 0. The 21-GET grant is
 a worst-case ceiling; a one-page workflow catalog and sufficient first-page runs use three
 GETs. Count mismatches, unread annotation successors, and a page bound reached before the
-requested count remain incomplete (exit 3). Unknown start times retain the read with null
-durations and explicit partial duration coverage.
+requested count remain incomplete (exit 3). Unknown start times, and an end before its start,
+retain the read with null durations and explicit partial duration coverage.
 
 Received run pages are checked in full for identity/count consistency before returning at a
 caller limit. A terminal count mismatch still exits 3 with retained rows, without another GET;

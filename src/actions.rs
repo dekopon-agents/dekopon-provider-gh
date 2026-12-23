@@ -569,12 +569,7 @@ fn duration(start: &Value, end: &Value) -> Result<Option<i64>, ProviderError> {
     };
     let start = OffsetDateTime::parse(start, &Rfc3339).map_err(|_| invalid_response())?;
     let end = OffsetDateTime::parse(end, &Rfc3339).map_err(|_| invalid_response())?;
-    let d = end
-        .unix_timestamp()
-        .checked_sub(start.unix_timestamp())
-        .filter(|d| *d >= 0)
-        .ok_or_else(invalid_response)?;
-    Ok(Some(d))
+    Ok((end >= start).then(|| end.unix_timestamp() - start.unix_timestamp()))
 }
 fn state(v: &Value) -> Result<(&str, Value), ProviderError> {
     let status = string(v, "status")?;
