@@ -1400,14 +1400,6 @@ pub(crate) fn unsupported(command: &str, field: &Field, input: &Value) -> bool {
             .any(|allowed| allowed.property == field.property)
 }
 
-pub(crate) fn has_flags(command: &str, matches: &ArgMatches) -> bool {
-    fields(command).iter().any(|field| {
-        matches
-            .value_source(field.flag)
-            .is_some_and(|source| source == clap::parser::ValueSource::CommandLine)
-    })
-}
-
 pub(crate) fn has_values(command: &str, input: &Value) -> bool {
     fields(command)
         .iter()
@@ -1424,19 +1416,39 @@ pub(crate) fn remove_nulls(command: &str, input: &mut Value) {
     }
 }
 
-pub(crate) fn flag_names(command: &str) -> Vec<&'static str> {
-    fields(command).iter().map(|field| field.flag).collect()
+fn word_substitutes(command: &str) -> Option<Vec<&'static str>> {
+    let author = match command {
+        "search prs" | "search issues" | "search repos" => return None,
+        "search commits" => Some("author"),
+        _ => None,
+    };
+    Some(
+        author
+            .into_iter()
+            .chain(fields(command).iter().map(|field| field.property))
+            .collect(),
+    )
+}
+
+pub(crate) fn runs_without_words(command: &str, input: &Map<String, Value>) -> bool {
+    word_substitutes(command).is_none_or(|properties| {
+        properties
+            .iter()
+            .any(|property| input.get(*property).is_some_and(|v| !v.is_null()))
+    })
 }
 
 pub(crate) fn query_schema(command: &str, schema: &mut Value) {
     if command.starts_with("search ") {
         schema["properties"]["query"]["minLength"] = json!(0);
-        let mut alternatives = vec![json!({"properties":{"query":{"minLength":1}}})];
-        alternatives.extend(
-            fields(command)
-                .iter()
-                .map(|field| json!({"required":[field.property]})),
-        );
-        schema["anyOf"] = json!(alternatives);
+        if let Some(properties) = word_substitutes(command) {
+            let mut alternatives = vec![json!({"properties":{"query":{"minLength":1}}})];
+            alternatives.extend(
+                properties
+                    .iter()
+                    .map(|property| json!({"required":[property]})),
+            );
+            schema["anyOf"] = json!(alternatives);
+        }
     }
 }

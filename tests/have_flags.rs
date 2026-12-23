@@ -593,10 +593,6 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
             "error: unexpected argument '--commments' found",
         ),
         (
-            vec!["search", "repos", "--owner", "o"],
-            "error: the following required arguments were not provided:",
-        ),
-        (
             vec!["pr", "create"],
             "error: name --base and --head because there is no local checkout; supply -R OWNER/REPO, --title and either --body or --body-file -",
         ),
@@ -647,6 +643,117 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
         assert!(stdout.is_empty());
         assert_eq!(stderr.lines().next(), Some(first));
         assert!(stderr.ends_with('\n'));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_missing_a_scope_words_or_a_single_owner_name_what_to_add() {
+    let scope = "gh search: name --owner or -R; there is no global search here";
+    let code = "gh search code: add words to find; GitHub refuses a code search with only an owner or repository";
+    let commits = "gh search commits: add words to find, or --author LOGIN; GitHub refuses a commit search with only an owner or repository";
+    for (argv, expected) in [
+        ("search prs --json number", scope),
+        ("search issues --state open", scope),
+        ("search commits --author hubot", scope),
+        ("search code", scope),
+        (
+            "search repos --json name",
+            "gh search: name --owner; there is no global search here",
+        ),
+        ("search code --owner octo", code),
+        ("search code -R octo/hello", code),
+        ("search commits --owner octo", commits),
+        ("search commits -R octo/hello", commits),
+        (
+            "search prs --owner octo --owner other",
+            "gh search prs: a search here takes one owner; run it once for each owner",
+        ),
+        (
+            "search issues bug --owner octo,other",
+            "gh search issues: a search here takes one owner; run it once for each owner",
+        ),
+        (
+            "search repos --owner octo --owner other",
+            "gh search repos: a search here takes one owner; run it once for each owner",
+        ),
+        (
+            "search code fix --owner octo --owner other",
+            "gh search code: a search here takes one owner; run it once for each owner",
+        ),
+        (
+            "search commits fix --owner octo --owner other -R octo/hello",
+            "gh search commits: a search here takes one owner; run it once for each owner",
+        ),
+    ] {
+        let words = argv
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let outcome = registry()
+            .await
+            .run_command("gh", &words, false)
+            .await
+            .expect("command");
+        let CommandRunOutcome::Failed { error } = outcome else {
+            panic!("{argv} must refuse: {outcome:?}")
+        };
+        assert_eq!(error.code, "usage", "{argv}");
+        assert_eq!(error.message, expected, "{argv}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_code_and_commit_searches_without_words_refuse_before_http() {
+    for (id, input) in [
+        ("gh.search.code", json!({"owner":"octo","query":""})),
+        ("gh.search.commits", json!({"owner":"octo","query":""})),
+        (
+            "gh.search.commits",
+            json!({"owner":"octo","query":"","author":null}),
+        ),
+    ] {
+        let (status, stderr, stdout) = invoke(id, input, vec![]).await;
+        assert_eq!(status, 2, "{id}");
+        assert_eq!(stderr, "input does not match the capability contract\n");
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_schemas_require_words_only_where_github_does() {
+    let registry = registry().await;
+    for (id, substitutes) in [
+        ("gh.search.prs", None),
+        ("gh.search.issues", None),
+        ("gh.search.repos", None),
+        ("gh.search.code", Some(["filename", "extension"])),
+        ("gh.search.commits", Some(["author", "hash"])),
+    ] {
+        let (_, capability) = registry
+            .capabilities()
+            .find(|(_, capability)| capability.id.as_str() == id)
+            .expect("search capability");
+        let schema = &capability.input_schema;
+        assert_eq!(schema["properties"]["query"]["minLength"], 0, "{id}");
+        let Some(substitutes) = substitutes else {
+            assert!(schema.get("anyOf").is_none(), "{id}");
+            continue;
+        };
+        let alternatives = schema["anyOf"].as_array().expect("alternatives");
+        assert!(
+            alternatives.contains(&json!({"properties":{"query":{"minLength":1}}})),
+            "{id}"
+        );
+        for property in substitutes {
+            assert!(
+                alternatives.contains(&json!({"required":[property]})),
+                "{id}: {property}"
+            );
+        }
+        assert_eq!(
+            alternatives.contains(&json!({"required":["author"]})),
+            id == "gh.search.commits"
+        );
     }
 }
 
