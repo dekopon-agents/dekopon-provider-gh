@@ -2370,6 +2370,37 @@ mod tests {
     }
 
     #[test]
+    fn merge_refuses_queue_as_it_refuses_auto_and_lists_it_as_not_built() {
+        let sha = "a".repeat(40);
+        let refusal = |flag: &str| {
+            let (stdout, stderr, status) = rendered(&[
+                "pr",
+                "merge",
+                "7",
+                "-R",
+                "o/r",
+                flag,
+                "--match-head-commit",
+                &sha,
+            ]);
+            assert_eq!(status, 2, "{flag}");
+            assert!(stdout.is_empty(), "{flag}");
+            assert!(
+                stderr.contains(&format!("unexpected argument '{flag}' found")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("gh pr merge {flag} (not built)")),
+                "{stderr}"
+            );
+            stderr
+                .replace(&format!("'{flag}'"), "FLAG")
+                .replace(&format!("-- {flag}'"), "FLAG")
+        };
+        assert_eq!(refusal("--queue"), refusal("--auto"));
+    }
+
+    #[test]
     fn merge_requires_exactly_one_method_before_proposal() {
         for words in [
             &["pr", "merge", "7", "-R", "o/r"][..],
