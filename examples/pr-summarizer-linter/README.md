@@ -370,7 +370,9 @@ The eleven new Actions capabilities are disabled by default. Use the per-id meth
 permission and request bounds in the root README's “Actions writes, workflows and caches”
 table when deliberately enabling one. The commented broker entries are templates only;
 add matching Cedar actions and agent capability entries explicitly. Deployment grant
-changes are the operator's to make, outside this example.
+changes are the operator's to make, outside this example. With a rerun or cancel grant, add the
+root README's [request fence](../../README.md#allowing-reruns-of-one-workflow), so that only
+the workflow files and events you name can be rerun or cancelled.
 
 `gh.workflow.run` is High risk because its selected ref executes workflow code with
 repository secrets. Workflow view requires `--yaml` with `--ref`; built-in dynamic

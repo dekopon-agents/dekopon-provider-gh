@@ -359,6 +359,14 @@ fn component_manifest_help_and_embedded_skill_expose_only_the_separate_write() {
         &std::fs::read(component()).expect("component bytes"),
     )
     .expect("skills");
+    let red_check = skills
+        .iter()
+        .find(|s| s.path == "gh-red-check/SKILL.md")
+        .expect("embedded skill");
+    assert_eq!(
+        red_check.bytes,
+        include_bytes!("../skills/gh-red-check/SKILL.md")
+    );
     let skill = skills
         .iter()
         .find(|s| s.path == "gh-content-write/SKILL.md")
