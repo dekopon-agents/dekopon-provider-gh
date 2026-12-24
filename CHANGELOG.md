@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** `gh pr merge --queue` and its capability `gh.pull-request.enqueue`. The flag is now refused as not built, like `--auto`.
+- **Breaking:** the capabilities `gh.pin.update` and `gh.pin.merge`, with their settings `providerSettings.gh.pins` and `providerSettings.gh.pinBotLogin`. While a deployment still sets either one, every call fails with an error that names the key, as it now does for any unknown key.
+- **Breaking:** take the grants for `gh.pull-request.enqueue`, `gh.pin.update` and `gh.pin.merge` out of the policy in the same change that takes this version. The broker does not start on a grant for a capability that is gone.
+
 ## [0.21.0] - 2026-12-23
 
 ### Added

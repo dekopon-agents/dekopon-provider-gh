@@ -32,6 +32,7 @@ use dekopon_provider_sdk::provider::{Proposal, Provider, Usage};
 use dekopon_provider_sdk::{EffectKind, ProviderCapability, RiskLevel};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 mod action_writes;
 mod actions;
@@ -42,7 +43,6 @@ pub mod commands;
 mod content;
 mod content_write;
 mod diff;
-mod enqueue;
 pub mod error;
 pub mod graphql;
 mod graphql_api;
@@ -51,7 +51,6 @@ mod issues;
 mod list_filters;
 mod logs;
 mod output;
-mod pins;
 mod pr_view;
 mod proposals;
 mod pulls;
@@ -68,36 +67,13 @@ const GITHUB_API: Base = Base::from_static("https://api.github.com");
 /// The owner's `providerSettings.gh`: `baseUrl` replaces the GitHub API origin, for GitHub
 /// Enterprise Server or a recording proxy. The broker's grant decides what it may reach.
 #[derive(serde::Deserialize)]
-#[serde(try_from = "RawGhSettings")]
+#[serde(rename_all = "camelCase")]
 pub struct GhSettings {
-    base_url: Base,
-    pins: pins::PinSet,
-    pin_bot_login: Option<pins::BotLogin>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawGhSettings {
     #[serde(default = "default_base")]
     base_url: Base,
-    #[serde(default)]
-    pins: pins::PinSet,
-    pin_bot_login: Option<pins::BotLogin>,
-}
-
-impl TryFrom<RawGhSettings> for GhSettings {
-    type Error = &'static str;
-
-    fn try_from(raw: RawGhSettings) -> Result<Self, Self::Error> {
-        if !raw.pins.is_empty() && raw.pin_bot_login.is_none() {
-            return Err("pinBotLogin is required when pins are configured");
-        }
-        Ok(Self {
-            base_url: raw.base_url,
-            pins: raw.pins,
-            pin_bot_login: raw.pin_bot_login,
-        })
-    }
+    /// Collected, not denied by serde: the SDK drops serde's error, and with it the key's name.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 fn default_base() -> Base {
@@ -105,8 +81,20 @@ fn default_base() -> Base {
 }
 
 impl GhSettings {
-    fn base(&self) -> &Base {
-        &self.base_url
+    fn base(&self) -> Result<&Base, ProviderError> {
+        if self.unknown.is_empty() {
+            return Ok(&self.base_url);
+        }
+        let keys = self
+            .unknown
+            .keys()
+            .map(|key| format!("`{key}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(ProviderError::new(
+            "invalid-settings",
+            format!("providerSettings.gh has unknown keys: {keys}; it takes only `baseUrl`"),
+        ))
     }
 }
 
@@ -179,9 +167,6 @@ pub(crate) mod ids {
     pub(crate) const PR_COMMENT: &str = "gh.pull-request.comment";
     pub(crate) const PR_REQUEST_CHANGES: &str = "gh.pull-request.request-changes";
     pub(crate) const PR_MERGE: &str = "gh.pull-request.merge";
-    pub(crate) const PR_ENQUEUE: &str = "gh.pull-request.enqueue";
-    pub(crate) const PIN_UPDATE: &str = "gh.pin.update";
-    pub(crate) const PIN_MERGE: &str = "gh.pin.merge";
     pub(crate) const REPO_READ: &str = "gh.repo.read";
     pub(crate) const REPO_LIST: &str = "gh.repo.list";
     pub(crate) const SEARCH_PRS: &str = "gh.search.prs";
@@ -254,9 +239,6 @@ impl Provider for Gh {
         typed::IssueCommentDelete,
         typed::IssueCommentEditOrCreate,
         typed::PrMerge,
-        typed::PrEnqueue,
-        typed::PinUpdate,
-        typed::PinMerge,
         typed::UserRead,
         typed::GraphqlExecute,
         typed::UserSelfRead,
@@ -318,7 +300,6 @@ where
         ids::PR_COMMENT => reviews::comment(input, base, send),
         ids::PR_REQUEST_CHANGES => reviews::request_changes(input, base, send),
         ids::PR_MERGE => reviews::merge(input, base, send),
-        ids::PR_ENQUEUE => enqueue::enqueue(input, base, send),
         ids::REPO_READ => repos::repo(input, base, send),
         ids::REPO_LIST => repos::list(input, base, send),
         ids::SEARCH_PRS
@@ -677,27 +658,6 @@ fn capabilities() -> Vec<ProviderCapability> {
                 }),
                 &["login"],
             ),
-        ),
-        write(
-            ids::PR_ENQUEUE,
-            <typed::PrEnqueue as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
-            RiskLevel::High,
-            repo_schema(
-                json!({"number": number_property(), "expectedHeadSha": required_sha_property()}),
-                &["number", "expectedHeadSha"],
-            ),
-        ),
-        write(
-            ids::PIN_UPDATE,
-            <typed::PinUpdate as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
-            RiskLevel::High,
-            pins::update_schema(),
-        ),
-        write(
-            ids::PIN_MERGE,
-            <typed::PinMerge as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
-            RiskLevel::High,
-            pins::merge_schema(),
         ),
     ];
     for (id, description, body) in [
@@ -1430,8 +1390,6 @@ fn login_out(value: Option<&RawUser>) -> Value {
 #[derive(Debug, serde::Deserialize)]
 struct RawUser {
     login: String,
-    #[serde(rename = "type")]
-    account_type: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1973,7 +1931,7 @@ mod tests {
     fn manifest_covers_the_full_designed_surface() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
         assert_eq!(manifest.id.as_str(), "gh");
-        assert_eq!(manifest.capabilities.len(), 50);
+        assert_eq!(manifest.capabilities.len(), 47);
 
         let external_writes = manifest
             .capabilities
@@ -2004,9 +1962,6 @@ mod tests {
                 "gh.issue.comment-delete",
                 "gh.issue.comment-edit-or-create",
                 "gh.pull-request.merge",
-                "gh.pull-request.enqueue",
-                "gh.pin.update",
-                "gh.pin.merge",
                 "gh.graphql.execute",
             ]
         );
@@ -2046,9 +2001,6 @@ mod tests {
                 "gh.pull-request.create",
                 "gh.pull-request.approve",
                 "gh.pull-request.merge",
-                "gh.pull-request.enqueue",
-                "gh.pin.update",
-                "gh.pin.merge",
                 "gh.graphql.execute",
             ]
         );
@@ -2116,7 +2068,6 @@ mod tests {
             json!({"baseUrl": "api.github.com"}),
             json!({"baseUrl": "https://"}),
             json!({"baseUrl": 443}),
-            json!({"endpoint": "https://api.github.com"}),
         ] {
             let native = Native::<Gh>::new()
                 .settings(settings.clone())
@@ -2142,9 +2093,32 @@ mod tests {
     }
 
     #[test]
+    fn unknown_settings_are_refused_by_the_names_of_their_keys_before_any_request() {
+        for (capability, input) in [
+            ("gh.repo.read", json!({"owner": "octo", "repo": "hello"})),
+            (
+                "gh.graphql.execute",
+                json!({"query": "{ viewer { login } }"}),
+            ),
+        ] {
+            let native = Native::<Gh>::new()
+                .settings(json!({"pins": {"app": "private value"}, "endpoint": null}))
+                .http(HttpScript::new("api.github.com", "GET", repo_reply()));
+            let output = native.call(capability, &input.to_string());
+            assert_eq!(output.status, 1, "{capability}");
+            assert_eq!(
+                output.stderr,
+                "providerSettings.gh has unknown keys: `endpoint`, `pins`; it takes only `baseUrl`\n",
+                "{capability}"
+            );
+            assert!(native.requests().is_empty(), "{capability}");
+        }
+    }
+
+    #[test]
     fn no_capability_schema_names_an_origin() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
-        assert_eq!(manifest.capabilities.len(), 50);
+        assert_eq!(manifest.capabilities.len(), 47);
         for capability in &manifest.capabilities {
             let properties = capability.input_schema["properties"]
                 .as_object()
@@ -2337,11 +2311,6 @@ mod tests {
                 "gh.pull-request.approve",
                 target(json!({"number":7})),
                 vec![approval],
-            ),
-            (
-                "gh.pull-request.enqueue",
-                target(json!({"number":7,"expectedHeadSha":sha})),
-                vec![pull],
             ),
             ("gh.issue.comment-edit", numbered("hi"), vec![own.clone()]),
             (

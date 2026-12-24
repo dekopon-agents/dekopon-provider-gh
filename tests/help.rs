@@ -284,6 +284,26 @@ fn non_help_usage_and_refusal_selection_remain_unchanged_in_the_real_component()
             "gh pr view --jq: not available in this environment (by policy)",
         ),
         (
+            vec!["pr", "merge", "7", "-R", "octo/hello", "--squash", "--auto"],
+            "gh pr merge --auto: not available in this environment (not built)",
+        ),
+        (
+            vec![
+                "pr",
+                "merge",
+                "7",
+                "-R",
+                "octo/hello",
+                "--squash",
+                "--queue",
+            ],
+            "gh pr merge --queue: not available in this environment (not built)",
+        ),
+        (
+            vec!["pr", "merge", "7", "-R", "octo/hello", "--queue"],
+            "gh pr merge --queue: not available in this environment (not built)",
+        ),
+        (
             vec!["search", "prs", "term"],
             "gh search: name --owner or -R; there is no global search here",
         ),
@@ -349,6 +369,7 @@ fn flags_the_real_gh_has_and_this_grammar_does_not_declare_are_named_on_their_he
                 "gh pr merge --auto (not built)",
                 "gh pr merge --delete-branch (not built)",
                 "gh pr merge --disable-auto (not built)",
+                "gh pr merge --queue (not built)",
             ],
         ),
         (

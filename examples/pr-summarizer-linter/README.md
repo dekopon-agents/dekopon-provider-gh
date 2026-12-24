@@ -386,7 +386,3 @@ The separate [proposal bindings](../proposals/constraints.yaml) and
 
 The root README documents the optional writer's exit-status/stderr outcomes and how to handle
 broker timeouts before deciding whether another write is appropriate.
-
-For queueing and pin maintenance, use the [enqueue example](../pr-enqueue/constraints.yaml)
-or [pin example](../pins/constraints.yaml). Their GitHub App sources are
-scoped to the grants shown in those examples.

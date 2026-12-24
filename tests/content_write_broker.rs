@@ -430,66 +430,6 @@ async fn real_broker_confirmed_writes_with_unreadable_replies_are_unknown() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_broker_loads_the_component_and_queues_a_pinned_pull() {
-    let head = "a".repeat(40);
-    let steps = vec![
-        json!({"request":{"method":"GET","path":"/repos/octo/config/pulls/7","headers":{"accept":"application/vnd.github+json"}},
-        "response":{"status":200,"headers":{"content-type":"application/json"},"body":{"json":{
-            "number":7,"node_id":"PR_smoke","title":"Queue","state":"open",
-            "head":{"ref":"topic","sha":head},"base":{"ref":"main","sha":"b".repeat(40)},
-            "created_at":"2026-11-23T00:00:00Z","updated_at":"2026-11-23T00:00:00Z"
-        }}}}),
-        json!({"request":{"method":"POST","path":"/graphql","headers":{"accept":"application/vnd.github+json"},"body":{"json":{
-            "query":"mutation EnqueuePullRequest($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid}) { mergeQueueEntry { id position } } }",
-            "variables":{"pullRequestId":"PR_smoke","expectedHeadOid":head}
-        }}},"response":{"status":200,"headers":{"content-type":"application/json"},"body":{"json":{
-            "data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"MQ_smoke","position":1}}}
-        }}}}),
-    ];
-    let server = github::GitHub::start(steps).await;
-    let example = include_str!("../examples/pr-enqueue/policies.cedar");
-    let (grants, rest) = example
-        .split_once("@id(\"enqueue-org-source\")")
-        .expect("example grants");
-    let (_, fence) = rest
-        .split_once("@id(\"enqueue-http-fence\")")
-        .expect("example fence");
-    let policy = format!("{grants}@id(\"enqueue-http-fence\"){fence}")
-        .replace("queue-writer", "content-writer")
-        .replace("queue-gateway", "content-write-gateway")
-        .replace(
-            "/repos/dekopon-agents/*/pulls/*",
-            "/repos/octo/config/pulls/7",
-        );
-    let capability = "gh.pull-request.enqueue";
-    let broker = broker_for(
-        &component(),
-        &server.base,
-        capability,
-        &["GET", "POST"],
-        (EffectKind::ExternalWrite, RiskLevel::High),
-        2,
-        &policy,
-    )
-    .await;
-    let (result, stdout) = invoke_for(
-        &broker,
-        "content-writer",
-        "content-writer",
-        capability,
-        json!({"owner":"octo","repo":"config","number":7,"expectedHeadSha":head}),
-    )
-    .await;
-    assert_eq!(result.outcome, InvocationOutcome::Succeeded);
-    let result: Value = serde_json::from_slice(&stdout).expect("output");
-    assert_eq!(
-        result,
-        json!({"number":7,"headSha":head,"mergeQueueEntryId":"MQ_smoke","position":1,"outcome":"enqueued"})
-    );
-    server.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_and_a_one_request_grant_ends_the_call()
  {
     let example = include_str!("../examples/content-write/policies.cedar");
