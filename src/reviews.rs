@@ -476,7 +476,7 @@ pub(crate) fn merge(
     }))
 }
 
-pub(crate) fn pinned_pull(
+fn pinned_pull(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
     owner: &str,

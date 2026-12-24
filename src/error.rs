@@ -103,6 +103,7 @@ impl Failure for ProviderError {
         };
         match code {
             "invalid-input" => Code::INVALID_INPUT,
+            "invalid-settings" => Code::INVALID_SETTINGS,
             "usage" => Code::USAGE,
             "request-too-large" => Code::new("request-too-large").exiting(2),
             "checks-pending" => Code::new("checks-pending").exiting(8),
@@ -127,12 +128,6 @@ impl Failure for ProviderError {
             "unknown-capability" => Code::UNKNOWN_CAPABILITY,
             "actions-conflict" => Code::new("actions-conflict").exiting(3),
             "merge-conflict" => Code::new("merge-conflict"),
-            "invalid-pin-value"
-            | "no-match"
-            | "pin-disagreement"
-            | "no-change"
-            | "unsafe-pin-diff"
-            | "github-merge-refused" => Code::new(code),
             "pr-closed" => Code::new("pr-closed"),
             "pr-draft" => Code::new("pr-draft"),
             "head-changed" => Code::new("head-changed"),

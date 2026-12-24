@@ -180,7 +180,7 @@ flag	pr comment	W8-upload	attach:value
 flag	pr create	W8-upload	attach:value
 flag	pr edit	W8-upload	attach:value
 unlisted	pr checks	B1	required:bool
-unlisted	pr merge	B1	admin:bool author-email:value auto:bool delete-branch:bool disable-auto:bool
+unlisted	pr merge	B1	admin:bool author-email:value auto:bool delete-branch:bool disable-auto:bool queue:bool
 unlisted	repo read-file	W8	output:value
 unlisted	repo view	B1	branch:value
 scope	search prs	X5

@@ -349,6 +349,7 @@ fn flags_the_real_gh_has_and_this_grammar_does_not_declare_are_named_on_their_he
                 "gh pr merge --auto (not built)",
                 "gh pr merge --delete-branch (not built)",
                 "gh pr merge --disable-auto (not built)",
+                "gh pr merge --queue (not built)",
             ],
         ),
         (

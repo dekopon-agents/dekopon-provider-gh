@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::{
     ACCEPT_JSON, MAX_CONTENT_OUT_BYTES, MAX_DIR_ENTRIES, MAX_MESSAGE_OUT_BYTES, MAX_REF_BYTES,
-    encode_path, github_request, http_failed, invalid_input, invalid_response, percent_encode,
-    status_error, truncate_text, url, validate_login, validate_path, validate_ref, validate_repo,
+    encode_path, github_request, http_failed, invalid_input, percent_encode, status_error,
+    truncate_text, url, validate_login, validate_path, validate_ref, validate_repo,
 };
 
 #[derive(Debug, Deserialize)]
@@ -317,10 +317,6 @@ fn base64_bytes(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect::<Vec<u8>>();
     STANDARD.decode(&compact)
-}
-
-pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, ProviderError> {
-    base64_bytes(raw).map_err(|_| invalid_response())
 }
 
 /// Decodes a file body and re-projects it bounded: UTF-8 text when valid, base64 otherwise.
