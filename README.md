@@ -577,15 +577,66 @@ Signed storage is covered by scripted signed-download component tests and has no
 ## Actions writes, workflows and caches
 
 `gh run cancel RUN -R OWNER/REPO` and `--force` require distinct grants:
-`gh.run.cancel` and `gh.run.force-cancel`. Each reads repository visibility and the run
-before one POST (three requests). Completed runs refuse. `gh run delete RUN` similarly
-pre-reads then performs one DELETE, only for completed runs (three requests).
+`gh.run.cancel` and `gh.run.force-cancel`. Each reads repository visibility, the run and
+[its workflow file's runs](#allowing-reruns-of-one-workflow) before one POST (four requests).
+Completed runs refuse. `gh run delete RUN` reads repository visibility and the run, then
+performs one DELETE, only for completed runs (three requests).
 `gh run rerun RUN` requires `gh.run.rerun`; `--failed` and `--job/-j ID` are exclusive,
 and `--debug/-d` enables debug logging. Rerun requires a completed run. Selecting a job
-also reads and verifies its run, attempt and head SHA before the POST (four requests;
-otherwise three). Run writes accept `--match-head-commit SHA` / typed `expectedHeadSha`.
+also reads and verifies its run, attempt and head SHA before the POST (five requests;
+otherwise four). A rerun's receipt names the attempt it started as `startedAttempt`, and has a
+`note` when the run had already been rerun. The [embedded skill](skills/gh-red-check/SKILL.md)
+tells an agent how to judge a failed check and when to rerun it. Run writes accept
+`--match-head-commit SHA` / typed `expectedHeadSha`.
 They report the observed attempt and SHA; GitHub provides no atomic SHA condition for
 these endpoints, so the guard checks the pre-read only. Writes are never retried.
+
+### Allowing reruns of one workflow
+
+The path of a rerun or cancel names only the run. So that a policy can tell a test run from a
+deploy, `gh run rerun` and `gh run cancel` (with or without `--force`) first read
+
+    GET /repos/OWNER/REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=SHA&per_page=100
+
+The file, event and commit come from the run, and the query keys always have this order. When the
+policy refuses this request, nothing is changed and the message names the file and the event.
+A run without a file under `.github/workflows/`, or one that GitHub doesn't list in the answer,
+is refused too. `gh run delete` doesn't make this read.
+
+This fence, next to the permit for the same actions, allows `ci.yml` for pull requests and merge
+queues only. Name both the file and the events: a test workflow may deploy on a push, and a
+deploy workflow may also start on pull requests.
+
+```cedar
+@id("change-only-test-runs")
+forbid(principal,
+       action in [Dekopon::Action::"gh.run.rerun",
+                  Dekopon::Action::"gh.run.cancel",
+                  Dekopon::Action::"gh.run.force-cancel"],
+       resource)
+when { context has request }
+unless { context.request.url.host == "api.github.com"
+    && ((context.request.method == "GET"
+         && !(context.request.url has query)
+         && (context.request.url.path == "/repos/octo/hello"
+             || context.request.url.path like "/repos/octo/hello/actions/runs/*"
+             || context.request.url.path like "/repos/octo/hello/actions/jobs/*"))
+        || (context.request.method == "GET"
+            && context.request.url.path == "/repos/octo/hello/actions/workflows/ci.yml/runs"
+            && context.request.url has query
+            && (context.request.url.query like "event=pull_request&*"
+                || context.request.url.query like "event=merge_group&*"))
+        || (context.request.method == "POST"
+            && !(context.request.url has query)
+            && (context.request.url.path like "/repos/octo/hello/actions/runs/*"
+                || context.request.url.path like "/repos/octo/hello/actions/jobs/*"))) };
+```
+
+The fence allows the POST for any run, because the refused read already ends the command.
+Releases up to 0.21.0 don't make that read, so this fence doesn't limit them.
+A grant whose `maxRequests` is below the table's stops the command before its POST.
+
+### Workflows and caches
 
 `gh workflow list -R OWNER/REPO` defaults to 50 active workflows; `--all/-a` includes
 disabled states and `--limit/-L` accepts 1–100. Closed `--json` fields are
@@ -643,9 +694,9 @@ method.
 
 | Capability | Effect | Methods | Maximum requests | Fine-grained permission |
 |---|---|---|---:|---|
-| `gh.run.cancel` | external-write | GET, POST | 3 | Actions: Write |
-| `gh.run.force-cancel` | external-write | GET, POST | 3 | Actions: Write |
-| `gh.run.rerun` | external-write | GET, POST | 4 | Actions: Write |
+| `gh.run.cancel` | external-write | GET, POST | 4 | Actions: Write |
+| `gh.run.force-cancel` | external-write | GET, POST | 4 | Actions: Write |
+| `gh.run.rerun` | external-write | GET, POST | 5 | Actions: Write |
 | `gh.run.delete` | external-write | GET, DELETE | 3 | Actions: Write |
 | `gh.workflow.list` | read-only | GET | 11 | Actions: Read |
 | `gh.workflow.read` | read-only | GET | 3 | Actions: Read; Contents: Read for YAML |

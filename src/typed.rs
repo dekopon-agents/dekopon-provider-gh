@@ -697,7 +697,7 @@ capability!(
     RunCancelInput,
     crate::ids::RUN_CANCEL,
     "run.cancel",
-    "Bounded run.cancel (at most 3 requests)",
+    "Bounded run.cancel (at most 4 requests)",
     crate::action_writes::unused,
     EffectKind::ExternalWrite,
     RiskLevel::Medium
@@ -708,7 +708,7 @@ capability!(
     RunForceCancelInput,
     crate::ids::RUN_FORCE_CANCEL,
     "run.force-cancel",
-    "Bounded run.force-cancel (at most 3 requests)",
+    "Bounded run.force-cancel (at most 4 requests)",
     crate::action_writes::unused,
     EffectKind::ExternalWrite,
     RiskLevel::Medium
@@ -719,7 +719,7 @@ capability!(
     RunRerunInput,
     crate::ids::RUN_RERUN,
     "run.rerun",
-    "Bounded run.rerun (at most 4 requests)",
+    "Bounded run.rerun (at most 5 requests)",
     crate::action_writes::unused,
     EffectKind::ExternalWrite,
     RiskLevel::Medium

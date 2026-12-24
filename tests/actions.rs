@@ -300,7 +300,7 @@ fn exchange(path: &str, method: &str, body: Value, response: Value) -> Value {
 
 const ROOT: &str = "/repos/octo/hello";
 fn run_body(attempt: u32) -> Value {
-    json!({"id":7,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"topic","event":"push","status":"completed","conclusion":"failure","name":"CI","display_title":"test","workflow_id":9,"created_at":"2026-01-01T00:00:00Z","run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z","html_url":"https://github.com/octo/hello/actions/runs/7"})
+    json!({"id":7,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"topic","event":"push","status":"completed","conclusion":"failure","name":"CI","path":".github/workflows/ci.yml","display_title":"test","workflow_id":9,"created_at":"2026-01-01T00:00:00Z","run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z","html_url":"https://github.com/octo/hello/actions/runs/7"})
 }
 fn job_body(attempt: u32, failed: bool) -> Value {
     json!({"id":11,"run_id":7,"run_attempt":attempt,"head_sha":"a".repeat(40),"name":"build","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z","steps":[{"number":1,"name":"test","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z"}],"check_run_url":"https://api.github.com/repos/octo/hello/check-runs/13"})
@@ -2575,7 +2575,8 @@ async fn b4b_proposal(argv: &[&str], stdin: bool) -> (String, Value) {
     }
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn b4b_run_flags_propose_their_own_effect_and_pre_read_before_exactly_one_write() {
+async fn b4b_run_flags_propose_their_own_effect_and_read_the_workflow_file_before_exactly_one_write()
+ {
     let cases = [
         (
             vec!["cancel"],
@@ -2672,13 +2673,15 @@ async fn b4b_run_flags_propose_their_own_effect_and_pre_read_before_exactly_one_
             assert_eq!(input["failed"], true);
         }
         let mut run = run_body(2);
+        run["event"] = json!("pull_request");
+        run["path"] = json!(".github/workflows/ci.yml@refs/pull/3/merge");
         if !completed {
             run["status"] = json!("in_progress");
             run["conclusion"] = Value::Null;
         }
         let mut steps = vec![
             get(ROOT, json!({"id":42})),
-            get(&format!("{ROOT}/actions/runs/7"), run),
+            get(&format!("{ROOT}/actions/runs/7"), run.clone()),
         ];
         let target = if suffix == "job" {
             assert_eq!(input["job"], 11);
@@ -2694,6 +2697,9 @@ async fn b4b_run_flags_propose_their_own_effect_and_pre_read_before_exactly_one_
                 }
             )
         };
+        if id != "gh.run.delete" {
+            steps.push(workflow_runs("ci.yml", "pull_request", json!([run])));
+        }
         steps.push(b4b_write(
             &target,
             method,
@@ -2711,6 +2717,98 @@ async fn b4b_run_flags_propose_their_own_effect_and_pre_read_before_exactly_one_
         assert_eq!(out["attempt"], 2);
         assert_eq!(out["headSha"], "a".repeat(40));
         assert_eq!(out["requestsUsed"], count);
+    }
+}
+fn workflow_runs(file: &str, event: &str, runs: Value) -> Value {
+    get(
+        &format!(
+            "{ROOT}/actions/workflows/{file}/runs?event={event}&head_sha={}&per_page=100",
+            "a".repeat(40)
+        ),
+        json!({"total_count":runs.as_array().unwrap().len(),"workflow_runs":runs}),
+    )
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_outside_the_workflow_folder_or_missing_from_its_files_list_is_never_changed() {
+    let mut other = run_body(2);
+    other["id"] = json!(8);
+    for (path, listed, expected) in [
+        (
+            json!("dynamic/github-code-scanning/codeql"),
+            None,
+            "this run has no workflow file under .github/workflows/, so it can't be changed here; nothing was changed\n",
+        ),
+        (
+            json!("octo/shared/.github/workflows/ci.yml@refs/heads/main"),
+            None,
+            "this run has no workflow file under .github/workflows/, so it can't be changed here; nothing was changed\n",
+        ),
+        (
+            json!(".github/workflows/release.yml"),
+            Some(json!([])),
+            "GitHub doesn't list this run under release.yml; nothing was changed\n",
+        ),
+        (
+            json!(".github/workflows/release.yml"),
+            Some(json!([other])),
+            "GitHub doesn't list this run under release.yml; nothing was changed\n",
+        ),
+    ] {
+        for id in ["gh.run.rerun", "gh.run.cancel", "gh.run.force-cancel"] {
+            let mut run = run_body(2);
+            run["path"] = path.clone();
+            if id != "gh.run.rerun" {
+                run["status"] = json!("in_progress");
+                run["conclusion"] = Value::Null;
+            }
+            let mut steps = vec![
+                get(ROOT, json!({"id":42})),
+                get(&format!("{ROOT}/actions/runs/7"), run),
+            ];
+            if let Some(runs) = &listed {
+                steps.push(workflow_runs("release.yml", "push", runs.clone()));
+            }
+            let input = json!({"owner":"octo","repo":"hello","runId":7});
+            let (status, error, out) = invoke(id, input, steps).await;
+            assert_eq!((status, error.as_str()), (3, expected), "{id} {path}");
+            assert!(out.is_empty());
+        }
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rerun_receipt_names_the_attempt_it_started_and_only_a_repeat_says_it_proves_nothing_more()
+ {
+    for (attempt, note) in [
+        (1, Value::Null),
+        (
+            2,
+            json!(
+                "this run had already been rerun; a second rerun proves nothing more, so read the earlier attempts"
+            ),
+        ),
+    ] {
+        let run = run_body(attempt);
+        let (status, error, out) = invoke(
+            "gh.run.rerun",
+            json!({"owner":"octo","repo":"hello","runId":7,"failed":true}),
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(&format!("{ROOT}/actions/runs/7"), run.clone()),
+                workflow_runs("ci.yml", "push", json!([run])),
+                b4b_write(
+                    &format!("{ROOT}/actions/runs/7/rerun-failed-jobs"),
+                    "POST",
+                    json!({"enable_debug_logging":false}),
+                    201,
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(status, 0, "{error}");
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(out["attempt"], attempt);
+        assert_eq!(out["startedAttempt"], attempt + 1);
+        assert_eq!(out["note"], note);
     }
 }
 #[tokio::test(flavor = "multi_thread")]

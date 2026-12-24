@@ -1,6 +1,7 @@
 use crate::actions::{self, Reads, Workflow};
 use crate::{
-    Base, HttpError, Request, Response, error::ProviderError, invalid_input, invalid_response,
+    Base, HttpError, HttpErrorCode, Request, Response, error::ProviderError, invalid_input,
+    invalid_response,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,10 +60,13 @@ pub(crate) fn get(
     repository: bool,
 ) -> Result<Value, ProviderError> {
     let response = send(reads, "GET", path, None)?;
+    decoded(&response, repository)
+}
+fn decoded(response: &Response, repository: bool) -> Result<Value, ProviderError> {
     if response.status != 200 {
-        return Err(status(&response, repository)
+        return Err(status(response, repository)
             .map(ProviderError::from)
-            .unwrap_or_else(|| crate::status_error(&response)));
+            .unwrap_or_else(|| crate::status_error(response)));
     }
     crate::decode(&response.body)
 }
@@ -71,6 +75,18 @@ pub(crate) fn send(
     method: &'static str,
     path: &str,
     body: Option<Value>,
+) -> Result<Response, ProviderError> {
+    send_or(reads, method, path, body, |code| match method {
+        "GET" => crate::http_failed(code),
+        _ => crate::write_failed(code),
+    })
+}
+fn send_or(
+    reads: &mut Reads<'_>,
+    method: &'static str,
+    path: &str,
+    body: Option<Value>,
+    failed: impl FnOnce(HttpErrorCode) -> ProviderError,
 ) -> Result<Response, ProviderError> {
     if reads.used >= reads.max {
         return Err(Outcome::Incomplete.into());
@@ -81,10 +97,7 @@ pub(crate) fn send(
         None => crate::github_request(method, uri, crate::ACCEPT_JSON)?,
     };
     reads.used += 1;
-    (reads.send)(request).map_err(|error| match method {
-        "GET" => crate::http_failed(error.code),
-        _ => crate::write_failed(error.code),
-    })
+    (reads.send)(request).map_err(|error| failed(error.code))
 }
 pub(crate) fn write(
     reads: &mut Reads<'_>,
@@ -151,6 +164,52 @@ pub(crate) fn validate(id: &str, input: Value) -> Result<(), ProviderError> {
     let input: RunInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     input.validate(id)
 }
+fn show_workflow_to_policy(
+    reads: &mut Reads<'_>,
+    root: &str,
+    raw: &Value,
+    run: &Value,
+) -> Result<(), ProviderError> {
+    let Some(file) = raw["path"]
+        .as_str()
+        .and_then(|path| path.strip_prefix(".github/workflows/"))
+        .map(|path| path.split_once('@').map_or(path, |(file, _)| file))
+    else {
+        return Err(ProviderError::new(
+            "actions-conflict",
+            "this run has no workflow file under .github/workflows/, so it can't be changed here; nothing was changed",
+        ));
+    };
+    let event = raw["event"].as_str().ok_or_else(invalid_response)?;
+    let sha = run["headSha"].as_str().ok_or_else(invalid_response)?;
+    let path = format!(
+        "{root}/actions/workflows/{}/runs?event={}&head_sha={sha}&per_page=100",
+        crate::percent_encode(file),
+        crate::percent_encode(event),
+    );
+    let shown = actions::clean(file, 255);
+    let response = send_or(reads, "GET", &path, None, |code| match code {
+        HttpErrorCode::Denied => ProviderError::new(
+            "forbidden",
+            format!(
+                "the owner's policy doesn't allow changing {shown} runs started by {}; nothing was changed",
+                actions::clean(event, 64)
+            ),
+        ),
+        _ => crate::http_failed(code),
+    })?;
+    let listed = decoded(&response, false)?;
+    let runs = listed["workflow_runs"]
+        .as_array()
+        .ok_or_else(invalid_response)?;
+    if !runs.iter().any(|row| row["id"] == run["databaseId"]) {
+        return Err(ProviderError::new(
+            "actions-conflict",
+            format!("GitHub doesn't list this run under {shown}; nothing was changed"),
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn run(
     id: &str,
     input: Value,
@@ -163,7 +222,7 @@ pub(crate) fn run(
         base,
         send,
         used: 0,
-        max: 4,
+        max: 5,
         target_errors: true,
     };
     let root = actions::root(&input.owner, &input.repo);
@@ -228,10 +287,21 @@ pub(crate) fn run(
         }
         _ => return Err(invalid_input()),
     };
+    if id != crate::ids::RUN_DELETE {
+        show_workflow_to_policy(&mut reads, &root, &raw, &run)?;
+    }
+    let attempt = actions::positive(&run, "attempt")?;
     write(&mut reads, method, &target, body, expected)?;
-    Ok(
-        json!({"runId":input.run_id.0,"attempt":run["attempt"],"headSha":run["headSha"],"status":run["status"],"outcome":"accepted","requestsUsed":reads.used}),
-    )
+    let mut receipt = json!({"runId":input.run_id.0,"attempt":attempt,"headSha":run["headSha"],"status":run["status"],"outcome":"accepted","requestsUsed":reads.used});
+    if id == crate::ids::RUN_RERUN {
+        receipt["startedAttempt"] = json!(attempt + 1);
+        if attempt > 1 {
+            receipt["note"] = json!(
+                "this run had already been rerun; a second rerun proves nothing more, so read the earlier attempts"
+            );
+        }
+    }
+    Ok(receipt)
 }
 pub(crate) fn schema(id: &str) -> Value {
     let mut properties = json!({"runId":{"type":"integer","minimum":1},"expectedHeadSha":{"type":"string","pattern":"^[a-fA-F0-9]{40}$"}});
@@ -293,6 +363,92 @@ mod tests {
         .expect_err("head pin refusal");
         assert_eq!(error.code(), "head-changed");
         assert_eq!(count.get(), 2);
+    }
+    #[test]
+    fn native_a_refused_workflow_read_names_the_file_and_event_and_sends_no_write() {
+        use crate::testutil::{json_response, scripted, step};
+        const HOST: &str = "https://api.github.com/repos/octo/hello";
+        for (id, extra, status, job) in [
+            (crate::ids::RUN_RERUN, json!({}), "completed", false),
+            (
+                crate::ids::RUN_RERUN,
+                json!({"failed":true}),
+                "completed",
+                false,
+            ),
+            (crate::ids::RUN_RERUN, json!({"job":11}), "completed", true),
+            (crate::ids::RUN_CANCEL, json!({}), "in_progress", false),
+            (
+                crate::ids::RUN_FORCE_CANCEL,
+                json!({}),
+                "in_progress",
+                false,
+            ),
+        ] {
+            for (code, label, message) in [
+                (
+                    HttpErrorCode::Denied,
+                    "forbidden",
+                    "the owner's policy doesn't allow changing release.yml runs started by pull_request; nothing was changed",
+                ),
+                (
+                    HttpErrorCode::HostCallLimit,
+                    "http-failed",
+                    "request to GitHub failed (host-call-limit)",
+                ),
+            ] {
+                let conclusion = (status == "completed").then_some("failure");
+                let expect = |uri: String| {
+                    move |request: &Request| {
+                        assert_eq!((request.method.as_str(), &request.uri), ("GET", &uri));
+                    }
+                };
+                let mut steps = vec![
+                    step(expect(HOST.into()), json_response(200, &json!({"id":42}))),
+                    step(
+                        expect(format!("{HOST}/actions/runs/7")),
+                        json_response(
+                            200,
+                            &json!({"id":7,"run_attempt":1,"head_sha":"a".repeat(40),"status":status,"conclusion":conclusion,"event":"pull_request","path":".github/workflows/release.yml","name":"Release","display_title":"Release","workflow_id":9,"html_url":"https://github.com/octo/hello/actions/runs/7"}),
+                        ),
+                    ),
+                ];
+                if job {
+                    steps.push(step(
+                        expect(format!("{HOST}/actions/jobs/11")),
+                        json_response(
+                            200,
+                            &json!({"id":11,"run_id":7,"run_attempt":1,"head_sha":"a".repeat(40),"status":"completed"}),
+                        ),
+                    ));
+                }
+                steps.push(step(
+                    expect(format!(
+                        "{HOST}/actions/workflows/release.yml/runs?event=pull_request&head_sha={}&per_page=100",
+                        "a".repeat(40)
+                    )),
+                    Err(HttpError {
+                        code,
+                        message: "secret host detail".into(),
+                    }),
+                ));
+                let expected = steps.len();
+                let sent = std::cell::Cell::new(0);
+                let mut script = scripted(steps);
+                let mut input = json!({"owner":"octo","repo":"hello","runId":7});
+                input
+                    .as_object_mut()
+                    .expect("input")
+                    .extend(extra.as_object().expect("extra").clone());
+                let error = run(id, input, &crate::GITHUB_API, &mut |request| {
+                    sent.set(sent.get() + 1);
+                    script(request)
+                })
+                .expect_err("refused read");
+                assert_eq!((error.code(), error.message()), (label, message), "{id}");
+                assert_eq!(sent.get(), expected, "{id}");
+            }
+        }
     }
     #[test]
     fn native_actions_outcomes_match_variants_without_printed_error_dispatch() {

@@ -630,5 +630,83 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
     server.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn real_broker_with_the_readme_fence_reruns_the_named_file_for_reviews_and_nothing_else() {
+    let (_, fence) = include_str!("../README.md")
+        .split_once("```cedar\n")
+        .expect("README policy");
+    let (fence, _) = fence.split_once("```").expect("README policy end");
+    let (agent, _) = include_str!("../examples/content-write/policies.cedar")
+        .split_once("@id(\"run-file-write\")")
+        .expect("agent grant");
+    let policy = format!(
+        r#"{agent}@id("run-rerun")
+permit(principal == Dekopon::Principal::"content-writer",
+       action == Dekopon::Action::"gh.run.rerun",
+       resource == Dekopon::Provider::"gh")
+when {{ context.via == "content-write-gateway" && context.agent == "content-writer" }};
+{fence}"#
+    )
+    .replace(
+        r#"action in [Dekopon::Action::"gh.run.rerun",
+                  Dekopon::Action::"gh.run.cancel",
+                  Dekopon::Action::"gh.run.force-cancel"]"#,
+        r#"action == Dekopon::Action::"gh.run.rerun""#,
+    );
+    let sha = "a".repeat(40);
+    let get = |path: &str, query: Option<String>, body: Value| {
+        json!({"request":{"method":"GET","path":path,"query":query,"headers":{"accept":"application/vnd.github+json"}},
+        "response":{"status":200,"headers":{"content-type":"application/json"},"body":{"json":body}}})
+    };
+    for (file, event, allowed) in [
+        ("ci.yml", "pull_request", true),
+        ("ci.yml", "merge_group", true),
+        ("ci.yml", "push", false),
+        ("ci.yml", "pull_request_target", false),
+        ("release.yml", "pull_request", false),
+    ] {
+        let run = json!({"id":7,"run_attempt":1,"head_sha":sha,"status":"completed","conclusion":"failure","event":event,"path":format!(".github/workflows/{file}"),"name":"CI","display_title":"CI","workflow_id":9,"html_url":"https://github.com/octo/hello/actions/runs/7"});
+        let mut steps = vec![
+            get("/repos/octo/hello", None, json!({"id":42})),
+            get("/repos/octo/hello/actions/runs/7", None, run.clone()),
+        ];
+        if allowed {
+            steps.push(get(
+                &format!("/repos/octo/hello/actions/workflows/{file}/runs"),
+                Some(format!("event={event}&head_sha={sha}&per_page=100")),
+                json!({"total_count":1,"workflow_runs":[run]}),
+            ));
+            steps.push(json!({"request":{"method":"POST","path":"/repos/octo/hello/actions/runs/7/rerun-failed-jobs","headers":{"accept":"application/vnd.github+json"},"body":{"json":{"enable_debug_logging":false}}},
+                "response":{"status":201,"headers":{},"body":null}}));
+        }
+        let server = github::GitHub::start(steps).await;
+        let broker = broker_for(
+            &component(),
+            &server.base,
+            "gh.run.rerun",
+            &["GET", "POST"],
+            (EffectKind::ExternalWrite, RiskLevel::Medium),
+            4,
+            &policy,
+        )
+        .await;
+        let (result, stdout) = invoke_for(
+            &broker,
+            "content-writer",
+            "content-writer",
+            "gh.run.rerun",
+            json!({"owner":"octo","repo":"hello","runId":7,"failed":true}),
+        )
+        .await;
+        assert_eq!(
+            result.outcome == InvocationOutcome::Succeeded,
+            allowed,
+            "{file} {event}: {result:?}"
+        );
+        assert_eq!(stdout.is_empty(), !allowed);
+        server.finish().await;
+    }
+}
+
 #[path = "support/proposals.rs"]
 mod proposals;
