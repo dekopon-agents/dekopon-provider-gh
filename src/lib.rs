@@ -393,19 +393,19 @@ fn capabilities() -> Vec<ProviderCapability> {
         ),
         write(
             ids::RUN_RERUN,
-            "Bounded run.rerun (at most 4 requests)",
+            "Bounded run.rerun (at most 5 requests)",
             RiskLevel::Medium,
             action_writes::schema(ids::RUN_RERUN),
         ),
         write(
             ids::RUN_FORCE_CANCEL,
-            "Bounded run.force-cancel (at most 3 requests)",
+            "Bounded run.force-cancel (at most 4 requests)",
             RiskLevel::Medium,
             action_writes::schema(ids::RUN_FORCE_CANCEL),
         ),
         write(
             ids::RUN_CANCEL,
-            "Bounded run.cancel (at most 3 requests)",
+            "Bounded run.cancel (at most 4 requests)",
             RiskLevel::Medium,
             action_writes::schema(ids::RUN_CANCEL),
         ),
@@ -2286,7 +2286,7 @@ mod tests {
         let own = comments(json!([{"id":"C_one","author":{"login":"octo"}}]));
         let run = json!({
             "id":7,"run_attempt":1,"head_sha":sha,"status":"in_progress","conclusion":null,"event":"push",
-            "name":"CI","display_title":"CI","workflow_id":9,"html_url":"https://github.com/octo/hello/actions/runs/7"
+            "path":".github/workflows/ci.yml","name":"CI","display_title":"CI","workflow_id":9,"html_url":"https://github.com/octo/hello/actions/runs/7"
         });
         let target = |extra: Value| {
             let mut input = json!({"owner":"octo","repo":"hello"});
@@ -2326,7 +2326,11 @@ mod tests {
             (
                 "gh.run.cancel",
                 target(json!({"runId":7})),
-                vec![json!({"id":42}), run],
+                vec![
+                    json!({"id":42}),
+                    run.clone(),
+                    json!({"workflow_runs":[run]}),
+                ],
             ),
             (
                 "gh.branch.create",
@@ -2643,4 +2647,4 @@ mod tests {
     }
 }
 
-dekopon_provider_sdk::skills!("gh-content-write/SKILL.md");
+dekopon_provider_sdk::skills!("gh-content-write/SKILL.md", "gh-red-check/SKILL.md");

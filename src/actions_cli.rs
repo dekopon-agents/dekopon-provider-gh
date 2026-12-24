@@ -43,6 +43,11 @@ fn write(command: Command) -> Command {
         )
         .arg(value("match-head-commit", None))
 }
+const RERUN_HELP: &str = "Read the failure first, then rerun once and only the failed jobs:
+  gh run rerun 7 -R octo/hello --failed
+A pass on the same commit means the test is flaky, which is a bug: report it by the test's name.
+A second rerun proves nothing more. The gh-red-check skill has the whole procedure.
+Costs 4 requests, 5 with --job. The owner's policy may refuse some workflows; then nothing is changed.";
 pub(crate) const RUNS: &[Leaf] = &[
     Leaf {
         name: "list",
@@ -66,9 +71,10 @@ pub(crate) const RUNS: &[Leaf] = &[
     },
     Leaf {
         name: "rerun",
-        about: None,
+        about: Some("Rerun a completed run, its failed jobs or one job"),
         grammar: |command| {
             write(command)
+                .after_help(RERUN_HELP)
                 .arg(flag("failed", None).conflicts_with("job"))
                 .arg(value("job", Some('j')).value_parser(clap::value_parser!(u64).range(1..)))
                 .arg(flag("debug", Some('d')))

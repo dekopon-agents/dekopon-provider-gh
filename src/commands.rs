@@ -347,10 +347,11 @@ const SURFACE: &[Node] = &[
         "licenses",
         "Show component licenses (MIT OR Apache-2.0)",
     )),
-    Node::Leaf(pure(
-        "actions",
-        "Show Actions commands and how to search job logs",
-    )),
+    Node::Leaf(Leaf {
+        name: "actions",
+        about: Some("Show Actions commands and how to search job logs"),
+        grammar: |command| command.after_help(ACTIONS),
+    }),
     Node::Leaf(pure(
         "accessibility",
         "This provider uses plain text and JSON over pipes; it has no interactive terminal or browser.",
@@ -556,6 +557,14 @@ const REPOSITORIES: &[Leaf] = &[
     },
 ];
 
+const ACTIONS: &str = concat!(
+    "GitHub Actions: gh run list/view/cancel/rerun/delete, gh workflow list/view/run/enable/disable, gh cache list/delete.\n",
+    "Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\n",
+    "Use --log for all jobs. Both print job-labelled lines from the end (gh.actions.logs.read, 32 requests shared). ",
+    "Follow stderr commands with --log-cursor for earlier lines or --job for unread jobs.\n",
+    "A failed check: read the gh-red-check skill before you call a test flaky or rerun a job."
+);
+
 fn pure_text(name: &str) -> Option<&'static str> {
     match name {
         "version" => Some(concat!("dekopon-provider-gh ", env!("CARGO_PKG_VERSION"))),
@@ -564,12 +573,7 @@ fn pure_text(name: &str) -> Option<&'static str> {
             "\n",
             include_str!("../LICENSE-APACHE")
         )),
-        "actions" => Some(concat!(
-            "GitHub Actions: gh run list/view/cancel/rerun/delete, gh workflow list/view/run/enable/disable, gh cache list/delete.\n",
-            "Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\n",
-            "Use --log for all jobs. Both print job-labelled lines from the end (gh.actions.logs.read, 32 requests shared). ",
-            "Follow stderr commands with --log-cursor for earlier lines or --job for unread jobs."
-        )),
+        "actions" => Some(ACTIONS),
         "accessibility" => Some(
             "This provider uses plain text and JSON over pipes; it has no interactive terminal or browser.",
         ),

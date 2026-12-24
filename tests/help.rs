@@ -577,3 +577,64 @@ fn the_component_lists_each_proposal_step_with_cost_limits_example_and_next_comm
         }
     }
 }
+
+#[test]
+fn the_rerun_help_and_red_check_skill_say_how_to_judge_a_failed_check_and_allow_one_rerun() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    let help = page(&runtime, &registry, &["run", "rerun", "--help"]);
+    eprintln!("{help}");
+    for fact in [
+        "rerun once and only the failed jobs",
+        "gh run rerun 7 -R octo/hello --failed",
+        "A pass on the same commit means the test is flaky",
+        "report it by the test's name",
+        "gh-red-check skill",
+        "Costs 4 requests, 5 with --job",
+    ] {
+        assert!(help.contains(fact), "{fact} missing from {help}");
+    }
+    for argv in [&["help", "actions"][..], &["actions"]] {
+        let actions = page(&runtime, &registry, argv);
+        eprintln!("{actions}");
+        assert!(actions.contains("gh-red-check skill"), "{actions}");
+    }
+
+    let skill = include_str!("../skills/gh-red-check/SKILL.md");
+    assert!(skill.lines().count() <= 60);
+    for fact in [
+        "## 1. Read the failure",
+        "Broken on the default branch",
+        "Only a pass on the same commit proves a flake",
+        "## 3. Rerun once",
+        "Above 1, it has had its rerun",
+        "A pass after a rerun is not \"all green\"",
+        "the flaky test's full name",
+    ] {
+        assert!(skill.contains(fact), "{fact} missing from the skill");
+    }
+    let commands: Vec<_> = skill
+        .split(['`', '\n', '|'])
+        .map(str::trim)
+        .filter(|text| text.starts_with("gh "))
+        .collect();
+    assert_eq!(commands.len(), 5, "{commands:?}");
+    for command in commands {
+        let argv: Vec<_> = command
+            .replace("\"TEST NAME\"", "TEST")
+            .replace("OWNER/REPO", "octo/hello")
+            .replace("RUN", "7")
+            .replace(" N ", " 3 ")
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_owned)
+            .collect();
+        let outcome = runtime
+            .block_on(registry.run_command("gh", &argv, false))
+            .expect("command");
+        assert!(
+            matches!(outcome, CommandRunOutcome::Proposed { .. }),
+            "{command}: {outcome:?}"
+        );
+    }
+}
