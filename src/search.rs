@@ -306,6 +306,14 @@ pub(crate) fn run(
         |body| {
             let page: Value = crate::decode(body)?;
             if page["incomplete_results"] != false {
+                if id == crate::ids::SEARCH_CODE
+                    && let Some(repo) = &input.repo
+                    && page["incomplete_results"] == true
+                    && received == 0
+                    && page["items"].as_array().is_some_and(Vec::is_empty)
+                {
+                    return Err(code_not_searchable(&input.owner, repo, &input.query));
+                }
                 return Err(ProviderError::new(
                     "incomplete-results",
                     "search indexing is incomplete; results are not exhaustive",
@@ -333,6 +341,21 @@ pub(crate) fn run(
         ));
     }
     Ok(Value::Array(rows))
+}
+
+fn code_not_searchable(owner: &str, repo: &str, query: &str) -> ProviderError {
+    let plain = !query.is_empty()
+        && !query.starts_with('-')
+        && query
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    let words = if plain { query } else { "WORDS" };
+    ProviderError::new(
+        "incomplete-results",
+        format!(
+            "GitHub found nothing and says its own search was incomplete, so this does not show that the words are absent. The same search will most likely say the same again. Clone the repository and search the files: `git clone https://github.com/{owner}/{repo}`, then `rg {words} {repo}`"
+        ),
+    )
 }
 
 fn search_repository(id: &str, repo: &Value) -> Value {
@@ -582,6 +605,77 @@ mod tests {
         let error = super::run(ids::SEARCH_CODE, input, &GITHUB_API, &mut send)
             .expect_err("index not exhausted");
         assert_eq!(error.code(), "index-ceiling");
+    }
+
+    #[test]
+    fn code_search_without_an_index_shows_only_a_plain_word_in_the_rg_example() {
+        for (query, words) in [
+            ("parity", "parity"),
+            ("max_page-size2", "max_page-size2"),
+            ("two words", "WORDS"),
+            ("\"two words\"", "WORDS"),
+            ("$(id)", "WORDS"),
+            ("-v", "WORDS"),
+            ("", "WORDS"),
+        ] {
+            let mut send = scripted(vec![step(
+                |_| {},
+                json_response(
+                    200,
+                    &json!({"total_count":0,"incomplete_results":true,"items":[]}),
+                ),
+            )]);
+            let error = super::run(
+                ids::SEARCH_CODE,
+                json!({"owner":"octo","repo":"hello","query":query,"extension":"rs"}),
+                &GITHUB_API,
+                &mut send,
+            )
+            .expect_err("no index");
+            assert_eq!(error.code(), "incomplete-results");
+            assert!(
+                error.message().ends_with(&format!(
+                    "`git clone https://github.com/octo/hello`, then `rg {words} hello`"
+                )),
+                "{query}: {}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_incomplete_page_after_rows_keeps_the_general_sentence() {
+        let mut send = scripted(vec![
+            step(
+                |_| {},
+                response_with_headers(
+                    200,
+                    &[(
+                        "link",
+                        "<https://api.github.com/search/code?page=2>; rel=\"next\"",
+                    )],
+                    &json!({"total_count":2,"incomplete_results":false,"items":[{"repository":{"full_name":"octo/hello"},"path":"src/a.rs","sha":"a"}]}),
+                ),
+            ),
+            step(
+                |_| {},
+                json_response(
+                    200,
+                    &json!({"total_count":2,"incomplete_results":true,"items":[]}),
+                ),
+            ),
+        ]);
+        let error = super::run(
+            ids::SEARCH_CODE,
+            json!({"owner":"octo","repo":"hello","query":"fix"}),
+            &GITHUB_API,
+            &mut send,
+        )
+        .expect_err("incomplete second page");
+        assert_eq!(
+            error.message(),
+            "search indexing is incomplete; results are not exhaustive"
+        );
     }
 
     #[test]

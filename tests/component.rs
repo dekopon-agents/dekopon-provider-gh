@@ -682,22 +682,49 @@ fn component_owner_scope_and_login_only_assignees_are_projected()
 }
 
 #[test]
-fn component_search_incomplete_refuses_without_success_array()
+fn component_incomplete_search_keeps_the_general_sentence_with_rows_an_owner_or_another_kind()
 -> Result<(), Box<dyn std::error::Error>> {
-    let output = scripted_component_get(
-        Response {
-            status: 200,
-            headers: vec![],
-            body: json!({"total_count":1,"incomplete_results":true,"items":[{"repository":{"full_name":"octo/hello"},"path":"src/main.rs","sha":"abc"}]})
-                .to_string()
-                .into_bytes(),
-        },
-        "gh.search.code",
-        json!({"owner":"octo","repo":"hello","query":"fix","_cliLimit":30,"_cliOutput":"sha"}),
-        "/search/code?q=repo%3Aocto%2Fhello%20fix&page=1&per_page=30",
-    )?;
-    assert_ne!(output.status, 0);
-    assert!(output.stdout.is_empty());
+    let row = json!({"repository":{"full_name":"octo/hello"},"path":"src/main.rs","sha":"abc"});
+    for (capability, input, path, items) in [
+        (
+            "gh.search.code",
+            json!({"owner":"octo","repo":"hello","query":"fix","_cliLimit":30,"_cliOutput":"sha"}),
+            "/search/code?q=repo%3Aocto%2Fhello%20fix&page=1&per_page=30",
+            json!([row]),
+        ),
+        (
+            "gh.search.code",
+            json!({"owner":"octo","query":"fix","_cliLimit":30,"_cliOutput":"sha"}),
+            "/search/code?q=user%3Aocto%20fix&page=1&per_page=30",
+            json!([]),
+        ),
+        (
+            "gh.search.issues",
+            json!({"owner":"octo","repo":"hello","query":"fix","_cliLimit":30,"_cliOutput":"number"}),
+            "/search/issues?q=repo%3Aocto%2Fhello%20fix%20is%3Aissue&page=1&per_page=30",
+            json!([]),
+        ),
+    ] {
+        let total = items.as_array().map_or(0, Vec::len);
+        let output = scripted_component_get(
+            Response {
+                status: 200,
+                headers: vec![],
+                body: json!({"total_count":total,"incomplete_results":true,"items":items})
+                    .to_string()
+                    .into_bytes(),
+            },
+            capability,
+            input,
+            path,
+        )?;
+        assert_eq!(output.status, 3, "{path}");
+        assert_eq!(
+            output.stderr, "search indexing is incomplete; results are not exhaustive\n",
+            "{path}"
+        );
+        assert!(output.stdout.is_empty(), "{path}");
+    }
     Ok(())
 }
 
