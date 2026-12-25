@@ -32,7 +32,7 @@ fn valid_refusal_argv(command: &str) -> Vec<String> {
     let mut words: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
     let args: &[&str] = match command {
         "workflow list" | "cache list" | "run list" | "pr list" | "issue list"
-        | "repo read-dir" | "pr edit" | "issue edit" => &["-R", "octo/hello"],
+        | "repo read-dir" => &["-R", "octo/hello"],
         "workflow view" | "run view" | "pr view" | "pr checks" | "pr diff" | "issue view"
         | "issue comment" => &["7", "-R", "octo/hello"],
         "repo read-file" => &["README.md", "-R", "octo/hello"],
@@ -51,7 +51,8 @@ fn valid_refusal_argv(command: &str) -> Vec<String> {
 fn whole_command(kind: unavailable::Kind) -> bool {
     match kind {
         unavailable::Kind::Command => true,
-        unavailable::Kind::Flag
+        unavailable::Kind::Absent
+        | unavailable::Kind::Flag
         | unavailable::Kind::Unlisted
         | unavailable::Kind::UnscopedSearch
         | unavailable::Kind::Syntax => false,
@@ -69,7 +70,9 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
     let mut cases = 0;
     for entry in unavailable::entries() {
         match entry.kind {
-            unavailable::Kind::Syntax | unavailable::Kind::Unlisted => continue,
+            unavailable::Kind::Absent | unavailable::Kind::Syntax | unavailable::Kind::Unlisted => {
+                continue;
+            }
             unavailable::Kind::Command
             | unavailable::Kind::Flag
             | unavailable::Kind::UnscopedSearch => {}
@@ -99,7 +102,8 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
                     match entry.kind {
                         unavailable::Kind::Command => String::new(),
                         unavailable::Kind::Flag => format!(" --{name}"),
-                        unavailable::Kind::Unlisted
+                        unavailable::Kind::Absent
+                        | unavailable::Kind::Unlisted
                         | unavailable::Kind::UnscopedSearch
                         | unavailable::Kind::Syntax => unreachable!(),
                     }
@@ -438,17 +442,6 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
             "needs a browser or local application",
         ),
         (
-            vec![
-                "attestation",
-                "verify",
-                "f",
-                "-R",
-                "octo/hello",
-                "--bundle-from-oci",
-            ],
-            "needs an OCI registry token exchange",
-        ),
-        (
             vec!["pr", "checkout", "7", "--worktree", "--web"],
             "needs a local git checkout",
         ),
@@ -472,31 +465,15 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
             vec!["pr", "view", "7", "-R", "octo/hello", "-w"],
             "needs a browser or local application",
         ),
-        (
-            vec!["issue", "create", "-R", "octo/hello", "--editor"],
-            "needs an interactive terminal",
-        ),
-        (
-            vec!["release", "download", "-D/tmp/out"],
-            "needs a local filesystem",
-        ),
-        (
-            vec!["project", "view", "7", "--web"],
-            "needs a browser or local application",
-        ),
     ] {
         let command = match words[0] {
             "repo" => "repo deploy-key add",
             "pr" if words[1] == "view" => "pr view --web",
             "pr" if words[1] == "checks" => "pr checks --watch",
             "pr" if words[1] == "create" => "pr create --web",
-            "attestation" => "attestation verify --bundle-from-oci",
             "codespace" if words[2] == "forward" => "codespace ports forward",
             "codespace" => "codespace ports visibility",
             "pr" => "pr checkout",
-            "issue" => "issue create --editor",
-            "project" => "project view --web",
-            "release" => "release download --dir",
             "run" if words[1] == "watch" => "run watch",
             _ => "run download",
         };
@@ -895,11 +872,7 @@ fn upstream_shorthands_and_the_finite_routes_keep_their_typed_proposals_in_the_c
         vec!["pr", "create", "-t", "--web", "-R", "octo/hello"],
         vec!["pr", "create", "--title=--web", "-R", "octo/hello"],
         vec!["pr", "create", "-tweb", "-R", "octo/hello"],
-        vec!["release", "view", "--", "--web"],
         vec!["pr", "create"],
-        vec!["pr", "close", "7", "-R", "octo/hello"],
-        vec!["label", "create", "--color", "ff0000"],
-        vec!["label", "edit", "--color", "ff0000"],
     ] {
         let CommandRunOutcome::Rendered {
             stdout,
@@ -920,17 +893,10 @@ fn upstream_shorthands_and_the_finite_routes_keep_their_typed_proposals_in_the_c
         };
         assert_eq!(status, 2);
         assert!(stdout.is_empty());
-        if words.starts_with(&["pr", "create"]) {
-            assert!(
-                stderr.contains("name --base and --head because there is no local checkout"),
-                "{stderr}"
-            );
-        } else {
-            assert!(
-                stderr.starts_with("error: unrecognized subcommand"),
-                "{stderr}"
-            );
-        }
+        assert!(
+            stderr.contains("name --base and --head because there is no local checkout"),
+            "{stderr}"
+        );
         assert!(!stderr.contains("not implemented"));
     }
     let CommandRunOutcome::Rendered { stdout, status, .. } = runtime

@@ -123,45 +123,85 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
     ] {
         assert!(root.contains(route));
     }
-    assert!(root.contains("gh help GROUP"));
-    assert!(root.contains("full inventory"));
     assert!(!root.contains("gh pr view --web"));
 }
 
+const GROUPS: [&str; 8] = [
+    "auth", "cache", "issue", "pr", "repo", "run", "search", "workflow",
+];
+
 #[test]
-fn every_visible_registry_exclusion_has_a_reason_on_real_component_group_help() {
+fn each_group_page_describes_its_commands_and_ends_with_one_line_of_absent_names() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
-    let root = page(&runtime, &registry, &["--help"]);
-    let groups: BTreeSet<_> = unavailable::entries()
-        .map(|entry| entry.command.split_whitespace().next().unwrap())
-        .collect();
-    let mut pages = BTreeMap::new();
-    for group in groups {
-        assert!(root.contains(group), "root must name {group}");
-        let help = page(&runtime, &registry, &["help", group]);
-        if [
-            "api",
-            "auth",
-            "pr",
-            "repo",
-            "issue",
-            "search",
-            "accessibility",
-        ]
-        .contains(&group)
-        {
-            assert_eq!(help, page(&runtime, &registry, &[group, "--help"]));
-        }
-        pages.insert(group, help);
-    }
+    let mut absent: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for entry in unavailable::entries() {
-        let group = entry.command.split_whitespace().next().unwrap();
-        let help = &pages[group];
+        if !matches!(
+            entry.kind,
+            unavailable::Kind::Absent | unavailable::Kind::Command
+        ) {
+            continue;
+        }
+        let mut words = entry.command.split_whitespace();
+        let group = words.next().unwrap();
+        match words.next() {
+            Some(verb) if GROUPS.contains(&group) => absent.entry(group).or_default().insert(verb),
+            _ => absent.entry("").or_default().insert(group),
+        };
+    }
+    for group in std::iter::once("").chain(GROUPS) {
+        let argv: Vec<_> = group.split_whitespace().chain(["--help"]).collect();
+        let help = page(&runtime, &registry, &argv);
+        eprintln!("gh {}: {} bytes", argv.join(" "), help.len());
+        if !group.is_empty() {
+            assert_eq!(help, page(&runtime, &registry, &["help", group]));
+            assert_eq!(help, page(&runtime, &registry, &[group, "help"]));
+        }
+        let commands = help.split_once("Commands:\n").unwrap().1;
+        for line in commands.lines().take_while(|line| !line.is_empty()) {
+            assert!(
+                line.split_whitespace().count() > 1,
+                "no description on {group}: {line}"
+            );
+        }
+        assert!(
+            !help.contains("not available in this environment"),
+            "{help}"
+        );
+        assert!(
+            !help.contains("Not available in this environment"),
+            "{help}"
+        );
+        let named = help
+            .trim_end()
+            .rsplit('\n')
+            .next()
+            .unwrap()
+            .strip_prefix("Not available here: ")
+            .map(|names| names.trim_end_matches('.').split(", ").collect());
+        assert_eq!(named, absent.remove(group), "{help}");
+    }
+    assert!(absent.is_empty(), "{absent:?}");
+    let repo = page(&runtime, &registry, &["repo", "--help"]);
+    for line in [
+        "  read-file      Print one file at a branch, tag or commit; no clone needed",
+        "  read-dir       List one directory at a branch, tag or commit; no clone needed",
+    ] {
+        assert!(repo.lines().any(|candidate| candidate == line), "{repo}");
+    }
+    assert!(repo.len() < 2196, "repo help: {} bytes", repo.len());
+}
+
+#[test]
+fn every_refused_flag_of_a_working_command_is_on_its_own_page_with_the_reason() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for entry in unavailable::entries() {
         let mut subjects = vec![];
         match entry.kind {
-            unavailable::Kind::Syntax => continue,
-            unavailable::Kind::Command => subjects.push(format!("gh {}", entry.command)),
+            unavailable::Kind::Absent | unavailable::Kind::Command | unavailable::Kind::Syntax => {
+                continue;
+            }
             unavailable::Kind::Flag | unavailable::Kind::Unlisted => {
                 for flag in entry.flags() {
                     let short = flag
@@ -174,19 +214,107 @@ fn every_visible_registry_exclusion_has_a_reason_on_real_component_group_help() 
                 subjects.push(format!("gh {} without --owner or -R", entry.command))
             }
         }
+        let argv: Vec<_> = entry.command.split_whitespace().chain(["--help"]).collect();
+        let help = page(&runtime, &registry, &argv);
         for subject in subjects {
             let line = format!("{subject} ({})", entry.reason);
             assert!(
                 help.lines().any(|candidate| candidate.trim() == line),
-                "missing {line} on {group} help"
+                "missing {line} on its page"
             );
         }
     }
-    let leaf = page(&runtime, &registry, &["pr", "view", "--help"]);
-    assert!(leaf.contains("gh pr view --web/-w (needs a browser or local application)"));
     for verb in ["view", "checks"] {
         let leaf = page(&runtime, &registry, &["pr", verb, "--help"]);
         assert!(leaf.contains("bare --json lists valid fields and exits 2"));
+    }
+}
+
+fn refused(
+    runtime: &tokio::runtime::Runtime,
+    registry: &BrokerProviderRegistry,
+    argv: &[&str],
+) -> String {
+    let argv: Vec<_> = argv.iter().map(|word| (*word).to_owned()).collect();
+    match runtime
+        .block_on(registry.run_command("gh", &argv, false))
+        .expect("import-free refusal")
+    {
+        CommandRunOutcome::Failed { error } => {
+            assert_eq!(error.code, "usage", "{argv:?}");
+            error.message
+        }
+        other => panic!("{argv:?} must refuse: {other:?}"),
+    }
+}
+
+#[test]
+fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    let release =
+        "gh release: not available here. For versions, read CHANGELOG.md with gh repo read-file.";
+    for (command, line) in [
+        ("release list", release),
+        ("release list -R octo/hello", release),
+        ("release ls --json tagName --limit 3", release),
+        ("release list --jq .x", release),
+        ("release -R octo/hello view v1 --web", release),
+        ("release view -- --web", release),
+        ("release", release),
+        ("release --help", release),
+        ("release -h", release),
+        ("help release", release),
+        ("help release list", release),
+        ("gist list", "gh gist: not available here."),
+        (
+            "label create --color ff0000",
+            "gh label: not available here.",
+        ),
+        ("project view 7 --web", "gh project: not available here."),
+        ("secret set TOKEN", "gh secret: not available here."),
+        ("cs list", "gh codespace: not available here."),
+        ("browse", "gh browse: not available here."),
+        ("org list", "gh org: not available here."),
+        ("status", "gh status: not available here."),
+        (
+            "pr close 7 -R octo/hello",
+            "gh pr close: not available here.",
+        ),
+        (
+            "pr -R octo/hello ready 7",
+            "gh pr ready: not available here.",
+        ),
+        (
+            "pr edit 7 --attach a.png",
+            "gh pr edit: not available here.",
+        ),
+        ("issue new --editor", "gh issue create: not available here."),
+        ("repo fork --clone", "gh repo fork: not available here."),
+        ("repo help fork", "gh repo fork: not available here."),
+        (
+            "repo autolink list",
+            "gh repo autolink: not available here.",
+        ),
+    ] {
+        let argv: Vec<_> = command.split_whitespace().collect();
+        assert_eq!(refused(&runtime, &registry, &argv), line, "gh {command}");
+    }
+    for entry in unavailable::entries() {
+        if !matches!(entry.kind, unavailable::Kind::Absent) {
+            continue;
+        }
+        let words: Vec<_> = entry.command.split_whitespace().collect();
+        let line = refused(&runtime, &registry, &words);
+        assert!(
+            line.starts_with(&format!("gh {}: not available here.", entry.command)),
+            "{line}"
+        );
+        assert!(!line.contains('\n'), "{line}");
+        let asked = [&words[..], &["--help"]].concat();
+        assert_eq!(refused(&runtime, &registry, &asked), line);
+        let helped = [&["help"], &words[..]].concat();
+        assert_eq!(refused(&runtime, &registry, &helped), line);
     }
 }
 

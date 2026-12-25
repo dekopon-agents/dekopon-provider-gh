@@ -51,27 +51,27 @@ Costs 4 requests, 5 with --job. The owner's policy may refuse some workflows; th
 pub(crate) const RUNS: &[Leaf] = &[
     Leaf {
         name: "list",
-        about: Some("Read bounded Actions run history"),
+        about: "Read bounded Actions run history",
         grammar: crate::actions::list_args,
     },
     Leaf {
         name: "view",
-        about: Some("Inspect a run, attempt, jobs and extracted annotations"),
+        about: "Inspect a run, attempt, jobs and extracted annotations",
         grammar: crate::actions::view_args,
     },
     Leaf {
         name: "cancel",
-        about: None,
+        about: "Cancel a run that has not completed",
         grammar: |command| write(command).arg(flag("force", None)),
     },
     Leaf {
         name: "delete",
-        about: None,
+        about: "Delete a completed run",
         grammar: write,
     },
     Leaf {
         name: "rerun",
-        about: Some("Rerun a completed run, its failed jobs or one job"),
+        about: "Rerun a completed run, its failed jobs or one job",
         grammar: |command| {
             write(command)
                 .after_help(RERUN_HELP)
@@ -84,7 +84,7 @@ pub(crate) const RUNS: &[Leaf] = &[
 pub(crate) const WORKFLOWS: &[Leaf] = &[
     Leaf {
         name: "list",
-        about: None,
+        about: "List workflows and their state; disabled ones with --all",
         grammar: |command| {
             command
                 .arg(repo())
@@ -95,7 +95,7 @@ pub(crate) const WORKFLOWS: &[Leaf] = &[
     },
     Leaf {
         name: "view",
-        about: None,
+        about: "Read one workflow's metadata, or its file with --yaml",
         grammar: |command| {
             command
                 .arg(repo())
@@ -106,17 +106,17 @@ pub(crate) const WORKFLOWS: &[Leaf] = &[
     },
     Leaf {
         name: "enable",
-        about: None,
+        about: "Enable a workflow",
         grammar: |command| command.arg(repo()).arg(workflow()),
     },
     Leaf {
         name: "disable",
-        about: None,
+        about: "Disable a workflow",
         grammar: |command| command.arg(repo()).arg(workflow()),
     },
     Leaf {
         name: "run",
-        about: None,
+        about: "Dispatch a workflow at a branch or tag, with inputs",
         grammar: |command| {
             command
                 .arg(repo())
@@ -139,7 +139,7 @@ pub(crate) const WORKFLOWS: &[Leaf] = &[
 pub(crate) const CACHES: &[Leaf] = &[
     Leaf {
         name: "list",
-        about: None,
+        about: "List Actions caches, by key or ref if given",
         grammar: |command| {
             command
                 .arg(repo())
@@ -157,7 +157,7 @@ pub(crate) const CACHES: &[Leaf] = &[
     },
     Leaf {
         name: "delete",
-        about: None,
+        about: "Delete a cache by id or key, or every cache with --all",
         grammar: |command| {
             command
                 .arg(repo())
