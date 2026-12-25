@@ -3,7 +3,7 @@
   "request": {
     "method": "GET",
     "path": "/search/code",
-    "query": "q=parity%20repo%3Adekopon-agents%2Fgh-parity-scratch%20extension%3A%22txt%22%20filename%3A%22parity-batch1.txt%22%20in%3Afile%20language%3A%22text%22%20size%3A%3E0&page=1&per_page=100",
+    "query": "q=repo%3Adekopon-agents%2Fgh-parity-scratch%20parity%20extension%3A%22txt%22%20filename%3A%22parity-batch1.txt%22%20in%3Afile%20language%3A%22text%22%20size%3A%3E0&page=1&per_page=100",
     "headers": {
       "accept": "application/vnd.github+json",
       "accept-encoding": "identity",

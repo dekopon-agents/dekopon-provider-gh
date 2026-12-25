@@ -3,7 +3,7 @@
   "request": {
     "method": "GET",
     "path": "/search/issues",
-    "query": "q=parity%20repo%3Adekopon-agents%2Fgh-parity-scratch%20is%3Aissue&search_type=hybrid&page=1&per_page=100",
+    "query": "q=repo%3Adekopon-agents%2Fgh-parity-scratch%20parity%20is%3Aissue&search_type=hybrid&page=1&per_page=100",
     "headers": {
       "accept": "application/vnd.github+json",
       "accept-encoding": "identity",

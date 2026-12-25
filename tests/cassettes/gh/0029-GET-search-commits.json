@@ -3,7 +3,7 @@
   "request": {
     "method": "GET",
     "path": "/search/commits",
-    "query": "q=parity%20repo%3Adekopon-agents%2Fgh-parity-scratch%20author-date%3A%3E%3D2020-01-01%20author-email%3A%22batch1%40example.test%22%20author-name%3A%22Batch%201%22%20committer-date%3A%3C%3D2030-01-01%20merge%3Afalse&sort=author-date&order=asc&page=1&per_page=100",
+    "query": "q=repo%3Adekopon-agents%2Fgh-parity-scratch%20parity%20author-date%3A%3E%3D2020-01-01%20author-email%3A%22batch1%40example.test%22%20author-name%3A%22Batch%201%22%20committer-date%3A%3C%3D2030-01-01%20merge%3Afalse&sort=author-date&order=asc&page=1&per_page=100",
     "headers": {
       "accept": "application/vnd.github+json",
       "accept-encoding": "identity",

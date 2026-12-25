@@ -419,31 +419,31 @@ fn component_search_scope_and_grant_are_independent() -> Result<(), Box<dyn std:
             "prs",
             "gh.search.prs",
             &["-R", "octo/hello"][..],
-            "/search/issues?q=fix%20repo%3Aocto%2Fhello%20is%3Apr&page=1&per_page=30",
+            "/search/issues?q=repo%3Aocto%2Fhello%20fix%20is%3Apr&page=1&per_page=30",
         ),
         (
             "issues",
             "gh.search.issues",
             &["-R", "octo/hello"][..],
-            "/search/issues?q=fix%20repo%3Aocto%2Fhello%20is%3Aissue&page=1&per_page=30",
+            "/search/issues?q=repo%3Aocto%2Fhello%20fix%20is%3Aissue&page=1&per_page=30",
         ),
         (
             "repos",
             "gh.search.repos",
             &["--owner", "octo"][..],
-            "/search/repositories?q=fix%20user%3Aocto&page=1&per_page=30",
+            "/search/repositories?q=user%3Aocto%20fix&page=1&per_page=30",
         ),
         (
             "code",
             "gh.search.code",
             &["-R", "octo/hello"][..],
-            "/search/code?q=fix%20repo%3Aocto%2Fhello&page=1&per_page=30",
+            "/search/code?q=repo%3Aocto%2Fhello%20fix&page=1&per_page=30",
         ),
         (
             "commits",
             "gh.search.commits",
             &["-R", "octo/hello"][..],
-            "/search/commits?q=fix%20repo%3Aocto%2Fhello&page=1&per_page=30",
+            "/search/commits?q=repo%3Aocto%2Fhello%20fix&page=1&per_page=30",
         ),
     ] {
         let mut words = vec!["search", verb, "fix"];
@@ -539,7 +539,7 @@ fn component_search(
         },
         capability.as_str(),
         input,
-        &format!("/search/{verb}?q=fix%20repo%3Amoss%2Fpebble&page=1&per_page=30"),
+        &format!("/search/{verb}?q=repo%3Amoss%2Fpebble%20fix&page=1&per_page=30"),
     )?;
     assert_eq!(output.status, 0, "{}", output.stderr);
     let text = String::from_utf8(output.stdout)?;
@@ -670,7 +670,7 @@ fn component_owner_scope_and_login_only_assignees_are_projected()
             },
             capability.as_str(),
             input,
-            &format!("/search/issues?q=fix%20user%3A{owner}%20is%3Aissue&page=1&per_page=30"),
+            &format!("/search/issues?q=user%3A{owner}%20fix%20is%3Aissue&page=1&per_page=30"),
         )?;
         assert_eq!(output.status, 0, "{}", output.stderr);
         assert_eq!(
@@ -694,7 +694,7 @@ fn component_search_incomplete_refuses_without_success_array()
         },
         "gh.search.code",
         json!({"owner":"octo","repo":"hello","query":"fix","_cliLimit":30,"_cliOutput":"sha"}),
-        "/search/code?q=fix%20repo%3Aocto%2Fhello&page=1&per_page=30",
+        "/search/code?q=repo%3Aocto%2Fhello%20fix&page=1&per_page=30",
     )?;
     assert_ne!(output.status, 0);
     assert!(output.stdout.is_empty());

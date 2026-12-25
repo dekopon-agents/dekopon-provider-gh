@@ -1160,7 +1160,7 @@ async fn query_budgets_count_supplied_terms_without_tightening_legacy_searches()
     let raw = "x".repeat(512);
     let input = json!({"owner":"o","repo":"r","query":raw,"author":"octocat","state":"closed","_cliOutput":"","_cliLimit":30});
     let path = format!(
-        "/search/issues?q={raw}%20repo%3Ao%2Fr%20is%3Apr%20state%3Aclosed%20author%3Aoctocat&page=1&per_page=30"
+        "/search/issues?q=repo%3Ao%2Fr%20{raw}%20is%3Apr%20state%3Aclosed%20author%3Aoctocat&page=1&per_page=30"
     );
     let (status, stderr, _) = invoke(
         "gh.search.prs",
@@ -1252,7 +1252,7 @@ async fn include_prs_preserves_explicit_and_quoted_caller_issue_terms() {
             "bug%20%22literal%20is%3Aissue%22",
         ),
     ] {
-        let path = format!("/search/issues?q={encoded}%20repo%3Ao%2Fr&page=1&per_page=30");
+        let path = format!("/search/issues?q=repo%3Ao%2Fr%20{encoded}&page=1&per_page=30");
         let (status, stderr, _) = invoke(
             "gh.search.issues",
             json!({"owner":"o","repo":"r","query":query,"includePrs":true,"_cliOutput":"number"}),
