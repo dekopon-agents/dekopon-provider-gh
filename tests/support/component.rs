@@ -53,9 +53,52 @@ pub async fn invoke_with_stdio(
     stdin: Option<Vec<u8>>,
     reader_open: bool,
 ) -> (u8, String, Vec<u8>) {
+    let grant = ExecutionConstraints {
+        timeout_ms: 30000,
+        http: Some(HttpConstraints {
+            allowed_hosts: vec![],
+            allowed_methods: vec![
+                "GET".into(),
+                "POST".into(),
+                "PUT".into(),
+                "PATCH".into(),
+                "DELETE".into(),
+            ],
+            max_requests: 32,
+            max_request_bytes: 1024 * 1024,
+            max_response_bytes: 4 * 1024 * 1024,
+            allow_plaintext_loopback: true,
+            propagate_trace: false,
+            signed_download: None,
+            request_templates: vec![],
+        }),
+        asset: None,
+        storage: None,
+        secret_use: None,
+    };
+    invoke_under(grant, id, input, steps, stdin, reader_open).await
+}
+
+pub async fn invoke_under(
+    mut grant: ExecutionConstraints,
+    id: &str,
+    input: Value,
+    steps: Vec<Value>,
+    stdin: Option<Vec<u8>>,
+    reader_open: bool,
+) -> (u8, String, Vec<u8>) {
     let expected = steps.len();
     let server = github::GitHub::start(steps).await;
     let base = server.base.clone();
+    let http = grant.http.as_mut().expect("HTTP grant");
+    http.allowed_hosts = vec![
+        base.strip_prefix("http://")
+            .expect("HTTP")
+            .strip_suffix("/gh")
+            .expect("prefix")
+            .to_owned(),
+    ];
+    http.allow_plaintext_loopback = true;
     let proposal = ProposedInvocation::new(
         "have-flags".parse().expect("grant"),
         id.parse().expect("capability"),
@@ -72,35 +115,7 @@ pub async fn invoke_with_stdio(
             "test-decision".into(),
             "test-broker".parse().expect("broker"),
             "a".repeat(64),
-            ExecutionConstraints {
-                timeout_ms: 30000,
-                http: Some(HttpConstraints {
-                    allowed_hosts: vec![
-                        base.strip_prefix("http://")
-                            .expect("HTTP")
-                            .strip_suffix("/gh")
-                            .expect("prefix")
-                            .to_owned(),
-                    ],
-                    allowed_methods: vec![
-                        "GET".into(),
-                        "POST".into(),
-                        "PUT".into(),
-                        "PATCH".into(),
-                        "DELETE".into(),
-                    ],
-                    max_requests: 32,
-                    max_request_bytes: 1024 * 1024,
-                    max_response_bytes: 4 * 1024 * 1024,
-                    allow_plaintext_loopback: true,
-                    propagate_trace: false,
-                    signed_download: None,
-                    request_templates: vec![],
-                }),
-                asset: None,
-                storage: None,
-                secret_use: None,
-            },
+            grant,
         )
         .expect("authorize");
     let (writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");

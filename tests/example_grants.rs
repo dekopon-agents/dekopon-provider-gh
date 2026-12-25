@@ -81,3 +81,28 @@ fn each_proposal_capability_has_one_github_app_binding_and_a_valid_cedar_policy(
         assert_eq!(json!(http.max_requests), binding["maxInjections"]);
     }
 }
+
+#[test]
+fn the_reviewer_fence_with_its_graphql_exception_is_valid_cedar_for_every_action_it_names() {
+    let (_, fence) = include_str!("../examples/pr-summarizer-linter/README.md")
+        .split_once("```cedar\n")
+        .expect("reviewer fence");
+    let (fence, _) = fence.split_once("```").expect("fence end");
+    let actions = fence
+        .split("Dekopon::Action::\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().expect("action"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(actions.len(), 6);
+    let world = PolicyWorld::new(
+        ["maintainer".parse().expect("principal")],
+        actions.iter().map(|id| {
+            (
+                id.parse().expect("capability"),
+                "gh".parse().expect("provider"),
+            )
+        }),
+    )
+    .expect("world");
+    PolicyEngine::new(fence, &world).expect("valid Cedar");
+}

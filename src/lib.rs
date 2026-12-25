@@ -46,6 +46,7 @@ mod diff;
 pub mod error;
 pub mod graphql;
 mod graphql_api;
+mod guides;
 mod issue_comments;
 mod issues;
 mod list_filters;
@@ -1551,6 +1552,48 @@ pub(crate) mod testutil {
                 .collect(),
             body: serde_json::to_vec(body).expect("mock body serializes"),
         })
+    }
+
+    pub(crate) fn guide_answer(
+        request: &Request,
+        sha: &str,
+        guides: &[(&str, u64)],
+    ) -> Result<Response, HttpError> {
+        assert_standard_headers(request);
+        assert_eq!(accept_of(request), b"application/vnd.github+json");
+        if request.method == "GET" {
+            return json_response(200, &serde_json::json!({"number":7,"base":{"sha":sha}}));
+        }
+        assert_eq!(request.method, "POST");
+        let body: Value = serde_json::from_slice(&request.body).expect("GraphQL body");
+        let mut alias = "";
+        let mut repository = serde_json::Map::new();
+        for part in body["query"]
+            .as_str()
+            .expect("query")
+            .split(":object(expression:")
+        {
+            if !alias.is_empty() {
+                let expression = serde_json::Deserializer::from_str(part)
+                    .into_iter::<String>()
+                    .next()
+                    .expect("an expression")
+                    .expect("one quoted string");
+                let path = expression
+                    .strip_prefix(&format!("{sha}:"))
+                    .expect("asked at the base commit");
+                let size = guides.iter().find(|(guide, _)| *guide == path);
+                repository.insert(
+                    alias.to_owned(),
+                    size.map_or(
+                        Value::Null,
+                        |(_, bytes)| serde_json::json!({"byteSize":bytes}),
+                    ),
+                );
+            }
+            alias = part.rsplit([' ', '{']).next().expect("alias");
+        }
+        json_response(200, &serde_json::json!({"data":{"repository":repository}}))
     }
 
     pub(crate) fn capability(value: &str) -> dekopon_provider_sdk::CapabilityId {

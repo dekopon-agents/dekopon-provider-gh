@@ -82,12 +82,13 @@ capabilities:
       gh.pull-request.diff:
         credential: github-pat
         constraints:
-          timeoutMs: 10000
+          timeoutMs: 30000
           http:
             allowedHosts: [api.github.com]
-            allowedMethods: [GET]
-            maxRequests: 1
-            maxRequestBytes: 16384
+            # GET the diff and the base commit, then POST one fixed query for the guides above the change.
+            allowedMethods: [GET, POST]
+            maxRequests: 3
+            maxRequestBytes: 65536
             maxResponseBytes: 2097152
             allowPlaintextLoopback: false
       gh.pull-request.status:

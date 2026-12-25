@@ -1,7 +1,10 @@
 #[path = "support/component.rs"]
 mod component_harness;
+#[path = "support/guides.rs"]
+mod guides;
 use base64::Engine as _;
-use component_harness::{invoke_with_stdin, invoke_with_stdio, registry};
+use component_harness::{invoke_under, invoke_with_stdin, registry};
+use dekopon_capability::ExecutionConstraints;
 use dekopon_gh_provider::Gh;
 use dekopon_provider_sdk::{CommandRunOutcome, provider, provider::Response};
 use dekopon_provider_sdk_testkit::{Harness, HttpScript};
@@ -32,7 +35,7 @@ async fn recorded_have_flags_replay_through_production_capabilities_with_exact_r
             .expect("JSON cases");
     let mut covered = std::collections::BTreeSet::new();
     for case in cases.as_array().expect("case array") {
-        let steps = case["files"]
+        let mut steps = case["files"]
             .as_array()
             .expect("files")
             .iter()
@@ -49,7 +52,18 @@ async fn recorded_have_flags_replay_through_production_capabilities_with_exact_r
                 }
                 exchange
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if case["capability"] == "gh.pull-request.diff" {
+            let made_up = serde_json::to_string(&guides::lookup(&[""], &[]))
+                .expect("lookup")
+                .replace(
+                    "/repos/octo/hello/pulls/7",
+                    steps[0]["request"]["path"].as_str().expect("path"),
+                )
+                .replace("\"octo\"", "\"dekopon-agents\"")
+                .replace("\"hello\"", "\"gh-parity-scratch\"");
+            steps.extend(serde_json::from_str::<Vec<Value>>(&made_up).expect("lookup"));
+        }
         let (status, stderr, stdout) = invoke(
             case["capability"].as_str().expect("id"),
             case["input"].clone(),
@@ -829,24 +843,62 @@ async fn range_comments_keep_one_pinned_post_and_merge_reads_its_piped_body_befo
 }
 
 #[test]
-fn escape_sequence_flags_preserve_content_and_diff_output_bytes() {
-    for (id,input,response,path) in [
-        ("gh.pull-request.diff",json!({"owner":"octo","repo":"hello","number":7}),Response {status:200,headers:vec![],body:b"diff --git a/x b/x\n+\x1b[31mred\x1b[0m\n".to_vec()},"/repos/octo/hello/pulls/7"),
-        ("gh.content.read",json!({"owner":"octo","repo":"hello","path":"x","_cliOutput":"","_cliKind":"read-file"}),Response {status:200,headers:vec![],body:serde_json::to_vec(&json!({"type":"file","path":"x","sha":"a".repeat(40),"size":5,"content":base64::engine::general_purpose::STANDARD.encode(b"\x1b[31m"),"encoding":"base64"})).expect("response")},"/repos/octo/hello/contents/x"),
-    ] {
-        let mut outputs=Vec::new();
-        for allow in [false,true] {
-            let mut input=input.clone();if allow { input["allowEscapeSequences"]=json!(true); }
-            let harness=Harness::<Gh>::get(component()).http(HttpScript::new("localhost","GET",response.clone()));
-            let base=format!("{}/prefix",harness.origin().expect("origin"));
-            let output=harness.settings(json!({"baseUrl":base})).call(id,input).expect("component call");
-            assert_eq!(output.status,0,"{}",output.stderr);assert_eq!(output.http_calls.len(),1);
-            let request=output.http_request.expect("request");assert_eq!(request.method,"GET");assert_eq!(request.uri,format!("{base}{path}"));assert!(!request.headers.iter().any(|header|header.name.eq_ignore_ascii_case("authorization")));
-            outputs.push(output.stdout);
+fn escape_sequence_flags_preserve_content_output_bytes() {
+    let mut outputs = Vec::new();
+    for allow in [false, true] {
+        let mut input = json!({"owner":"octo","repo":"hello","path":"x","_cliOutput":"","_cliKind":"read-file"});
+        if allow {
+            input["allowEscapeSequences"] = json!(true);
         }
-        assert_eq!(outputs[0],outputs[1]);
-        if id=="gh.content.read" {assert!(outputs[0].contains(&27));} else {let value:Value=serde_json::from_slice(&outputs[0]).expect("JSON");assert!(value["diff"].as_str().expect("diff").contains('\x1b'));}
+        let body = json!({"type":"file","path":"x","sha":"a".repeat(40),"size":5,"content":base64::engine::general_purpose::STANDARD.encode(b"\x1b[31m"),"encoding":"base64"});
+        let harness = Harness::<Gh>::get(component()).http(HttpScript::new(
+            "localhost",
+            "GET",
+            Response {
+                status: 200,
+                headers: vec![],
+                body: serde_json::to_vec(&body).expect("response"),
+            },
+        ));
+        let base = format!("{}/prefix", harness.origin().expect("origin"));
+        let output = harness
+            .settings(json!({"baseUrl":base}))
+            .call("gh.content.read", input)
+            .expect("component call");
+        assert_eq!(output.status, 0, "{}", output.stderr);
+        assert_eq!(output.http_calls.len(), 1);
+        let request = output.http_request.expect("request");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.uri, format!("{base}/repos/octo/hello/contents/x"));
+        assert!(
+            !request
+                .headers
+                .iter()
+                .any(|header| header.name.eq_ignore_ascii_case("authorization"))
+        );
+        outputs.push(output.stdout);
     }
+    assert_eq!(outputs[0], outputs[1]);
+    assert!(outputs[0].contains(&27));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn escape_sequence_flags_preserve_diff_output_bytes() {
+    let text = "diff --git a/x b/x\n+\x1b[31mred\x1b[0m\n";
+    let mut outputs = Vec::new();
+    for allow in [false, true] {
+        let mut input = json!({"owner":"octo","repo":"hello","number":7});
+        if allow {
+            input["allowEscapeSequences"] = json!(true);
+        }
+        let (status, stderr, stdout) =
+            diff(input, diff_steps("diff", text, &[""], &[]), true).await;
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        outputs.push(stdout);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let value: Value = serde_json::from_str(&outputs[0]).expect("JSON");
+    assert_eq!(value["diff"], text);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -898,7 +950,43 @@ fn many_file_diff() -> String {
         .collect()
 }
 
-async fn typed_diff(flags: &[&str], body: &str, reader_open: bool) -> (u8, String, String) {
+fn example_grant() -> ExecutionConstraints {
+    let broker: Value =
+        serde_yaml_ng::from_str(include_str!("../examples/pr-summarizer-linter/broker.yaml"))
+            .expect("example YAML");
+    serde_json::from_value(
+        broker["capabilities"]["gh"]["capabilities"]["gh.pull-request.diff"]["constraints"].clone(),
+    )
+    .expect("example grant")
+}
+
+async fn diff(input: Value, steps: Vec<Value>, reader_open: bool) -> (u8, String, String) {
+    let (status, stderr, stdout) = invoke_under(
+        example_grant(),
+        "gh.pull-request.diff",
+        input,
+        steps,
+        None,
+        reader_open,
+    )
+    .await;
+    (
+        status,
+        stderr,
+        String::from_utf8(stdout).expect("UTF-8 stdout"),
+    )
+}
+
+fn diff_steps(media: &str, body: &str, folders: &[&str], guides: &[(&str, u64)]) -> Vec<Value> {
+    let mut steps = vec![json!({
+        "request":{"method":"GET","path":"/repos/octo/hello/pulls/7","query":null,"headers":{"accept":format!("application/vnd.github.{media}")},"body":null},
+        "response":{"status":200,"headers":{},"body":{"text":body}},
+    })];
+    steps.extend(guides::lookup(folders, guides));
+    steps
+}
+
+fn typed_diff_input(flags: &[&str]) -> Value {
     let words = ["pr", "diff", "7", "-R", "octo/hello"]
         .iter()
         .chain(flags)
@@ -911,29 +999,220 @@ async fn typed_diff(flags: &[&str], body: &str, reader_open: bool) -> (u8, Strin
         panic!("{words:?} must propose")
     };
     assert_eq!(capability.as_str(), "gh.pull-request.diff");
-    let accept = if flags.contains(&"--patch") {
-        "application/vnd.github.patch"
+    input
+}
+
+async fn typed_diff(
+    flags: &[&str],
+    body: &str,
+    reader_open: bool,
+    folders: &[&str],
+    guides: &[(&str, u64)],
+) -> (u8, String, String) {
+    let media = if flags.contains(&"--patch") {
+        "patch"
     } else {
-        "application/vnd.github.diff"
+        "diff"
     };
-    let step = json!({
-        "request":{"method":"GET","path":"/repos/octo/hello/pulls/7","query":null,"headers":{"accept":accept},"body":null},
-        "response":{"status":200,"headers":{},"body":{"text":body}},
-    });
-    let (status, stderr, stdout) =
-        invoke_with_stdio(capability.as_str(), input, vec![step], None, reader_open).await;
-    (
-        status,
-        stderr,
-        String::from_utf8(stdout).expect("UTF-8 stdout"),
+    diff(
+        typed_diff_input(flags),
+        diff_steps(media, body, folders, guides),
+        reader_open,
     )
+    .await
+}
+
+fn read_line() -> String {
+    format!(
+        "guides: read them before judging the change, and follow their links that fit, with gh repo read-file PATH -R octo/hello --ref {}",
+        guides::base_sha()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_pr_diff_prints_githubs_diff_byte_for_byte_and_name_only_prints_one_path_a_line() {
+    let two = [diff_file("src/one.rs", 3), diff_file("docs/two.md", 2)].concat();
+    let unterminated = format!("{two}\\ No newline at end of file");
+    let patch = format!("From 0 Mon Sep 17 00:00:00 2001\nSubject: x\n\n{two}-- \n2.43.0\n\n");
+    let both = &["", "docs", "src"][..];
+    for (flags, body, folders, stdout) in [
+        (&[][..], two.as_str(), both, two.as_str()),
+        (&[], &unterminated, both, &unterminated),
+        (&[], "", &[], ""),
+        (&["--patch"], &patch, both, &patch),
+        (&["--name-only"], &two, both, "src/one.rs\ndocs/two.md\n"),
+        (
+            &["--name-only", "--exclude", "*.md"],
+            &two,
+            &["", "src"],
+            "src/one.rs\n",
+        ),
+        (&["--exclude", "*.md,*.rs"], &two, &[], ""),
+    ] {
+        let output = typed_diff(flags, body, true, folders, &[]).await;
+        assert_eq!(output, (0, String::new(), stdout.to_owned()), "{flags:?}");
+    }
+}
+
+fn guided_change() -> (String, [&'static str; 4], [(&'static str, u64); 3]) {
+    (
+        [diff_file("app/web/a.rb", 3), diff_file("docs/b.md", 2)].concat(),
+        ["", "app", "docs", "app/web"],
+        [
+            ("AGENTS.md", 1234),
+            ("app/CLAUDE.md", 56),
+            ("other/AGENTS.md", 78),
+        ],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_pr_diff_names_the_guides_above_the_change_on_stderr_and_leaves_stdout_alone() {
+    let (body, folders, guides) = guided_change();
+    let patch = format!("From 0 Mon Sep 17 00:00:00 2001\nSubject: x\n\n{body}-- \n2.43.0\n\n");
+    for (flags, body, printed) in [
+        (&[][..], &body, body.as_str()),
+        (&["--patch"], &patch, &patch),
+        (&["--name-only"], &body, "app/web/a.rb\ndocs/b.md\n"),
+    ] {
+        let (status, stderr, stdout) = typed_diff(flags, body, true, &folders, &guides).await;
+        assert_eq!(status, 0, "{flags:?}: {stderr}");
+        assert_eq!(stdout, printed, "{flags:?}");
+        assert_eq!(
+            stderr,
+            format!(
+                "guides: AGENTS.md (1,234 bytes)\nguides: app/CLAUDE.md (56 bytes)\n{}\n",
+                read_line()
+            ),
+            "{flags:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_pr_diff_has_the_same_guides_in_json_and_is_unchanged_without_any() {
+    let (body, folders, guides) = guided_change();
+    let input = json!({"owner":"octo","repo":"hello","number":7});
+    let (status, stderr, stdout) = diff(
+        input.clone(),
+        diff_steps("diff", &body, &folders, &guides),
+        true,
+    )
+    .await;
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    let plain = format!(
+        "{{\"diff\":{},\"diffTruncated\":false,\"number\":7}}\n",
+        json!(body)
+    );
+    assert_eq!(
+        stdout,
+        format!(
+            "{{\"guidesNotice\":{},\"guides\":[{{\"path\":\"AGENTS.md\",\"bytes\":1234}},{{\"path\":\"app/CLAUDE.md\",\"bytes\":56}}],{}",
+            json!(read_line()),
+            &plain[1..]
+        )
+    );
+    let output = diff(input, diff_steps("diff", &body, &folders, &[]), true).await;
+    assert_eq!(output, (0, String::new(), plain));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guide_lookup_github_refuses_leaves_the_diff_at_status_zero_and_says_why() {
+    let (body, folders, guides) = guided_change();
+    for refused in [1, 2] {
+        let mut steps = diff_steps("diff", &body, &folders, &guides);
+        steps.truncate(refused + 1);
+        steps[refused]["response"] =
+            json!({"status":403,"headers":{},"body":{"json":{"message":"no"}}});
+        let output = diff(typed_diff_input(&[]), steps.clone(), true).await;
+        assert_eq!(
+            output,
+            (0, "guides: lookup failed, 403\n".to_owned(), body.clone())
+        );
+        let (status, _, stdout) = diff(
+            json!({"owner":"octo","repo":"hello","number":7}),
+            steps,
+            true,
+        )
+        .await;
+        assert_eq!(status, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).expect("JSON"),
+            json!({"guidesNotice":"guides: lookup failed, 403","diff":body,"diffTruncated":false,"number":7})
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_diff_names_the_guides_of_the_files_it_leaves_out_after_its_own_notice() {
+    let body = [many_file_diff(), diff_file("zoo/z.rs", 1)].concat();
+    let folders = ["", "src", "zoo"];
+    let guides = [("zoo/AGENTS.md", 40)];
+    let (status, stderr, stdout) = typed_diff(&[], &body, true, &folders, &guides).await;
+    assert_eq!(status, 0, "{stderr}");
+    assert!(!stdout.contains("zoo/z.rs"));
+    let (notice, rest) = stderr.split_once('\n').expect("lines");
+    assert!(notice.starts_with("[dekopon: this diff is incomplete: "));
+    assert_eq!(
+        rest,
+        format!("guides: zoo/AGENTS.md (40 bytes)\n{}\n", read_line())
+    );
+    let (_, _, stdout) = diff(
+        json!({"owner":"octo","repo":"hello","number":7}),
+        diff_steps("diff", &body, &folders, &guides),
+        true,
+    )
+    .await;
+    assert!(stdout.starts_with("{\"notice\":\"[dekopon: "));
+    let place = |key: &str| stdout.find(&format!("\"{key}\":")).expect(key);
+    assert!(place("guidesNotice") < place("guides") && place("guides") < place("files"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eighty_folders_with_long_names_fit_the_example_grant_and_the_line_counts_those_checked() {
+    let names = (0..90)
+        .map(|index| format!("{index:02}{}", "\u{e9}".repeat(120)))
+        .collect::<Vec<_>>();
+    let body = names
+        .iter()
+        .map(|name| diff_file(&format!("{name}/x.rs"), 1))
+        .collect::<String>();
+    let mut folders = vec![""];
+    folders.extend(names.iter().map(String::as_str));
+    let checked = 62;
+    let (status, stderr, stdout) = typed_diff(&[], &body, true, &folders[..checked], &[]).await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, body);
+    assert_eq!(
+        stderr,
+        format!("guides: only the {checked} folders nearest the root were checked\n")
+    );
+}
+
+#[test]
+fn the_grant_a_pr_diff_had_before_guides_loses_the_diff() {
+    let harness = Harness::<Gh>::get(component()).http(HttpScript::new(
+        "localhost",
+        "GET",
+        Response {
+            status: 200,
+            headers: vec![],
+            body: diff_file("x.rs", 1).into_bytes(),
+        },
+    ));
+    let base = format!("{}/gh", harness.origin().expect("origin"));
+    let error = harness
+        .settings(json!({"baseUrl":base}))
+        .call("gh.pull-request.diff", typed_diff_input(&[]))
+        .expect_err("one GET is not enough");
+    assert!(format!("{error:?}").contains("HostCallLimit"), "{error:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_typed_pr_diff_exits_zero_with_one_note_line_on_stderr_and_only_whole_files_on_stdout()
  {
     let body = many_file_diff();
-    let (status, stderr, stdout) = typed_diff(&[], &body, true).await;
+    let (status, stderr, stdout) = typed_diff(&[], &body, true, &["", "src"], &[]).await;
     assert_eq!(status, 0, "{stderr}");
     assert!(body.starts_with(&stdout));
     assert!(body[stdout.len()..].starts_with("diff --git "));
@@ -956,10 +1235,14 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
         .map(|index| diff_file(&format!("src/{}/{index}.rs", "d".repeat(80)), 1))
         .collect::<String>();
     let many = many_file_diff();
-    for (flags, body, facts) in [
+    let deep = format!("src/{}", "d".repeat(80));
+    let src = &["", "src"][..];
+    let deep = &["", "src", deep.as_str()][..];
+    for (flags, body, folders, facts) in [
         (
             &[][..],
             &huge,
+            src,
             &[
                 "incomplete: 0 of 2 files shown whole (196,608 of ",
                 " bytes); the first file is shown in part. gh pr diff 7 ",
@@ -968,6 +1251,7 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
         (
             &["--exclude", "src/f0.rs"],
             &many,
+            src,
             &[
                 " of 51 files shown whole (",
                 " --name-only (repeat your --exclude) lists every file in the same order;",
@@ -976,6 +1260,7 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
         (
             &["--patch"],
             &many,
+            src,
             &[
                 " --name-only lists every changed file; everything in the patch after the last file shown is missing.",
             ],
@@ -983,10 +1268,11 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
         (
             &["--name-only"],
             &names,
+            deep,
             &[" bytes). gh pr view 7 -R octo/hello --json files lists the changed files. Get "],
         ),
     ] {
-        let (status, note, stdout) = typed_diff(flags, body, true).await;
+        let (status, note, stdout) = typed_diff(flags, body, true, folders, &[]).await;
         assert_eq!(status, 0, "{flags:?}: {note}");
         for fact in facts {
             assert!(note.contains(fact), "{flags:?}: {fact} missing from {note}");
@@ -1003,7 +1289,7 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_gone_before_the_diff_is_written_still_gets_the_note_that_it_was_cut() {
     let body = many_file_diff();
-    let (status, stderr, stdout) = typed_diff(&[], &body, false).await;
+    let (status, stderr, stdout) = typed_diff(&[], &body, false, &["", "src"], &[]).await;
     assert_eq!(status, 141, "{stderr}");
     assert_eq!(stdout, "");
     assert!(
@@ -1013,38 +1299,28 @@ async fn a_reader_gone_before_the_diff_is_written_still_gets_the_note_that_it_wa
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
 
-#[test]
-fn diff_globs_match_go_path_rules_and_name_only_uses_the_one_diff_get() {
+#[tokio::test(flavor = "multi_thread")]
+async fn diff_globs_match_go_path_rules_and_name_only_uses_the_one_diff_get() {
     let text = "diff --git a/src/a.rs b/src/a.rs\n+one\ndiff --git a/src/nested/a.rs b/src/nested/a.rs\n+two\ndiff --git a/a.rs b/a.rs\n+three\ndiff --git a/b.rs b/b.rs\n+four\ndiff --git a/!.rs b/!.rs\n+five\ndiff --git a/*.rs b/*.rs\n+six\n";
-    for (pattern, expected) in [
-        ("src/**", "src/nested/a.rs\na.rs\nb.rs\n!.rs\n*.rs\n"),
-        ("[^a]*.rs", "src/a.rs\nsrc/nested/a.rs\na.rs\n"),
-        ("[!a].rs", "b.rs\n*.rs\n"),
-        (r"\*.rs", "src/a.rs\nsrc/nested/a.rs\na.rs\nb.rs\n!.rs\n"),
+    let every = &["", "src", "src/nested"][..];
+    for (pattern, folders, expected) in [
+        ("src/**", every, "src/nested/a.rs\na.rs\nb.rs\n!.rs\n*.rs\n"),
+        ("[^a]*.rs", every, "src/a.rs\nsrc/nested/a.rs\na.rs\n"),
+        ("[!a].rs", &[""], "b.rs\n*.rs\n"),
+        (
+            r"\*.rs",
+            every,
+            "src/a.rs\nsrc/nested/a.rs\na.rs\nb.rs\n!.rs\n",
+        ),
     ] {
-        let harness = Harness::<Gh>::get(component()).http(HttpScript::new(
-            "localhost",
-            "GET",
-            Response {
-                status: 200,
-                headers: vec![],
-                body: text.as_bytes().to_vec(),
-            },
-        ));
-        let base = format!("{}/prefix", harness.origin().expect("origin"));
-        let output=harness.settings(json!({"baseUrl":base})).call("gh.pull-request.diff",json!({"owner":"octo","repo":"hello","number":7,"nameOnly":true,"exclude":[pattern]})).expect("diff");
-        assert_eq!(output.status, 0, "{}", output.stderr);
-        assert_eq!(output.http_calls.len(), 1);
-        let request = output.http_request.expect("request");
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.uri, format!("{base}/repos/octo/hello/pulls/7"));
-        assert!(
-            !request
-                .headers
-                .iter()
-                .any(|header| header.name.eq_ignore_ascii_case("authorization"))
-        );
-        let body: Value = serde_json::from_slice(&output.stdout).expect("JSON diff");
+        let (status, stderr, stdout) = diff(
+            json!({"owner":"octo","repo":"hello","number":7,"nameOnly":true,"exclude":[pattern]}),
+            diff_steps("diff", text, folders, &[]),
+            true,
+        )
+        .await;
+        assert_eq!(status, 0, "{stderr}");
+        let body: Value = serde_json::from_str(&stdout).expect("JSON diff");
         assert_eq!(body["diff"], expected, "{pattern}");
     }
 }
