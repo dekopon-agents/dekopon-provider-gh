@@ -17,8 +17,8 @@ scope enforcement is pending IDEA-0254.
 Upstream shorthands select the same grants: `gh pr review ... -c -b <text>` is equivalent to
 `--comment --body <text>`, and `-F -` reads a piped body. Unsupported upstream operations refuse
 before HTTP; `gh --help` lists their reasons. `gh version`, `licenses`, `actions`, and
-`accessibility` are pure local output. Future GraphQL-backed reads need an explicit POST grant;
-this example's existing REST read grants stay GET-only.
+`accessibility` are pure local output. GraphQL-backed reads need an explicit POST grant: here
+`gh.pull-request.read`, and `gh.pull-request.diff` for its guide lookup. The REST read grants stay GET-only.
 
 This workflow can submit COMMENT reviews, including optional line comments. It cannot approve, request changes, merge, or edit/delete issue comments. Those are separate `gh`
 capabilities absent from the catalog, policy, and broker constraint sets, and tests prove the
@@ -45,7 +45,9 @@ formats. Effects and risk come from the provider manifest. The attestor retains 
 namespace; Cedar restricts both the session and capability surface to Slack transport
 `workspace-slack`. The gateway's direct-message route remains unchanged.
 
-All eight HTTP grants, timeouts and credential bindings retain their values. The supported
+The `gh.pull-request.diff` grant is three requests, GET and POST, 65536 request bytes and 30 seconds,
+for the diff and the lookup of the guides above it. `gh pr diff` fails under the earlier grant of one GET.
+The other seven HTTP grants and timeouts, and all credential bindings, retain their values. The supported
 host-wide output ceiling is 4 MiB, the largest former per-capability ceiling; individual
 provider projections remain bounded, including the 16 KiB log envelope. Legacy per-capability
 output ceilings and audit/checkpoint configuration keys are removed.
@@ -90,7 +92,7 @@ without the Agent feature degrades to the temporary `:tangerine:` reaction.
 
 Create a fine-grained personal access token scoped to only the repositories this agent may review:
 
-- **Contents: Read-only** — `gh.content.read`
+- **Contents: Read-only** — `gh.content.read`, and the guides that `gh.pull-request.diff` names
 - **Pull requests: Read and write** — pull-request reads and one `COMMENT` review
 - **Actions: Read-only** — workflow names and events for Actions check runs
 - **Commit statuses: Read-only** — legacy statuses returned by `gh.pull-request.status`
@@ -117,13 +119,20 @@ forbid(principal,
                   Dekopon::Action::"gh.pull-request.comment"],
        resource)
 when { context has request }
-unless { context.request.url.path like "/repos/my-org/*" };
+unless { context.request.url.path like "/repos/my-org/*"
+      || (action == Dekopon::Action::"gh.pull-request.diff" && context.request.url.path == "/graphql") };
 ```
 
 `policies.cedar` ships without it because the organization is yours to name. The fence leaves out
 `gh.pull-request.read`, which can page a file list through `/repositories/<id>/pulls/<n>/files`, and
 `gh.actions.logs.read`, whose storage download is not a `/repos/` request; the token's scope
 bounds those two. The check sees what the provider sends, not what GitHub does with it.
+
+`/graphql` is let through for `gh.pull-request.diff` alone, which looks up the guides (`AGENTS.md`, `CLAUDE.md`
+and `REVIEW.md`) above the changed files there. That has a cost: the path doesn't name the repository, so the
+fence no longer keeps this query inside the organization. For it the token's scope is the limit, as it already is
+for `gh.pull-request.read`. The query is the provider's own, fixed and read-only, and it returns only
+the sizes of files with those three names. Without the exception, the broker ends every `gh pr diff` call and its diff is lost.
 
 The example grants PR-local `pr view --json` fields. A query for linked issues, projects,
 commits or check details needs the optional `gh.pull-request.read-linked` capability.
@@ -224,6 +233,9 @@ $ gh pr diff 7 -R owner/repo
 diff --git a/... b/...
 ...
 # A diff over 192 KiB is cut; one line on stderr says so and how to read the rest.
+# stderr also names the guides that cover the change, at its base commit:
+guides: AGENTS.md (1,234 bytes)
+guides: read them before judging the change, and follow their links that fit, with gh repo read-file PATH -R owner/repo --ref 9d1c...
 
 $ gh pr checks 7 -R owner/repo --json name,bucket,workflow
 [{"bucket":"pass","name":"ci / validate","workflow":"Validate"}]
@@ -315,9 +327,10 @@ A byte or request refusal fails the whole read without partial output.
 
 ## Batch 1 grant choices
 
-The five pre-Actions capability ids retain their grants. The PR read grant allows two GETs, so text
+Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two GETs, so text
 `pr view --comments` can fetch its single comments page; the agent's normal metadata selection
-still makes one request. Diff name-only, patch and exclusions retain the one-GET grant.
+still makes one request. Diff name-only, patch and exclusions
+share the diff's grant of three requests: the diff, the base commit and one POST that looks up the guides.
 The COMMENT grant still allows one pre-read and one POST, with a 16384-byte request ceiling.
 Optional line-comment arrays fit that grant and require a positive line and validated content path;
 the review body can accompany them. The provider checks the aggregate serialized limit before HTTP.
@@ -335,7 +348,7 @@ external-write, Medium risk, Issues: Write, allowedMethods `[POST]`, allowedHost
 and up to eleven requests (ten lookup pages plus one mutation). PR numbers additionally need
 Pull requests: Read for GraphQL lookup. They use fixed documents and never accept a query or API path.
 They edit/delete issue comments and have no PR-head dependency. The compound edit-or-create id
-has its own grant because its fallback creates a comment. No read capability gains POST.
+has its own grant because its fallback creates a comment. None of the three gives a read capability POST.
 
 ## Actions read grants
 

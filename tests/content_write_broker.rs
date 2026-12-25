@@ -23,6 +23,8 @@ use std::{
 mod fixture;
 #[path = "support/github.rs"]
 mod github;
+#[path = "support/guides.rs"]
+mod guides;
 
 fn component() -> PathBuf {
     dekopon_broker_host::enable_test_component_memoization();
@@ -644,6 +646,71 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
             "{file} {event}: {result:?}"
         );
         assert_eq!(stdout.is_empty(), !allowed);
+        server.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_broker_with_the_reviewer_fence_lets_the_diff_look_up_guides_in_its_organization_only()
+{
+    let (_, fence) = include_str!("../examples/pr-summarizer-linter/README.md")
+        .split_once("```cedar\n")
+        .expect("reviewer fence");
+    let (fence, _) = fence.split_once("```").expect("fence end");
+    let (before, rest) = fence.split_once("action in [").expect("fenced actions");
+    let (_, after) = rest.split_once(']').expect("fenced actions end");
+    let fence = format!("{before}action == Dekopon::Action::\"gh.pull-request.diff\"{after}");
+    let (agent, _) = include_str!("../examples/content-write/policies.cedar")
+        .split_once("@id(\"run-file-write\")")
+        .expect("agent grant");
+    let policy = |organization: &str| {
+        format!(
+            r#"{agent}@id("diff")
+permit(principal == Dekopon::Principal::"content-writer",
+       action == Dekopon::Action::"gh.pull-request.diff",
+       resource == Dekopon::Provider::"gh")
+when {{ context.via == "content-write-gateway" && context.agent == "content-writer" }};
+{}"#,
+            fence.replace("my-org", organization)
+        )
+    };
+    for (organization, allowed) in [("octo", true), ("elsewhere", false)] {
+        let mut steps = vec![];
+        if allowed {
+            steps.push(json!({"request":{"method":"GET","path":"/repos/octo/hello/pulls/7","headers":{"accept":"application/vnd.github.diff"}},
+                "response":{"status":200,"headers":{},"body":{"text":"diff --git a/x b/x\nnew file mode 100644\n"}}}));
+            steps.extend(guides::lookup(&[""], &[("AGENTS.md", 40)]));
+        }
+        let server = github::GitHub::start(steps).await;
+        let broker = broker_for(
+            &component(),
+            &server.base,
+            "gh.pull-request.diff",
+            &["GET", "POST"],
+            (EffectKind::ReadOnly, RiskLevel::Low),
+            3,
+            &policy(organization),
+        )
+        .await;
+        let (result, stdout) = invoke_for(
+            &broker,
+            "content-writer",
+            "content-writer",
+            "gh.pull-request.diff",
+            json!({"owner":"octo","repo":"hello","number":7}),
+        )
+        .await;
+        assert_eq!(
+            result.outcome == InvocationOutcome::Succeeded,
+            allowed,
+            "{organization}: {result:?}"
+        );
+        if allowed {
+            let output: Value = serde_json::from_slice(&stdout).expect("JSON");
+            assert_eq!(output["guides"], json!([{"path":"AGENTS.md","bytes":40}]));
+        } else {
+            assert!(stdout.is_empty());
+        }
         server.finish().await;
     }
 }

@@ -6,6 +6,7 @@ use dekopon_provider_sdk::provider::{HttpError, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::guides::Guides;
 use crate::{
     ACCEPT_DIFF, ACCEPT_JSON, MAX_DESCRIPTION_OUT_BYTES, MAX_DIFF_OUT_BYTES, MAX_LIST_ITEMS,
     MAX_PR_BODY_OUT_BYTES, MAX_TITLE_OUT_BYTES, RawUser, bounded_optional, decode, has_next_link,
@@ -550,12 +551,16 @@ pub(crate) fn list(
 #[serde(untagged, rename_all_fields = "camelCase")]
 pub(crate) enum DiffOutput {
     Whole {
+        #[serde(flatten)]
+        guides: Guides,
         diff: String,
         diff_truncated: bool,
         number: u32,
     },
     Cut {
         notice: String,
+        #[serde(flatten)]
+        guides: Guides,
         number: u32,
         diff_truncated: bool,
         diff_bytes: usize,
@@ -572,7 +577,7 @@ pub(crate) fn read_command(path: &str, owner: &str, repo: &str, sha: &str) -> St
     format!("gh repo read-file {path} -R {owner}/{repo} --ref {sha}")
 }
 
-fn grouped(value: usize) -> String {
+pub(crate) fn grouped(value: impl std::fmt::Display) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -716,15 +721,16 @@ pub(crate) fn execute_diff(
             .map_err(|error| unwritten(error.to_string()));
     }
     let (diff, note) = match output {
-        DiffOutput::Whole { diff, .. } => (diff, String::new()),
+        DiffOutput::Whole { diff, guides, .. } => (diff, guides.text()),
         DiffOutput::Cut {
             diff,
+            guides,
             files,
             diff_bytes,
             ..
         } => {
             let note = diff_note(&input, &files, diff.len(), diff_bytes);
-            (diff, note)
+            (diff, note + &guides.text())
         }
     };
     if !note.is_empty() {
@@ -764,7 +770,7 @@ fn diff_output(
     };
     let response = send(crate::github_request(
         dekopon_provider_sdk::provider::method::GET,
-        uri,
+        uri.clone(),
         accept,
     )?)
     .map_err(|error| crate::http_failed(error.code))?;
@@ -782,12 +788,22 @@ fn diff_output(
     }
     let text = core::str::from_utf8(&response.body).map_err(|_| invalid_response())?;
     let sections = crate::diff::sections(text, input.name_only, &patterns)?;
+    let guides = crate::guides::find(
+        sections
+            .iter()
+            .filter_map(|section| section.path.as_deref()),
+        input,
+        uri,
+        base,
+        send,
+    );
     let diff_bytes = sections
         .iter()
         .map(|section| section.text.len())
         .sum::<usize>();
     if diff_bytes <= MAX_DIFF_OUT_BYTES {
         return Ok(DiffOutput::Whole {
+            guides,
             diff: sections.into_iter().map(|section| section.text).collect(),
             diff_truncated: false,
             number: input.number,
@@ -803,6 +819,7 @@ fn diff_output(
             cut.diff.len(),
             diff_bytes,
         ),
+        guides,
         number: input.number,
         diff_truncated: true,
         diff_bytes,
@@ -1082,7 +1099,7 @@ mod tests {
 
     use crate::invoke_with;
     use crate::testutil::{
-        accept_of, capability, json_response, response_with_headers, scripted, step,
+        accept_of, capability, guide_answer, json_response, response_with_headers, scripted, step,
     };
 
     pub(crate) fn pull_body(number: u32, state: &str, draft: bool, merged: bool) -> Value {
@@ -1429,25 +1446,35 @@ mod tests {
 
     #[test]
     fn diff_requests_the_diff_media_type() {
+        let mut script = scripted(vec![step(
+            |request| {
+                assert_eq!(accept_of(request), b"application/vnd.github.diff");
+                assert_eq!(
+                    request.uri,
+                    "https://api.github.com/repos/octo/hello/pulls/7"
+                );
+            },
+            Ok(dekopon_provider_sdk::provider::Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"diff --git a/x b/x\n".to_vec(),
+            }),
+        )]);
+        let mut calls = 0;
         let output = invoke_with(
             &capability("gh.pull-request.diff"),
             json!({"owner": "octo", "repo": "hello", "number": 7}),
-            scripted(vec![step(
-                |request| {
-                    assert_eq!(accept_of(request), b"application/vnd.github.diff");
-                    assert_eq!(
-                        request.uri,
-                        "https://api.github.com/repos/octo/hello/pulls/7"
-                    );
-                },
-                Ok(dekopon_provider_sdk::provider::Response {
-                    status: 200,
-                    headers: Vec::new(),
-                    body: b"diff --git a/x b/x\n".to_vec(),
-                }),
-            )]),
+            |request| {
+                calls += 1;
+                if calls == 1 {
+                    script(request)
+                } else {
+                    guide_answer(&request, &"b".repeat(40), &[])
+                }
+            },
         )
         .expect("diff succeeds");
+        assert_eq!(calls, 3);
 
         assert_eq!(output["diff"], "diff --git a/x b/x\n");
         assert_eq!(output["diffTruncated"], false);
@@ -1969,7 +1996,7 @@ mod tests {
         } else {
             b"application/vnd.github.diff"
         };
-        let mut send = counted_script(
+        let mut script = counted_script(
             vec![step(
                 move |request| {
                     assert_eq!(request.method, "GET");
@@ -1993,10 +2020,18 @@ mod tests {
             )],
             std::rc::Rc::clone(&calls),
         );
+        let mut lookups = 0;
+        let mut send = |request: crate::Request| {
+            if calls.get() == 0 {
+                return script(request);
+            }
+            lookups += 1;
+            guide_answer(&request, &"b".repeat(40), &[])
+        };
         let mut bytes = Vec::new();
         super::execute_diff(input, &crate::GITHUB_API, &mut send, &mut bytes)
             .expect("diff succeeds");
-        assert_eq!(calls.get(), 1);
+        assert_eq!((calls.get(), lookups), (1, 2));
         let value = serde_json::from_slice(&bytes).expect("one JSON object");
         (value, bytes)
     }

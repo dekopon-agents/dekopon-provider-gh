@@ -56,7 +56,7 @@ ten-request bound. A search-backed PR list uses the search result's issue-shaped
 GitHub does not include head/base refs in that response, so those selected fields are null.
 `pr view --comments` and `issue view --comments` render the existing bounded comments page in text.
 `pr diff --patch` selects the patch Accept header; `--name-only` extracts names from the same
-single diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
+diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
 file sections, matching a full path or basename. The typed command prints the diff as text, byte for
 byte what GitHub sent when nothing is excluded or cut, and `--name-only` one path a line. When the diff
 was cut it still exits 0, and one line on stderr says so and how to read the rest. A direct call of
@@ -67,7 +67,34 @@ in part. The JSON result then starts with `notice`, fixed text with the counts o
 left out and the read commands for each missing file, followed by `diffBytes` and `files`, every
 section in order as `{path, bytes, shown}` with `shown` one of `whole`, `cut` or `omitted`. `path` is
 the file's path with Git's quoting decoded (the new path of a rename, the old one of a deletion), or
-null where a section names none. The notice never holds a file path. An uncut diff's JSON is `number`, `diff` and `diffTruncated: false` alone.
+null where a section names none. The notice never holds a file path. An uncut diff's JSON is `number`, `diff` and `diffTruncated: false` alone,
+unless the guide lookup below adds its fields.
+
+`pr diff` also names the guides that cover the change: each `AGENTS.md`, `CLAUDE.md` and `REVIEW.md` in the root
+or in a folder above a changed file, with its size, at the pull request's base commit, so a change can't rewrite
+the rules it is reviewed by. The typed command writes them to stderr, one line each, and stdout stays the diff alone:
+
+```
+guides: AGENTS.md (1,234 bytes)
+guides: app/CLAUDE.md (56 bytes)
+guides: read them before judging the change, and follow their links that fit, with gh repo read-file PATH -R OWNER/REPO --ref BASE
+```
+
+A direct call has them in `guides`, as `{path, bytes}`, and the other lines in `guidesNotice`, both ahead of `diff`.
+Files that `--exclude` drops don't count, and files a cut leaves out do. A nine-byte guide with a longer one beside
+it is taken for a link to it and left out. At most 80 folders are checked, those nearest the root first, and fewer
+when long names would pass the request limit; then a line says `guides: only the 80 folders nearest the root were
+checked`. When GitHub refuses the lookup or it fails on the way, the diff still comes at status 0, with a line such as
+`guides: lookup failed, 403`. When there is nothing to name and no folder was cut off, nothing is added.
+
+The lookup is a GET of the pull request and one fixed read-only GraphQL query, so **`gh.pull-request.diff` needs a
+wider grant than one GET: `allowedMethods: [GET, POST]`, `maxRequests: 3`, `maxRequestBytes: 65536`.** Under the
+old grant every `gh pr diff` that changes a file fails, because the broker ends the whole call when a request breaks
+the grant, and the diff is lost with it. The credential binding needs POST too. `timeoutMs` covers all three requests
+together, and a lookup that hangs past it loses the diff as well, so allow 30000. The capability stays read-only.
+A path fence has to let `/graphql` through for it, and can't see which repository the query names: there
+the token's scope is the limit ([example](examples/pr-summarizer-linter/README.md#2-create-the-github-token)).
+
 `--allow-escape-sequences` on `pr diff` and `repo read-file` is a documented no-op:
 base output already preserves ESC, so output bytes are identical with or without the flag.
 `pr merge --body` (or `--body-file -`) and `--subject` set the merge commit message/title.
@@ -301,7 +328,8 @@ to the fixed GraphQL endpoint for its head lookup and pinned approval. The bound
 user signs the review. Comment and request changes each use one REST GET and one REST POST.
 
 Grant request counts for the operations actually used: PR read permits up to 33 provider requests
-(metadata, 30 file pages, reviews and comments), while issue read permits two, diff/content one,
+(metadata, 30 file pages, reviews and comments), while issue read permits two, diff three (the diff, the
+base commit and the guide lookup), content one,
 and lists/search/checks ten each. The broker's default 32-call ceiling can refuse the final
 combined PR-read expansion; this existing behavior is unchanged. Examples are deployment choices,
 not capability bounds. Hosts remain the existing GitHub authority or the owner-set baseUrl.
@@ -342,7 +370,8 @@ capabilities you enable (Read unless marked Write):
 | `gh.content.read`, `gh.branch.read`, `gh.commit.read` | Contents: Read |
 | `gh.content.write`, `gh.branch.create`, `gh.commit.create` | Contents: Write |
 | `gh.pull-request.create` | Pull requests: Write |
-| `gh.pull-request.list`, `.read`, `.diff` | Pull requests: Read |
+| `gh.pull-request.list`, `.read` | Pull requests: Read |
+| `gh.pull-request.diff` | Pull requests: Read; Contents: Read to name the guides |
 | `gh.pull-request.status` | Pull requests: Read; Actions: Read; Commit statuses: Read; Checks: Read (GitHub Apps only; fine-grained PATs have none, classic PATs use `repo`) |
 | `gh.pull-request.approve`, `.comment`, `.request-changes` | Pull requests: Write |
 | `gh.pull-request.merge` | Pull requests: Write; Contents: Write |

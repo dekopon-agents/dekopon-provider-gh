@@ -71,6 +71,15 @@ pub(crate) fn request<V: Serialize>(
     crate::decode(&post(document, request, send)?.body)
 }
 
+pub(crate) fn api_base(base: &Base) -> Result<Base, ProviderError> {
+    match base.as_str().strip_suffix("/api/v3") {
+        Some(prefix) => {
+            Base::parse(&format!("{prefix}/api")).map_err(|_| crate::invalid_response())
+        }
+        None => Ok(base.clone()),
+    }
+}
+
 pub(crate) fn post(
     document: &str,
     request: Request,

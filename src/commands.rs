@@ -64,6 +64,7 @@ Open pull requests and their reviews:
 reviewRequests is who has been asked; a null requestedReviewer is a team this credential can't see. Reviews by a User are the human ones. reviewDecision is whether the branch's rules still require an approval.");
 
 const DIFF_HELP: &str = r"Prints the diff as text. A diff over 192 KiB is cut at a file boundary (a first file alone over that is shown in part), and stderr says what is missing and how to read it.
+When the repository has an AGENTS.md, CLAUDE.md or REVIEW.md in its root or in a folder above a changed file, stderr names each one with its size at the base commit and the command to read it: read them before judging the change. The lookup makes it three requests; if it fails, the diff still prints and stderr says why.
 Examples:
   gh pr diff 12 -R o/r | head -n 200
   gh pr diff 12 -R o/r | rg '^\+.*TODO'
@@ -2360,6 +2361,9 @@ mod tests {
             &crate::GITHUB_API,
             &mut |request| {
                 calls += 1;
+                if calls > 1 {
+                    return crate::testutil::guide_answer(&request, &sha, &[]);
+                }
                 assert_eq!(
                     request.uri,
                     "https://api.github.com/repos/octo/hello/pulls/7"
@@ -2381,7 +2385,7 @@ mod tests {
             .as_str()
             .expect("notice")
             .to_owned();
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 3);
         for (template, concrete, expected) in [
             (
                 crate::pulls::view_command(7, "octo", "hello"),

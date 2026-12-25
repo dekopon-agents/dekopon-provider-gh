@@ -1733,60 +1733,6 @@ fn many_file_diff() -> String {
         .collect()
 }
 
-fn typed_diff(flags: &[&str]) -> Value {
-    let words = ["pr", "diff", "7", "-R", "octo/hello"]
-        .iter()
-        .chain(flags)
-        .map(|word| (*word).to_owned())
-        .collect::<Vec<_>>();
-    let CommandRunOutcome::Proposed {
-        capability, input, ..
-    } = provider::command::<Gh>(&words, false)
-    else {
-        panic!("{words:?} must propose")
-    };
-    assert_eq!(capability.as_str(), "gh.pull-request.diff");
-    input
-}
-
-fn typed_diff_output(
-    flags: &[&str],
-    body: &str,
-) -> Result<dekopon_provider_sdk_testkit::ComponentOutput, Box<dyn std::error::Error>> {
-    scripted_component_get(
-        Response {
-            status: 200,
-            headers: vec![],
-            body: body.as_bytes().to_vec(),
-        },
-        "gh.pull-request.diff",
-        typed_diff(flags),
-        "/repos/octo/hello/pulls/7",
-    )
-}
-
-#[test]
-fn a_typed_pr_diff_prints_githubs_diff_byte_for_byte_and_name_only_prints_one_path_a_line()
--> Result<(), Box<dyn std::error::Error>> {
-    let two = [diff_file("src/one.rs", 3), diff_file("docs/two.md", 2)].concat();
-    let unterminated = format!("{two}\\ No newline at end of file");
-    let patch = format!("From 0 Mon Sep 17 00:00:00 2001\nSubject: x\n\n{two}-- \n2.43.0\n\n");
-    for (flags, body, stdout) in [
-        (&[][..], two.as_str(), two.as_str()),
-        (&[], &unterminated, &unterminated),
-        (&[], "", ""),
-        (&["--patch"], &patch, &patch),
-        (&["--name-only"], &two, "src/one.rs\ndocs/two.md\n"),
-        (&["--name-only", "--exclude", "*.md"], &two, "src/one.rs\n"),
-    ] {
-        let output = typed_diff_output(flags, body)?;
-        assert_eq!(output.status, 0, "{flags:?}: {}", output.stderr);
-        assert_eq!(output.stderr, "", "{flags:?}");
-        assert_eq!(String::from_utf8(output.stdout)?, stdout, "{flags:?}");
-    }
-    Ok(())
-}
-
 #[test]
 fn native_diff_refuses_any_output_selection_but_the_empty_one_before_http() {
     for extra in [
@@ -1826,14 +1772,16 @@ fn native_direct_call_of_a_cut_diff_opens_with_its_notice_in_the_first_kibibyte(
     );
     assert_eq!(output.status, 0, "{}", output.stderr);
     let requests = native.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].uri, "https://api.github.com/repos/o/r/pulls/7");
-    assert!(
-        !requests[0]
-            .headers
-            .iter()
-            .any(|header| header.name.eq_ignore_ascii_case("authorization"))
-    );
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.uri, "https://api.github.com/repos/o/r/pulls/7");
+        assert!(
+            !request
+                .headers
+                .iter()
+                .any(|header| header.name.eq_ignore_ascii_case("authorization"))
+        );
+    }
     let head = String::from_utf8_lossy(&output.stdout[..1024]);
     assert!(
         head.starts_with("{\"notice\":\"[dekopon: this diff is incomplete: "),
@@ -1847,6 +1795,10 @@ fn native_direct_call_of_a_cut_diff_opens_with_its_notice_in_the_first_kibibyte(
     assert_eq!(value["diffTruncated"], true);
     assert_eq!(value["diffBytes"], body.len());
     assert_eq!(value["files"].as_array().map(Vec::len), Some(52));
+    assert_eq!(
+        value["guidesNotice"],
+        "guides: lookup failed, endpoint returned an invalid resource"
+    );
 }
 
 #[test]

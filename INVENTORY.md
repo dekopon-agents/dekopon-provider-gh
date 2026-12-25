@@ -29,7 +29,7 @@ Built flags are declared in the visible clap grammar rather than hidden syntax/r
 | `pr list` | base, head, label, assignee, search, draft, app, state all |
 | `issue list` | assignee, label, author, mention, milestone, app, search, type, state all |
 | `pr view`, `issue view` | comments in text, using the existing comments page |
-| `pr diff` | patch, name-only from the same diff GET, exclude, allow-escape-sequences (no-op) |
+| `pr diff` | patch, name-only from the same diff GET, exclude, allow-escape-sequences (no-op); names the guides above the changed files on stderr |
 | `pr merge` | body, body-file `-`, subject |
 | `pr review` | owner fold-in match-head-commit on all three events |
 | `repo list` | source, fork, language, topic, visibility, archived, no-archived, private, public; same public endpoint |
