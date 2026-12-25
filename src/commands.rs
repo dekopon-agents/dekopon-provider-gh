@@ -800,7 +800,10 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
                 .arg(json_arg())
-                .after_help("--json reviewRequests leaves out a team this credential can't see, as the real gh does.")
+                .after_help(format!(
+                    "{}\n--json reviewRequests leaves out a team this credential can't see, as the real gh does.",
+                    crate::pr_view::linked_help()
+                ))
         },
     },
     Leaf {

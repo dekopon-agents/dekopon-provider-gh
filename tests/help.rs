@@ -539,6 +539,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         (
             &["pr", "view", "--help"],
             &[
+                "These --json fields need gh.pull-request.read-linked, and one of them makes the whole read need it:\n  statusCheckRollup (or use gh pr checks NUMBER -R OWNER/REPO), commits, closingIssuesReferences, projectCards, projectItems\n",
                 "--json reviewRequests leaves out a team this credential can't see, as the real gh does.",
             ],
         ),

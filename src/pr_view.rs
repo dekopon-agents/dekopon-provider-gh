@@ -2,17 +2,33 @@ use crate::{HttpError, ProviderError, Request, Response, graphql, invalid_respon
 use dekopon_provider_sdk::provider::endpoint::Base;
 use serde_json::{Value, json};
 
+const LINKED_FIELDS: [(&str, Option<&str>); 5] = [
+    (
+        "statusCheckRollup",
+        Some("gh pr checks NUMBER -R OWNER/REPO"),
+    ),
+    ("commits", None),
+    ("closingIssuesReferences", None),
+    ("projectCards", None),
+    ("projectItems", None),
+];
+
 pub(crate) fn needs_linked(fields: &str) -> bool {
-    fields.split(',').any(|field| {
-        matches!(
-            field,
-            "commits"
-                | "closingIssuesReferences"
-                | "projectCards"
-                | "projectItems"
-                | "statusCheckRollup"
-        )
-    })
+    fields
+        .split(',')
+        .any(|field| LINKED_FIELDS.iter().any(|(linked, _)| field == *linked))
+}
+
+pub(crate) fn linked_help() -> String {
+    let fields = LINKED_FIELDS.map(|(field, instead)| match instead {
+        Some(command) => format!("{field} (or use {command})"),
+        None => field.to_owned(),
+    });
+    format!(
+        "These --json fields need {}, and one of them makes the whole read need it:\n  {}",
+        crate::ids::PR_LINKED,
+        fields.join(", ")
+    )
 }
 
 fn text(value: &Value) -> &str {
