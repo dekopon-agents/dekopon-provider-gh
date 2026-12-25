@@ -1693,24 +1693,96 @@ fn component_checks_http_host_refusal_is_not_a_verdict() -> Result<(), Box<dyn s
     Ok(())
 }
 
-#[test]
-fn native_cli_cut_diff_opens_with_its_notice_in_the_first_kibibyte() {
-    let words = ["pr", "diff", "7", "-R", "o/r"];
+fn diff_file(path: &str, lines: usize) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n{}",
+        format!("+{}\n", "x".repeat(80)).repeat(lines)
+    )
+}
+
+fn many_file_diff() -> String {
+    (0..52)
+        .map(|index| diff_file(&format!("src/f{index}.rs"), 64))
+        .collect()
+}
+
+fn typed_diff(flags: &[&str]) -> Value {
+    let words = ["pr", "diff", "7", "-R", "octo/hello"]
+        .iter()
+        .chain(flags)
+        .map(|word| (*word).to_owned())
+        .collect::<Vec<_>>();
     let CommandRunOutcome::Proposed {
         capability, input, ..
-    } = provider::command::<Gh>(&words.map(str::to_owned), false)
+    } = provider::command::<Gh>(&words, false)
     else {
-        panic!("pr diff proposes")
+        panic!("{words:?} must propose")
     };
     assert_eq!(capability.as_str(), "gh.pull-request.diff");
-    let body = (0..52)
-        .map(|index| {
-            format!(
-                "diff --git a/src/f{index}.rs b/src/f{index}.rs\n{}",
-                format!("+{}\n", "x".repeat(80)).repeat(64)
-            )
-        })
-        .collect::<String>();
+    input
+}
+
+fn typed_diff_output(
+    flags: &[&str],
+    body: &str,
+) -> Result<dekopon_provider_sdk_testkit::ComponentOutput, Box<dyn std::error::Error>> {
+    scripted_component_get(
+        Response {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        },
+        "gh.pull-request.diff",
+        typed_diff(flags),
+        "/repos/octo/hello/pulls/7",
+    )
+}
+
+#[test]
+fn a_typed_pr_diff_prints_githubs_diff_byte_for_byte_and_name_only_prints_one_path_a_line()
+-> Result<(), Box<dyn std::error::Error>> {
+    let two = [diff_file("src/one.rs", 3), diff_file("docs/two.md", 2)].concat();
+    let unterminated = format!("{two}\\ No newline at end of file");
+    let patch = format!("From 0 Mon Sep 17 00:00:00 2001\nSubject: x\n\n{two}-- \n2.43.0\n\n");
+    for (flags, body, stdout) in [
+        (&[][..], two.as_str(), two.as_str()),
+        (&[], &unterminated, &unterminated),
+        (&[], "", ""),
+        (&["--patch"], &patch, &patch),
+        (&["--name-only"], &two, "src/one.rs\ndocs/two.md\n"),
+        (&["--name-only", "--exclude", "*.md"], &two, "src/one.rs\n"),
+    ] {
+        let output = typed_diff_output(flags, body)?;
+        assert_eq!(output.status, 0, "{flags:?}: {}", output.stderr);
+        assert_eq!(output.stderr, "", "{flags:?}");
+        assert_eq!(String::from_utf8(output.stdout)?, stdout, "{flags:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn native_diff_refuses_any_output_selection_but_the_empty_one_before_http() {
+    for extra in [
+        json!({"_cliOutput":"diff"}),
+        json!({"_cliOutput":5}),
+        json!({"_cliOutput":"","_cliKind":"read-file"}),
+        json!({"_cliKind":"read-file"}),
+    ] {
+        let mut input = json!({"owner":"o","repo":"r","number":7});
+        input
+            .as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("fields").clone());
+        let native = Native::<Gh>::new();
+        let output = native.call("gh.pull-request.diff", &input.to_string());
+        assert_eq!(output.status, 2, "{extra}: {}", output.stderr);
+        assert!(native.requests().is_empty(), "{extra}");
+    }
+}
+
+#[test]
+fn native_direct_call_of_a_cut_diff_opens_with_its_notice_in_the_first_kibibyte() {
+    let body = many_file_diff();
     assert!(body.len() > 256 * 1024);
     let native = Native::<Gh>::new().http(HttpScript::new(
         "api.github.com",
@@ -1721,7 +1793,10 @@ fn native_cli_cut_diff_opens_with_its_notice_in_the_first_kibibyte() {
             body: body.clone().into_bytes(),
         },
     ));
-    let output = native.call(capability.as_str(), &input.to_string());
+    let output = native.call(
+        "gh.pull-request.diff",
+        &json!({"owner":"o","repo":"r","number":7}).to_string(),
+    );
     assert_eq!(output.status, 0, "{}", output.stderr);
     let requests = native.requests();
     assert_eq!(requests.len(), 1);

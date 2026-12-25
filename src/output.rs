@@ -51,10 +51,10 @@ pub(crate) fn fields(area: &str, verb: &str) -> Option<String> {
 }
 
 pub(crate) fn selection_limit(id: &str) -> usize {
-    if matches!(id, crate::ids::PR_READ | crate::ids::PR_LINKED) {
-        1024
-    } else {
-        512
+    match id {
+        crate::ids::PR_READ | crate::ids::PR_LINKED => 1024,
+        crate::ids::PR_DIFF => 0,
+        _ => 512,
     }
 }
 
@@ -73,6 +73,7 @@ pub(crate) fn validate_selection(
         return Err(crate::invalid_input());
     };
     let (area, verb) = match (id, kind.and_then(Value::as_str)) {
+        (crate::ids::PR_DIFF, None) if selection.is_empty() => return Ok(()),
         ("gh.workflow.list", None) => ("workflow", "list"),
         ("gh.cache.list", None) => ("cache", "list"),
         ("gh.run.list", None) => ("run", "list"),

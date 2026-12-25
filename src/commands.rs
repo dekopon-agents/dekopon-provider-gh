@@ -63,6 +63,12 @@ Open pull requests and their reviews:
   gh api graphql --paginate -F owner=OWNER -F name=REPO -f query='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){pullRequests(first:50,states:OPEN,after:$endCursor){nodes{number isDraft reviewDecision reviewRequests(first:100){totalCount nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug}}}} reviews(first:100){totalCount nodes{state author{__typename login}}}} pageInfo{hasNextPage endCursor}}}}'
 reviewRequests is who has been asked; a null requestedReviewer is a team this credential can't see. Reviews by a User are the human ones. reviewDecision is whether the branch's rules still require an approval.");
 
+const DIFF_HELP: &str = r"Prints the diff as text. A diff over 192 KiB is cut at a file boundary (a first file alone over that is shown in part), and stderr says what is missing and how to read it.
+Examples:
+  gh pr diff 12 -R o/r | head -n 200
+  gh pr diff 12 -R o/r | rg '^\+.*TODO'
+  gh pr diff 12 -R o/r --name-only | wc -l";
+
 const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:
   \"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.
   \"this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.
@@ -816,7 +822,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 )
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
-                .after_help("Prints JSON with diff and diffTruncated, where the real gh prints the plain diff. A diff over 192 KiB is cut at a file boundary (only a first file alone over 192 KiB is shown in part), and its JSON starts with notice: how many bytes and files were left out and how to read each, then files lists every file as whole, cut or omitted.")
+                .after_help(DIFF_HELP)
         },
     },
     Leaf {
@@ -1121,6 +1127,7 @@ fn dispatch(
                 input.insert("exclude".into(), json!(patterns));
             }
             insert_repo_and_number(&mut input, matches)?;
+            input.insert("_cliOutput".into(), json!(""));
             ids::PR_DIFF
         }
         ("pr", "checks") => {
@@ -2002,7 +2009,7 @@ mod tests {
             (
                 &["pr", "diff", "7", "-R", "o/r"],
                 "gh.pull-request.diff",
-                json!({"owner": "o", "repo": "r", "number": 7}),
+                json!({"owner": "o", "repo": "r", "number": 7, "_cliOutput": ""}),
             ),
             (
                 &["pr", "checks", "7", "-R", "o/r"],

@@ -43,6 +43,16 @@ pub async fn invoke_with_stdin(
     steps: Vec<Value>,
     stdin: Option<Vec<u8>>,
 ) -> (u8, String, Vec<u8>) {
+    invoke_with_stdio(id, input, steps, stdin, None).await
+}
+
+pub async fn invoke_with_stdio(
+    id: &str,
+    input: Value,
+    steps: Vec<Value>,
+    stdin: Option<Vec<u8>>,
+    close_stdout_after: Option<u64>,
+) -> (u8, String, Vec<u8>) {
     let expected = steps.len();
     let server = github::GitHub::start(steps).await;
     let base = server.base.clone();
@@ -93,10 +103,13 @@ pub async fn invoke_with_stdin(
             },
         )
         .expect("authorize");
-    let (writer, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
+    let (writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
     let capture = tokio::task::spawn_blocking(move || {
         let mut output = Vec::new();
-        reader.read_to_end(&mut output).expect("stdout");
+        reader
+            .take(close_stdout_after.unwrap_or(u64::MAX))
+            .read_to_end(&mut output)
+            .expect("stdout");
         output
     });
     let (stdin, feed) = stdin
@@ -135,7 +148,7 @@ pub async fn invoke_with_stdin(
     match result {
         Ok(output) => {
             assert_eq!(output.http_calls.len(), expected);
-            (0, String::new(), stdout)
+            (0, output.stderr, stdout)
         }
         Err(failure) => {
             assert_eq!(failure.http_calls.len(), expected);

@@ -1,9 +1,9 @@
 #[path = "support/component.rs"]
 mod component_harness;
 use base64::Engine as _;
-use component_harness::{invoke_with_stdin, registry};
+use component_harness::{invoke_with_stdin, invoke_with_stdio, registry};
 use dekopon_gh_provider::Gh;
-use dekopon_provider_sdk::{CommandRunOutcome, provider::Response};
+use dekopon_provider_sdk::{CommandRunOutcome, provider, provider::Response};
 use dekopon_provider_sdk_testkit::{Harness, HttpScript};
 use serde_json::{Value, json};
 
@@ -884,6 +884,144 @@ async fn new_comment_arrays_are_closed_and_the_serialized_byte_limit_counts_esca
     assert!(stdout.is_empty());
 }
 
+fn diff_file(path: &str, lines: usize) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n{}",
+        format!("+{}\n", "x".repeat(80)).repeat(lines)
+    )
+}
+
+fn many_file_diff() -> String {
+    (0..52)
+        .map(|index| diff_file(&format!("src/f{index}.rs"), 64))
+        .collect()
+}
+
+async fn typed_diff(
+    flags: &[&str],
+    body: &str,
+    close_stdout_after: Option<u64>,
+) -> (u8, String, String) {
+    let words = ["pr", "diff", "7", "-R", "octo/hello"]
+        .iter()
+        .chain(flags)
+        .map(|word| (*word).to_owned())
+        .collect::<Vec<_>>();
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = provider::command::<Gh>(&words, false)
+    else {
+        panic!("{words:?} must propose")
+    };
+    assert_eq!(capability.as_str(), "gh.pull-request.diff");
+    let accept = if flags.contains(&"--patch") {
+        "application/vnd.github.patch"
+    } else {
+        "application/vnd.github.diff"
+    };
+    let step = json!({
+        "request":{"method":"GET","path":"/repos/octo/hello/pulls/7","query":null,"headers":{"accept":accept},"body":null},
+        "response":{"status":200,"headers":{},"body":{"text":body}},
+    });
+    let (status, stderr, stdout) = invoke_with_stdio(
+        capability.as_str(),
+        input,
+        vec![step],
+        None,
+        close_stdout_after,
+    )
+    .await;
+    (
+        status,
+        stderr,
+        String::from_utf8(stdout).expect("UTF-8 stdout"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_typed_pr_diff_exits_zero_with_one_note_line_on_stderr_and_only_whole_files_on_stdout()
+ {
+    let body = many_file_diff();
+    let (status, stderr, stdout) = typed_diff(&[], &body, None).await;
+    assert_eq!(status, 0, "{stderr}");
+    assert!(body.starts_with(&stdout));
+    assert!(body[stdout.len()..].starts_with("diff --git "));
+    let whole = stdout.matches("diff --git ").count();
+    let grouped = |bytes: usize| format!("{},{:03}", bytes / 1000, bytes % 1000);
+    assert_eq!(
+        stderr,
+        format!(
+            "[dekopon: this diff is incomplete: {whole} of 52 files shown whole ({} of {} bytes). gh pr diff 7 -R octo/hello --name-only lists every file in the same order; the ones after the last file shown are missing. Get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then read each file with gh repo read-file PATH -R octo/hello --ref SHA at each commit. If you can't read them, say in your answer which files you did not read.]\n",
+            grouped(stdout.len()),
+            grouped(body.len()),
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_flag() {
+    let huge = [diff_file("src/huge.rs", 3000), diff_file("src/one.rs", 1)].concat();
+    let names = (0..3000)
+        .map(|index| diff_file(&format!("src/{}/{index}.rs", "d".repeat(80)), 1))
+        .collect::<String>();
+    let many = many_file_diff();
+    for (flags, body, facts) in [
+        (
+            &[][..],
+            &huge,
+            &[
+                "incomplete: 0 of 2 files shown whole (196,608 of ",
+                " bytes); the first file is shown in part. gh pr diff 7 ",
+            ][..],
+        ),
+        (
+            &["--exclude", "src/f0.rs"],
+            &many,
+            &[
+                " of 51 files shown whole (",
+                " --name-only (repeat your --exclude) lists every file in the same order;",
+            ],
+        ),
+        (
+            &["--patch"],
+            &many,
+            &[
+                " --name-only lists every changed file; everything in the patch after the last file shown is missing.",
+            ],
+        ),
+        (
+            &["--name-only"],
+            &names,
+            &[" bytes). gh pr view 7 -R octo/hello --json files lists the changed files. Get "],
+        ),
+    ] {
+        let (status, note, stdout) = typed_diff(flags, body, None).await;
+        assert_eq!(status, 0, "{flags:?}: {note}");
+        for fact in facts {
+            assert!(note.contains(fact), "{flags:?}: {fact} missing from {note}");
+        }
+        assert!(note.ends_with("]\n"), "{flags:?}: {note}");
+        assert_eq!(note.lines().count(), 1, "{flags:?}: {note}");
+        assert!(
+            !stdout.is_empty() && !stdout.contains("[dekopon:"),
+            "{flags:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_closes_early_still_gets_the_note_that_the_diff_was_cut() {
+    let body = many_file_diff();
+    let (status, stderr, stdout) = typed_diff(&[], &body, Some(200)).await;
+    assert_eq!(status, 141, "{stderr}");
+    assert_eq!(stdout, body[..200]);
+    assert!(
+        stderr.starts_with("[dekopon: this diff is incomplete: "),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
 #[test]
 fn diff_globs_match_go_path_rules_and_name_only_uses_the_one_diff_get() {
     let text = "diff --git a/src/a.rs b/src/a.rs\n+one\ndiff --git a/src/nested/a.rs b/src/nested/a.rs\n+two\ndiff --git a/a.rs b/a.rs\n+three\ndiff --git a/b.rs b/b.rs\n+four\ndiff --git a/!.rs b/!.rs\n+five\ndiff --git a/*.rs b/*.rs\n+six\n";
@@ -977,12 +1115,12 @@ async fn write_and_view_flag_proposals_keep_existing_ids_and_separate_comment_ef
                 "--allow-escape-sequences",
             ],
             "gh.pull-request.diff",
-            json!({"patch":true,"exclude":["*.md"],"allowEscapeSequences":true}),
+            json!({"patch":true,"exclude":["*.md"],"allowEscapeSequences":true,"_cliOutput":""}),
         ),
         (
             vec!["pr", "diff", "7", "-R", "o/r", "--name-only"],
             "gh.pull-request.diff",
-            json!({"nameOnly":true}),
+            json!({"nameOnly":true,"_cliOutput":""}),
         ),
         (
             vec![
