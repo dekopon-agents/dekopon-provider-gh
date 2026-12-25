@@ -14,13 +14,14 @@ These commands remain Buildable and retain their base clap behaviour until built
 
 The coordinator classifies upstream `--attach` local file uploads as Backburner
 on `gh issue comment`, `gh issue create`, `gh issue edit`, `gh pr comment`,
-`gh pr create`, and `gh pr edit`. Each refuses with the flag named and reason
-`needs local file access`; it adds no capability or file upload support.
+`gh pr create`, and `gh pr edit`. `gh issue comment` and `gh pr create` refuse with the flag named
+and reason `needs local file access`; the other four aren't available at all and say so. It adds no
+capability or file upload support.
 
 ## Batch 1 Have flags
 
 The base refusal/syntax registry remains authoritative; the appended inventory correction wins
-where that registry is silent. The six local `--attach` refusals above retain their exact reason.
+where that registry is silent. The two local `--attach` refusals above retain their exact reason.
 Built flags are declared in the visible clap grammar rather than hidden syntax/refusal rows.
 
 | Have command | Available additions |

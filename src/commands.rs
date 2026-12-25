@@ -87,6 +87,10 @@ impl CommandFactory for GhArgs {
 }
 impl FromArgMatches for GhArgs {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let (words, given) = crate::unavailable::selected(matches);
+        if let [group @ .., "help"] = words.as_slice() {
+            return help(matches, group, given);
+        }
         let external = crate::unavailable::refusal(matches);
         validate_supported_arguments(matches, external.as_ref())?;
         if external.is_none()
@@ -134,52 +138,33 @@ fn validate_supported_arguments(
             ));
         }
     }
-    match supported_leaf(&selected) {
-        Some(leaf)
-            if leaf
-                .command()
-                .get_arguments()
-                .all(|arg| !arg.is_required_set() || given.contains_id(arg.get_id().as_str())) =>
-        {
-            return Ok(());
-        }
-        None if refusal.is_some() => return Ok(()),
-        Some(_) | None => {}
+    let Some(leaf) = supported_leaf(&selected) else {
+        return Ok(());
+    };
+    if leaf
+        .command()
+        .get_arguments()
+        .all(|arg| !arg.is_required_set() || given.contains_id(arg.get_id().as_str()))
+    {
+        return Ok(());
     }
     let mut grammar = supported_tree(Some(&selected));
     grammar.build();
-    let mut command = &grammar;
-    let mut matches = matches;
-    let mut path = String::from("gh");
-    while let Some((name, child)) = matches.subcommand() {
-        match command.find_subcommand(name) {
-            Some(next) => command = next,
-            None => {
-                return Err(command.clone().bin_name(path).error(
-                    clap::error::ErrorKind::InvalidSubcommand,
-                    format!("unrecognized subcommand '{name}'"),
-                ));
-            }
-        }
-        path.push(' ');
-        path.push_str(name);
-        matches = child;
-    }
+    let command = words.iter().fold(&grammar, |command, name| {
+        command.find_subcommand(name).unwrap_or(command)
+    });
     let missing: Vec<_> = command
         .get_arguments()
-        .filter(|arg| arg.is_required_set() && !matches.contains_id(arg.get_id().as_str()))
+        .filter(|arg| arg.is_required_set() && !given.contains_id(arg.get_id().as_str()))
         .map(ToString::to_string)
         .collect();
-    if !missing.is_empty() {
-        return Err(command.clone().bin_name(path).error(
-            clap::error::ErrorKind::MissingRequiredArgument,
-            format!(
-                "the following required arguments were not provided:\n  {}",
-                missing.join("\n  ")
-            ),
-        ));
-    }
-    Ok(())
+    Err(command.clone().bin_name(format!("gh {selected}")).error(
+        clap::error::ErrorKind::MissingRequiredArgument,
+        format!(
+            "the following required arguments were not provided:\n  {}",
+            missing.join("\n  ")
+        ),
+    ))
 }
 
 pub(crate) fn propose(args: GhArgs, stdin_piped: bool) -> Result<Proposal<crate::Gh>, Usage> {
@@ -209,25 +194,74 @@ fn usage(message: impl Into<String>) -> ProviderError {
 ///
 /// A command word runs in a fresh store under a fuel bound, so there is no process-lifetime
 /// static to construct this into; the bound is what caps the work.
+///
+/// `help` is declared here because clap's own renders a page for a command that isn't available,
+/// where running that command refuses. Turning clap's off reaches every group, so each gets one.
 fn tree() -> Command {
+    let mut root = surface()
+        .disable_help_subcommand(true)
+        .subcommand(help_command());
+    for group in root
+        .get_subcommands_mut()
+        .filter(|command| command.has_subcommands() && !command.is_hide_set())
+    {
+        *group = std::mem::take(group).subcommand(help_command());
+    }
+    root
+}
+
+fn help_command() -> Command {
+    Command::new("help")
+        .about("Print this message or the help of the given subcommand(s)")
+        .disable_help_flag(true)
+        .arg(
+            Arg::new("command")
+                .value_name("COMMAND")
+                .num_args(0..)
+                .allow_hyphen_values(true)
+                .trailing_var_arg(true)
+                .help("Print help for the subcommand(s)"),
+        )
+}
+
+fn surface() -> Command {
     crate::unavailable::register(supported_tree(None), |shell| {
         crate::unavailable::expand(shell, |path| supported_leaf(path).map(Leaf::command))
     })
 }
 
+fn help(matches: &ArgMatches, group: &[&str], given: &ArgMatches) -> Result<GhArgs, clap::Error> {
+    let words: Vec<_> = group
+        .iter()
+        .copied()
+        .chain(
+            given
+                .get_many::<String>("command")
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
+        .collect();
+    let surface = surface();
+    let refusal = crate::unavailable::named(&surface, &words);
+    if refusal.is_some() {
+        return Ok(GhArgs(matches.clone(), refusal));
+    }
+    surface
+        .no_binary_name(true)
+        .try_get_matches_from(std::iter::once("help").chain(words))
+        .map(|matches| GhArgs(matches, None))
+}
+
 pub(crate) struct Leaf {
     pub name: &'static str,
-    pub about: Option<&'static str>,
+    pub about: &'static str,
     pub grammar: fn(Command) -> Command,
 }
 
 impl Leaf {
     fn shell(&self) -> Command {
-        let shell = Command::new(self.name);
-        match self.about {
-            Some(about) => shell.about(about),
-            None => shell,
-        }
+        Command::new(self.name).about(self.about)
     }
 
     fn command(&self) -> Command {
@@ -238,7 +272,7 @@ impl Leaf {
 enum Node {
     Group {
         name: &'static str,
-        about: Option<&'static str>,
+        about: &'static str,
         leaves: &'static [Leaf],
     },
     Leaf(Leaf),
@@ -247,9 +281,7 @@ enum Node {
 const SURFACE: &[Node] = &[
     Node::Leaf(Leaf {
         name: "api",
-        about: Some(
-            "Read a finite REST route or run GraphQL queries and mutations with full credential permissions (not yet limited by operation or repository)",
-        ),
+        about: "Read a finite REST route or run GraphQL queries and mutations with full credential permissions (not yet limited by operation or repository)",
         grammar: |command| {
             command
                 .after_help(API_LIMITS)
@@ -301,42 +333,42 @@ const SURFACE: &[Node] = &[
     }),
     Node::Group {
         name: "auth",
-        about: Some("Inspect the broker-bound GitHub credential"),
+        about: "Inspect the broker-bound GitHub credential",
         leaves: AUTH,
     },
     Node::Group {
         name: "pr",
-        about: Some("Work with pull requests"),
+        about: "Work with pull requests",
         leaves: PULL_REQUESTS,
     },
     Node::Group {
         name: "repo",
-        about: Some("Work with repositories"),
+        about: "Work with repositories",
         leaves: REPOSITORIES,
     },
     Node::Group {
         name: "run",
-        about: Some("Inspect Actions runs and jobs"),
+        about: "Inspect Actions runs and jobs",
         leaves: crate::actions_cli::RUNS,
     },
     Node::Group {
         name: "workflow",
-        about: Some("List, inspect, dispatch and change workflow state"),
+        about: "List, inspect, dispatch and change workflow state",
         leaves: crate::actions_cli::WORKFLOWS,
     },
     Node::Group {
         name: "cache",
-        about: Some("Read and delete bounded Actions caches"),
+        about: "Read and delete bounded Actions caches",
         leaves: crate::actions_cli::CACHES,
     },
     Node::Group {
         name: "issue",
-        about: Some("Work with issues"),
+        about: "Work with issues",
         leaves: ISSUES,
     },
     Node::Group {
         name: "search",
-        about: None,
+        about: "Search one owner or repository for code, commits, issues, pull requests or repositories",
         leaves: SEARCHES,
     },
     Node::Leaf(pure(
@@ -349,7 +381,7 @@ const SURFACE: &[Node] = &[
     )),
     Node::Leaf(Leaf {
         name: "actions",
-        about: Some("Show Actions commands and how to search job logs"),
+        about: "Show Actions commands and how to search job logs",
         grammar: |command| command.after_help(ACTIONS),
     }),
     Node::Leaf(pure(
@@ -396,27 +428,23 @@ fn supported_tree(complete: Option<&str>) -> Command {
             leaves,
         } => {
             let verb = complete.and_then(|path| path.strip_prefix(name)?.strip_prefix(' '));
-            let group =
-                Command::new(*name)
-                    .subcommand_required(true)
-                    .subcommands(leaves.iter().map(|leaf| {
-                        if verb == Some(leaf.name) {
-                            leaf.command()
-                        } else {
-                            leaf.shell()
-                        }
-                    }));
-            match about {
-                Some(about) => group.about(*about),
-                None => group,
-            }
+            Command::new(*name)
+                .about(*about)
+                .subcommand_required(true)
+                .subcommands(leaves.iter().map(|leaf| {
+                    if verb == Some(leaf.name) {
+                        leaf.command()
+                    } else {
+                        leaf.shell()
+                    }
+                }))
         }
     }))
 }
 
 const AUTH: &[Leaf] = &[Leaf {
     name: "status",
-    about: Some("Read quota, token expiration, and scopes"),
+    about: "Read quota, token expiration, and scopes",
     grammar: |command| {
         command.arg(json_arg()).arg(
             Arg::new("active")
@@ -430,7 +458,7 @@ const AUTH: &[Leaf] = &[Leaf {
 const REPOSITORIES: &[Leaf] = &[
     Leaf {
         name: "create-branch",
-        about: Some("Create a branch at a commit in one POST"),
+        about: "Create a branch at a commit in one POST",
         grammar: |command| {
             command
                 .arg(Arg::new("name").required(true).value_name("NAME"))
@@ -447,7 +475,7 @@ const REPOSITORIES: &[Leaf] = &[
     },
     Leaf {
         name: "commit",
-        about: Some("Commit files from JSON stdin in five requests"),
+        about: "Commit files from JSON stdin in five requests",
         grammar: |command| {
             command
                 .arg(repo_arg(true))
@@ -470,7 +498,7 @@ const REPOSITORIES: &[Leaf] = &[
     },
     Leaf {
         name: "write-file",
-        about: Some("Provider extension: create or SHA-pinned update of one file"),
+        about: "Provider extension: create or SHA-pinned update of one file",
         grammar: |command| {
             command
                 .arg(Arg::new("path").required(true).value_name("PATH"))
@@ -504,7 +532,7 @@ const REPOSITORIES: &[Leaf] = &[
     },
     Leaf {
         name: "read-file",
-        about: None,
+        about: "Print one file at a branch, tag or commit; no clone needed",
         grammar: |command| {
             command
                 .arg(Arg::new("path").required(true).value_name("PATH"))
@@ -525,7 +553,7 @@ const REPOSITORIES: &[Leaf] = &[
     },
     Leaf {
         name: "read-dir",
-        about: None,
+        about: "List one directory at a branch, tag or commit; no clone needed",
         grammar: |command| {
             command
                 .arg(Arg::new("path").value_name("PATH"))
@@ -537,7 +565,7 @@ const REPOSITORIES: &[Leaf] = &[
     },
     Leaf {
         name: "list",
-        about: Some("List repositories for a named owner"),
+        about: "List repositories for a named owner",
         grammar: |command| {
             command
                 .arg(Arg::new("owner").required(true).value_name("OWNER"))
@@ -548,7 +576,7 @@ const REPOSITORIES: &[Leaf] = &[
     },
     Leaf {
         name: "view",
-        about: Some("Read repository metadata: default branch, visibility, flags"),
+        about: "Read repository metadata: default branch, visibility, flags",
         grammar: |command| {
             command
                 .arg(Arg::new("slug").value_name("OWNER/REPO").required(true))
@@ -584,7 +612,7 @@ fn pure_text(name: &str) -> Option<&'static str> {
 const fn pure(name: &'static str, about: &'static str) -> Leaf {
     Leaf {
         name,
-        about: Some(about),
+        about,
         grammar: |command| command,
     }
 }
@@ -596,27 +624,27 @@ GitHub allows 10 code searches per minute for the whole account.";
 const SEARCHES: &[Leaf] = &[
     Leaf {
         name: "prs",
-        about: None,
+        about: "Search pull requests",
         grammar: |command| search(command, "prs"),
     },
     Leaf {
         name: "issues",
-        about: None,
+        about: "Search issues",
         grammar: |command| search(command, "issues"),
     },
     Leaf {
         name: "repos",
-        about: None,
+        about: "Search one owner's repositories",
         grammar: |command| search(command, "repos"),
     },
     Leaf {
         name: "code",
-        about: None,
+        about: "Search code on default branches",
         grammar: |command| search(command, "code"),
     },
     Leaf {
         name: "commits",
-        about: None,
+        about: "Search commits by words or author",
         grammar: |command| search(command, "commits"),
     },
 ];
@@ -689,7 +717,7 @@ fn search(command: Command, verb: &str) -> Command {
 const PULL_REQUESTS: &[Leaf] = &[
     Leaf {
         name: "create",
-        about: Some("Open a same-repository pull request in one POST"),
+        about: "Open a same-repository pull request in one POST",
         grammar: |command| {
             command
                 .arg(repo_arg(false))
@@ -729,7 +757,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "list",
-        about: Some("List pull requests"),
+        about: "List pull requests",
         grammar: |command| {
             command
                 .arg(repo_arg(true))
@@ -756,7 +784,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "view",
-        about: Some("Read one pull request's metadata, state, and head/base"),
+        about: "Read one pull request's metadata, state, and head/base",
         grammar: |command| {
             command
                 .arg(
@@ -777,7 +805,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "diff",
-        about: Some("Read one pull request's unified diff, cut at 192 KiB with a notice"),
+        about: "Read one pull request's unified diff, cut at 192 KiB with a notice",
         grammar: |command| {
             command
                 .arg(
@@ -821,7 +849,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "checks",
-        about: Some("Read real check runs and statuses at the pull's head"),
+        about: "Read real check runs and statuses at the pull's head",
         grammar: |command| {
             command
                 .arg(number_arg("Pull-request number"))
@@ -837,7 +865,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "review",
-        about: Some("Submit a review pinned to the verified head SHA"),
+        about: "Submit a review pinned to the verified head SHA",
         grammar: |command| {
             command
                 .arg(number_arg("Pull-request number"))
@@ -859,7 +887,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "merge",
-        about: Some("Merge one pull request, pinned to the verified head SHA"),
+        about: "Merge one pull request, pinned to the verified head SHA",
         grammar: |command| {
             command
                 .arg(number_arg("Pull-request number"))
@@ -882,7 +910,7 @@ const PULL_REQUESTS: &[Leaf] = &[
 const ISSUES: &[Leaf] = &[
     Leaf {
         name: "view",
-        about: Some("Read one issue with a bounded body"),
+        about: "Read one issue with a bounded body",
         grammar: |command| {
             command
                 .arg(
@@ -902,7 +930,7 @@ const ISSUES: &[Leaf] = &[
     },
     Leaf {
         name: "list",
-        about: Some("List issues, excluding pull requests"),
+        about: "List issues, excluding pull requests",
         grammar: |command| {
             command
                 .arg(repo_arg(true))
@@ -921,7 +949,7 @@ const ISSUES: &[Leaf] = &[
     },
     Leaf {
         name: "comment",
-        about: Some("Post one comment on an issue or pull request"),
+        about: "Post one comment on an issue or pull request",
         grammar: |command| {
             command
                 .arg(number_arg("Issue or pull-request number"))

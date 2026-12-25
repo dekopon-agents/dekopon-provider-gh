@@ -1,9 +1,10 @@
-use clap::builder::{Resettable, TypedValueParser};
+use clap::builder::TypedValueParser;
 use clap::{Arg, ArgMatches, Command};
 use dekopon_provider_sdk::provider::Usage;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
+    Absent,
     Command,
     Flag,
     Unlisted,
@@ -28,7 +29,6 @@ pub(crate) enum Parsing {
     Flags,
     PassThrough,
     NoPositionals,
-    Group,
 }
 
 pub(crate) struct Entry {
@@ -64,6 +64,7 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
     include_str!("unavailable.tsv").lines().map(|line| {
         let mut fields = line.split('\t');
         let kind = match fields.next().expect("entry kind") {
+            "absent" => Kind::Absent,
             "command" => Kind::Command,
             "flag" => Kind::Flag,
             "unlisted" => Kind::Unlisted,
@@ -84,11 +85,11 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
             "W8" => "needs a local filesystem",
             "W8-upload" => "needs local file access",
             "W10" => "needs redirects to rotating storage hosts",
-            "W11" => "needs an OCI registry token exchange",
             "W12" => "needs local executable support",
             "W13" => "needs a local configuration store",
             "W14" => "needs a host-shell completion hook",
             "B1" => "not built",
+            "R1" => "For versions, read CHANGELOG.md with gh repo read-file.",
             "X1" | "X2" | "X3" | "X4" | "X5" | "X6" | "X7" => "by policy",
             _ => unreachable!("closed inventory reasons"),
         };
@@ -97,7 +98,6 @@ pub(crate) fn entries() -> impl Iterator<Item = Entry> {
             None | Some("") => Parsing::Flags,
             Some("pass-through") => Parsing::PassThrough,
             Some("no-positionals") => Parsing::NoPositionals,
-            Some("group") => Parsing::Group,
             Some(_) => unreachable!("closed registry parsing modes"),
         };
         Entry {
@@ -125,7 +125,6 @@ fn groups() -> Groups {
 fn absent(name: &'static str) -> Command {
     Command::new(name)
         .hide(true)
-        .subcommand_required(true)
         .disable_help_flag(true)
         .disable_help_subcommand(true)
 }
@@ -204,7 +203,7 @@ fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
     for entry in entries {
         let path = entry.command;
         match entry.kind {
-            Kind::Syntax => {}
+            Kind::Absent | Kind::Syntax => {}
             Kind::Command => help.push_str(&format!("  gh {path} ({})\n", entry.reason)),
             Kind::Flag | Kind::Unlisted => {
                 for flag in entry.flags() {
@@ -238,12 +237,15 @@ fn complete(mut command: Command, entries: &[Entry], existing: bool) -> Command 
         command = command.aliases(entry.aliases.split_whitespace());
         match entry.parsing {
             Parsing::Flags => {}
-            Parsing::PassThrough | Parsing::NoPositionals | Parsing::Group => {
-                parsing = &entry.parsing;
-            }
+            Parsing::PassThrough | Parsing::NoPositionals => parsing = &entry.parsing,
         }
-        if matches!(entry.kind, Kind::Unlisted) {
-            continue;
+        match entry.kind {
+            Kind::Unlisted => continue,
+            Kind::Absent => {
+                parsing = &Parsing::PassThrough;
+                command = command.override_help(format!("{}\n", message(entry, "")));
+            }
+            Kind::Command | Kind::Flag | Kind::UnscopedSearch | Kind::Syntax => {}
         }
         for flag in entry.flags() {
             if command.get_arguments().any(|arg| arg.get_id() == flag.name) {
@@ -286,18 +288,15 @@ fn complete(mut command: Command, entries: &[Entry], existing: bool) -> Command 
         }));
     }
     match parsing {
-        Parsing::Flags => command
-            .subcommand_required(false)
-            .arg(Arg::new("arguments").hide(true).num_args(0..)),
-        Parsing::PassThrough => command.subcommand_required(false).arg(
+        Parsing::Flags => command.arg(Arg::new("arguments").hide(true).num_args(0..)),
+        Parsing::PassThrough => command.arg(
             Arg::new("arguments")
                 .hide(true)
                 .num_args(0..)
                 .allow_hyphen_values(true)
                 .trailing_var_arg(true),
         ),
-        Parsing::NoPositionals => command.subcommand_required(false),
-        Parsing::Group => command,
+        Parsing::NoPositionals => command,
     }
 }
 
@@ -308,17 +307,16 @@ fn path_of(command: &Command) -> String {
     name.strip_prefix("gh ").unwrap_or(name).to_owned()
 }
 
-fn expand_group(group: Command) -> Command {
-    let path = path_of(&group);
-    let help = exclusion_help(
-        entries().filter(|entry| entry.command == path || below(entry.command, &path)),
-    );
-    let built = group.get_display_name().is_some();
-    let group = group.after_help(help);
-    if built {
-        group
+fn absent_names(group: &Command) -> String {
+    let names: Vec<_> = group
+        .get_subcommands()
+        .filter(|command| command.is_hide_set())
+        .map(Command::get_name)
+        .collect();
+    if names.is_empty() {
+        String::new()
     } else {
-        group.bin_name(Resettable::Reset)
+        format!("Not available here: {}.", names.join(", "))
     }
 }
 
@@ -370,13 +368,13 @@ pub(crate) fn expand(shell: Command, supported: fn(&str) -> Option<Command>) -> 
 fn defer(parent: &mut Command, prefix: &str, expand: fn(Command) -> Command) {
     for command in parent.get_subcommands_mut() {
         let path = format!("{prefix} {}", command.get_name());
-        let expand = if command.has_subcommands() {
+        *command = if command.has_subcommands() {
             defer(command, &path, expand);
-            expand_group
+            let names = absent_names(command);
+            std::mem::take(command).after_help(names)
         } else {
-            expand
+            std::mem::take(command).bin_name(path).defer(expand)
         };
-        *command = std::mem::take(command).bin_name(path).defer(expand);
     }
 }
 
@@ -394,23 +392,38 @@ pub(crate) fn register(mut root: Command, expand: fn(Command) -> Command) -> Com
         }
     }
     defer(&mut root, "gh", expand);
-    let families: Vec<_> = root
-        .get_subcommands()
-        .filter(|command| command.is_hide_set())
-        .map(Command::get_name)
-        .collect();
-    let help = format!(
-        "Unavailable families: {}.\nUse gh help GROUP for all unavailable commands, flags and scopes in that group.\nRepeat for each group above for the full inventory. Supported groups also accept gh GROUP --help.",
-        families.join(", ")
-    );
-    root.after_help(help)
+    let names = absent_names(&root);
+    root.after_help(names)
 }
 
 fn message(entry: &Entry, subject: &str) -> String {
-    format!(
-        "gh {}{subject}: not available in this environment ({})",
-        entry.command, entry.reason
-    )
+    let Entry {
+        command, reason, ..
+    } = entry;
+    match entry.kind {
+        Kind::Absent if reason.is_empty() => format!("gh {command}: not available here."),
+        Kind::Absent => format!("gh {command}: not available here. {reason}"),
+        Kind::Command | Kind::Flag | Kind::Unlisted | Kind::UnscopedSearch | Kind::Syntax => {
+            format!("gh {command}{subject}: not available in this environment ({reason})")
+        }
+    }
+}
+
+/// The refusal `words` earn as a command, or `None` when they name one that works or none at all.
+pub(crate) fn named(root: &Command, words: &[&str]) -> Option<Usage> {
+    let mut command = root;
+    let mut path = Vec::new();
+    for word in words {
+        let Some(next) = command.find_subcommand(word) else {
+            break;
+        };
+        path.push(next.get_name());
+        command = next;
+    }
+    let path = path.join(" ");
+    entries()
+        .find(|entry| entry.command == path && matches!(entry.kind, Kind::Absent | Kind::Command))
+        .map(|entry| Usage::new(message(&entry, "")))
 }
 
 pub(crate) fn selected(matches: &ArgMatches) -> (Vec<&str>, &ArgMatches) {
@@ -429,7 +442,7 @@ pub(crate) fn refusal(matches: &ArgMatches) -> Option<Usage> {
     for entry in entries().filter(|entry| entry.command == command) {
         match entry.kind {
             Kind::Syntax | Kind::Unlisted | Kind::UnscopedSearch => {}
-            Kind::Command => return Some(Usage::new(message(&entry, ""))),
+            Kind::Absent | Kind::Command => return Some(Usage::new(message(&entry, ""))),
             Kind::Flag => {
                 for flag in entry.flags() {
                     if matches!(

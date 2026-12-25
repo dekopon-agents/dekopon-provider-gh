@@ -53,6 +53,8 @@ fn reading_one_command_in_the_real_component_stays_under_twenty_million_fuel() {
         "search prs term -R acme/widgets",
         "--help",
         "codespace list --web",
+        "release list",
+        "help repo read-file",
     ] {
         let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
         REMAINING.store(NOT_REPORTED, Ordering::SeqCst);

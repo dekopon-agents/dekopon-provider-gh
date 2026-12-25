@@ -101,18 +101,19 @@ empty project-item list. Broker denials and other errors propagate to the caller
 
 A text field cut at its byte bound ends, in JSON and text alike, with the line
 `[dekopon: truncated to N bytes of M]`.
-Upstream commands and flags classified as Backburner or Excluded refuse before HTTP with
+A command GitHub's gh has and this provider doesn't answers before HTTP with one line and no usage
+page: `gh release: not available here.`, plus where to look instead when there is somewhere. It
+names the family when the whole family is missing and the command when its group works
+(`gh pr close: not available here.`), whatever flags come with it, `--help` and `gh help` included.
+Commands and flags classified as Backburner or Excluded refuse with
 `gh <cmd> [flag or scope]: not available in this environment (<reason>)`. The registry in
-[`src/unavailable.tsv`](src/unavailable.tsv) supplies both refusals and help. `gh --help` is a bounded overview with the supported
-groups, API restriction and a compact list of unavailable families. `gh help GROUP`
-lists every unavailable command, flag and scope in that group
-with its reason; repeat for each group named on the root page for the full inventory.
-Supported groups also accept `gh GROUP --help`; focused leaf help lists its exclusions. Unknown commands and flags retain
-clap usage errors. Unbuilt Buildable commands retain their base clap usage errors unless an actual
-refused flag is present alongside valid upstream options. Required arguments on supported
-commands stay required; flag refusals name the canonical long flag and scope refusals name the
-missing `--owner` or `-R` scope. Registry arities distinguish booleans from value-taking options.
-Syntax rows supply clap's closed option grammar for unbuilt commands. Unlisted rows name, in help
+[`src/unavailable.tsv`](src/unavailable.tsv) supplies both refusals and help. `gh --help` and each
+`gh GROUP --help` describe the commands that work and end with one line naming those that don't. A
+working command's own help lists its refused flags and scopes with their reasons. A word GitHub's gh
+doesn't have either, and an unknown flag on a working command, keep clap usage errors. Required
+arguments on supported commands stay required; flag refusals name the canonical long flag and scope
+refusals name the missing `--owner` or `-R` scope. Registry arities distinguish booleans from value-taking options.
+Absent rows name a missing command or family and take any arguments. Syntax rows supply hidden option grammar, such as `-R` before the verb. Unlisted rows name, in help
 only, upstream flags a supported command does not declare; its parsing and errors stay as they are. Hidden command and
 flag declarations let clap resolve aliases, inherited options, values, shorthand clusters, and
 separators before selecting a refusal. They expose no new capability inputs or HTTP authority.
