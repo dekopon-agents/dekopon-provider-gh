@@ -7,11 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-25
+
 ### Removed
 
 - **Breaking:** `gh pr merge --queue` and its capability `gh.pull-request.enqueue`. The flag is now refused as not built, like `--auto`.
 - **Breaking:** the capabilities `gh.pin.update` and `gh.pin.merge`, with their settings `providerSettings.gh.pins` and `providerSettings.gh.pinBotLogin`. While a deployment still sets either one, every call fails with an error that names the key, as it now does for any unknown key.
 - **Breaking:** take the grants for `gh.pull-request.enqueue`, `gh.pin.update` and `gh.pin.merge` out of the policy, and their entries out of the broker's `capabilities`, in the same change that takes this version. The broker does not start on a `capabilities` entry for a capability that is gone, nor, with `strict: true`, on a policy that names one.
+
+### Added
+
+- `gh run rerun` and `gh run cancel` first read the run under its workflow file, so a policy can allow rerunning tests without allowing a release. A policy that lists the allowed reads needs `GET /repos/OWNER/REPO/actions/workflows/FILE/runs`, and each command makes one more request.
+- The `gh-red-check` skill, which `gh help actions` and `gh actions` point to, says how to judge a failed check and when a rerun is right.
+- A rerun's answer names the attempt it started.
 
 ## [0.21.0] - 2026-12-23
 
