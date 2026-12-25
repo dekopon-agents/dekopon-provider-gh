@@ -221,7 +221,9 @@ $ gh pr view 7 -R owner/repo --json number,title,state,headRefOid,baseRefName,ur
  "title":"Cache the provider registry between invocations","url":"https://github.com/owner/repo/pull/7"}
 
 $ gh pr diff 7 -R owner/repo
-{"diff":"diff --git a/... b/...\n...","diffTruncated":false,"number":7}
+diff --git a/... b/...
+...
+# A diff over 192 KiB is cut; one line on stderr says so and how to read the rest.
 
 $ gh pr checks 7 -R owner/repo --json name,bucket,workflow
 [{"bucket":"pass","name":"ci / validate","workflow":"Validate"}]
