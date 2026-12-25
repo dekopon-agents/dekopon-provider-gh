@@ -3,7 +3,7 @@
   "request": {
     "method": "GET",
     "path": "/search/repositories",
-    "query": "q=parity%20user%3Adekopon-agents%20stars%3A%3C%3D1000000&page=1&per_page=100",
+    "query": "q=user%3Adekopon-agents%20parity%20stars%3A%3C%3D1000000&page=1&per_page=100",
     "headers": {
       "accept": "application/vnd.github+json",
       "accept-encoding": "identity",

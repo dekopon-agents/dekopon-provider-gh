@@ -235,16 +235,15 @@ pub(crate) fn run(
     {
         return Err(invalid_input());
     }
-    let scope = if let Some(repo) = &input.repo {
+    let mut q = if let Some(repo) = &input.repo {
         format!("repo:{}/{}", input.owner, repo)
     } else {
         format!("user:{}", input.owner)
     };
-    let mut q = if input.query.is_empty() {
-        scope
-    } else {
-        format!("{} {}", input.query, scope)
-    };
+    if !input.query.is_empty() {
+        q.push(' ');
+        q.push_str(&input.query);
+    }
     if id == crate::ids::SEARCH_PRS {
         q.push_str(" is:pr");
     } else if id == crate::ids::SEARCH_ISSUES && input.include_prs != Some(true) {
@@ -538,7 +537,7 @@ mod tests {
                         && header.value == b"application/vnd.github.text-match+json")
             );
         }
-        let path = "/search/code?q=fix%20repo%3Aocto%2Fhello";
+        let path = "/search/code?q=repo%3Aocto%2Fhello%20fix";
         let first = format!("https://api.github.com{path}&page=1&per_page=2");
         let second = format!("https://api.github.com{path}&page=2&per_page=2");
         let link = format!("<{second}>; rel=\"next\"");
@@ -586,10 +585,50 @@ mod tests {
     }
 
     #[test]
+    fn search_text_starts_with_the_scope_whatever_the_caller_types() {
+        for (id, endpoint, kind) in [
+            (ids::SEARCH_PRS, "issues", "%20is%3Apr"),
+            (ids::SEARCH_ISSUES, "issues", "%20is%3Aissue"),
+            (ids::SEARCH_REPOS, "repositories", ""),
+            (ids::SEARCH_CODE, "code", ""),
+            (ids::SEARCH_COMMITS, "commits", ""),
+        ] {
+            for (repo, scope) in [
+                (None, "user%3Aocto"),
+                (Some("hello"), "repo%3Aocto%2Fhello"),
+            ] {
+                if id == ids::SEARCH_REPOS && repo.is_some() {
+                    continue;
+                }
+                for (query, words) in [("word NOT", "word%20NOT"), ("word \"", "word%20%22")] {
+                    let uri = format!(
+                        "https://api.github.com/search/{endpoint}?q={scope}%20{words}{kind}&page=1&per_page=30"
+                    );
+                    let mut send = scripted(vec![step(
+                        move |request| assert_eq!(request.uri, uri),
+                        json_response(
+                            200,
+                            &json!({"total_count":0,"incomplete_results":false,"items":[]}),
+                        ),
+                    )]);
+                    let rows = super::run(
+                        id,
+                        json!({"owner":"octo","repo":repo,"query":query}),
+                        &GITHUB_API,
+                        &mut send,
+                    )
+                    .expect("scoped search");
+                    assert_eq!(rows, json!([]));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn search_prs_and_issues_derive_repository_from_rest_url() {
         for (id, kind) in [(ids::SEARCH_PRS, "pr"), (ids::SEARCH_ISSUES, "issue")] {
             let uri = format!(
-                "https://api.github.com/search/issues?q=fix%20repo%3Aocto%2Fhello%20is%3A{kind}&page=1&per_page=30"
+                "https://api.github.com/search/issues?q=repo%3Aocto%2Fhello%20fix%20is%3A{kind}&page=1&per_page=30"
             );
             let mut send = scripted(vec![step(
                 move |request| assert_eq!(request.uri, uri),
@@ -616,7 +655,7 @@ mod tests {
 
     #[test]
     fn native_commit_search_deduplicates_sha_without_numeric_id() {
-        let uri = "https://api.github.com/search/commits?q=fix%20user%3Amoss&page=1&per_page=30";
+        let uri = "https://api.github.com/search/commits?q=user%3Amoss%20fix&page=1&per_page=30";
         let mut send = scripted(vec![step(
             move |request| assert_eq!(request.uri, uri),
             json_response(
