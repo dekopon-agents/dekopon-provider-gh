@@ -43,7 +43,7 @@ pub async fn invoke_with_stdin(
     steps: Vec<Value>,
     stdin: Option<Vec<u8>>,
 ) -> (u8, String, Vec<u8>) {
-    invoke_with_stdio(id, input, steps, stdin, None).await
+    invoke_with_stdio(id, input, steps, stdin, true).await
 }
 
 pub async fn invoke_with_stdio(
@@ -51,7 +51,7 @@ pub async fn invoke_with_stdio(
     input: Value,
     steps: Vec<Value>,
     stdin: Option<Vec<u8>>,
-    close_stdout_after: Option<u64>,
+    reader_open: bool,
 ) -> (u8, String, Vec<u8>) {
     let expected = steps.len();
     let server = github::GitHub::start(steps).await;
@@ -104,12 +104,12 @@ pub async fn invoke_with_stdio(
         )
         .expect("authorize");
     let (writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
+    let reader = reader_open.then_some(reader);
     let capture = tokio::task::spawn_blocking(move || {
         let mut output = Vec::new();
-        reader
-            .take(close_stdout_after.unwrap_or(u64::MAX))
-            .read_to_end(&mut output)
-            .expect("stdout");
+        if let Some(mut reader) = reader {
+            reader.read_to_end(&mut output).expect("stdout");
+        }
         output
     });
     let (stdin, feed) = stdin

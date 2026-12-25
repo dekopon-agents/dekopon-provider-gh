@@ -897,11 +897,7 @@ fn many_file_diff() -> String {
         .collect()
 }
 
-async fn typed_diff(
-    flags: &[&str],
-    body: &str,
-    close_stdout_after: Option<u64>,
-) -> (u8, String, String) {
+async fn typed_diff(flags: &[&str], body: &str, reader_open: bool) -> (u8, String, String) {
     let words = ["pr", "diff", "7", "-R", "octo/hello"]
         .iter()
         .chain(flags)
@@ -923,14 +919,8 @@ async fn typed_diff(
         "request":{"method":"GET","path":"/repos/octo/hello/pulls/7","query":null,"headers":{"accept":accept},"body":null},
         "response":{"status":200,"headers":{},"body":{"text":body}},
     });
-    let (status, stderr, stdout) = invoke_with_stdio(
-        capability.as_str(),
-        input,
-        vec![step],
-        None,
-        close_stdout_after,
-    )
-    .await;
+    let (status, stderr, stdout) =
+        invoke_with_stdio(capability.as_str(), input, vec![step], None, reader_open).await;
     (
         status,
         stderr,
@@ -942,7 +932,7 @@ async fn typed_diff(
 async fn a_cut_typed_pr_diff_exits_zero_with_one_note_line_on_stderr_and_only_whole_files_on_stdout()
  {
     let body = many_file_diff();
-    let (status, stderr, stdout) = typed_diff(&[], &body, None).await;
+    let (status, stderr, stdout) = typed_diff(&[], &body, true).await;
     assert_eq!(status, 0, "{stderr}");
     assert!(body.starts_with(&stdout));
     assert!(body[stdout.len()..].starts_with("diff --git "));
@@ -995,7 +985,7 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
             &[" bytes). gh pr view 7 -R octo/hello --json files lists the changed files. Get "],
         ),
     ] {
-        let (status, note, stdout) = typed_diff(flags, body, None).await;
+        let (status, note, stdout) = typed_diff(flags, body, true).await;
         assert_eq!(status, 0, "{flags:?}: {note}");
         for fact in facts {
             assert!(note.contains(fact), "{flags:?}: {fact} missing from {note}");
@@ -1010,11 +1000,11 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reader_that_closes_early_still_gets_the_note_that_the_diff_was_cut() {
+async fn a_reader_gone_before_the_diff_is_written_still_gets_the_note_that_it_was_cut() {
     let body = many_file_diff();
-    let (status, stderr, stdout) = typed_diff(&[], &body, Some(200)).await;
+    let (status, stderr, stdout) = typed_diff(&[], &body, false).await;
     assert_eq!(status, 141, "{stderr}");
-    assert_eq!(stdout, body[..200]);
+    assert_eq!(stdout, "");
     assert!(
         stderr.starts_with("[dekopon: this diff is incomplete: "),
         "{stderr}"
