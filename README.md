@@ -839,6 +839,9 @@ Name both branches in the same repository. Use `--draft` for a draft or `--body-
 for a piped description. The provider limits the entire serialized request to 16 KiB
 including JSON escaping so Cedar can inspect both branch names. The HTTP grant allows
 additional room for headers. Success prints the pull request number and URL.
+When GitHub refuses one of these writes as invalid (HTTP 422), the command exits 3 and prints
+GitHub's own reason on one line, cut at 1024 bytes:
+`endpoint refused the request as invalid; GitHub says: A pull request already exists for example-org:proposals/theme.`
 An unconfirmed write exits 5 unless the connection was never made. Read state first, including
 after a broker timeout.
 No command retries a write.

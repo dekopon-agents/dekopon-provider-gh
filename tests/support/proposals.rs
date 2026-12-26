@@ -409,7 +409,7 @@ async fn only_confirmed_ref_conflicts_report_exists_or_moved_and_no_write_retrie
     let commit = proposal(COMMIT, &commit_args(HEAD), true).await;
     let stdin = files(json!([{"path":"old","delete":true}]));
     let tree = json!([{"path":"old","type":"blob","mode":"100644","sha":null}]);
-    let invalid = "endpoint refused the request as invalid\n";
+    let invalid = "endpoint refused the request as invalid; GitHub says: Validation Failed\n";
     for (message, status, stderr) in [
         (
             "Reference already exists",
@@ -443,6 +443,96 @@ async fn only_confirmed_ref_conflicts_report_exists_or_moved_and_no_write_retrie
             stderr,
         )
         .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_pull_request_says_githubs_reason_in_one_clean_bounded_line() {
+    let pull = proposal(PULL, PULL_ARGS, false).await;
+    let failed = |errors: Value| json!({"json":{"message":"Validation Failed","errors":errors}});
+    let custom =
+        |message: &str| json!({"resource":"PullRequest","code":"custom","message":message});
+    let head = json!({"resource":"PullRequest","code":"invalid","field":"head"});
+    let exists = "A pull request already exists for example-org:proposals/theme.";
+    let no_commits = "No commits between main and proposals/theme";
+    for (body, reason) in [
+        (failed(json!([custom(exists)])), exists.to_owned()),
+        (failed(json!([custom(no_commits)])), no_commits.to_owned()),
+        (failed(json!([head])), "head: invalid".to_owned()),
+        (failed(json!([head, custom(exists)])), exists.to_owned()),
+        (
+            failed(json!([custom(" \n\u{1b} \u{7}"), head])),
+            "head: invalid".to_owned(),
+        ),
+        (
+            failed(json!([{"resource":"Repository","code":"missing"}])),
+            "Repository: missing".to_owned(),
+        ),
+        (
+            failed(json!([{"field":"he\u{1b}ad\n","code":"in\u{7}valid"}])),
+            "head: invalid".to_owned(),
+        ),
+        (failed(json!("odd")), "Validation Failed".to_owned()),
+        (
+            failed(json!([null, {"code":7}])),
+            "Validation Failed".to_owned(),
+        ),
+        (
+            failed(json!([custom("first\r\nsecond\u{1b}[31m\u{0}")])),
+            "first second[31m".to_owned(),
+        ),
+    ] {
+        let mut step = pull_step("body", false);
+        step["response"]["status"] = json!(422);
+        step["response"]["body"] = body;
+        let stderr = format!("endpoint refused the request as invalid; GitHub says: {reason}\n");
+        refused(PULL, pull.clone(), None, vec![step], 3, &stderr).await;
+    }
+    let mut step = pull_step("body", false);
+    step["response"]["status"] = json!(422);
+    step["response"]["body"] = failed(json!([custom(&"x".repeat(10_000))]));
+    let words = "endpoint refused the request as invalid; GitHub says: ";
+    let stderr = format!("{words}{}…[truncated]", "x".repeat(1024 - words.len()));
+    refused(PULL, pull.clone(), None, vec![step], 3, &stderr).await;
+    for body in [
+        json!({"text":"<html>Unprocessable</html>"}),
+        json!({"text":""}),
+        json!({"json":["message"]}),
+        json!({"json":{"message":7,"errors":{}}}),
+    ] {
+        let mut step = pull_step("body", false);
+        step["response"]["status"] = json!(422);
+        step["response"]["body"] = body;
+        let stderr = "endpoint refused the request as invalid\n";
+        refused(PULL, pull.clone(), None, vec![step], 3, stderr).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_branch_or_commit_says_githubs_reason_at_every_write() {
+    let reply = json!({"message":"Validation Failed","errors":[{"code":"custom","message":"Refused by a rule"}]});
+    let stderr = "endpoint refused the request as invalid; GitHub says: Refused by a rule\n";
+    let branch = proposal(
+        BRANCH,
+        &["repo", "create-branch", HEAD, "-R", REPO, "--from", SHA],
+        false,
+    )
+    .await;
+    let mut step = branch_step();
+    step["response"]["status"] = json!(422);
+    step["response"]["body"]["json"] = reply.clone();
+    refused(BRANCH, branch, None, vec![step], 3, stderr).await;
+    let commit = proposal(COMMIT, &commit_args(HEAD), true).await;
+    for index in 2..5 {
+        let mut steps = commit_steps(
+            HEAD,
+            json!([{"path":"old","type":"blob","mode":"100644","sha":null}]),
+        );
+        steps.truncate(index + 1);
+        steps[index]["response"]["status"] = json!(422);
+        steps[index]["response"]["body"]["json"] = reply.clone();
+        let stdin = files(json!([{"path":"old","delete":true}]));
+        refused(COMMIT, commit.clone(), Some(stdin), steps, 3, stderr).await;
     }
 }
 
