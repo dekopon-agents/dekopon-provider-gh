@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-26
+
+- feat: say GitHub's reason when it refuses a pull request, branch or commit (#107)
+
+## [0.27.0] - 2026-12-26
+
+- fix: `gh search --json url` gives the web page, and the search advice works as typed (#105)
+- fix: a cut `gh pr diff` says newer work on the base can show as removed (#106)
+
+## [0.26.0] - 2026-12-26
+
+- fix: print failed jobs' logs while other jobs of the run still run (#104)
+
+## [0.25.0] - 2026-12-25
+
+- feat!: `gh pr diff` names the guides above the changed files (#103)
+
+## [0.24.0] - 2026-12-25
+
+- feat: say what to do when GitHub cannot search a repository's code (#102)
+
+## [0.23.0] - 2026-12-25
+
+- feat: describe every working gh command, and answer an absent one with one line (#97)
+- feat: say in gh pr view --help which --json fields need a second permission (#98)
+- fix: start `gh search` text with the repository, not the caller's words (#100)
+- feat!: `gh pr diff` prints the diff as text (#99)
+- Release from main, without a pull request (#101)
+
 ## [0.22.0] - 2026-12-25
 
 ### Removed
