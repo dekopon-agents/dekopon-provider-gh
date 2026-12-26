@@ -4,7 +4,7 @@ use dekopon_provider_sdk::provider::{HttpError, Request, Response, method};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const MAX_ERROR_BYTES: usize = 1024;
+pub(crate) const MAX_ERROR_BYTES: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,13 +104,16 @@ fn mentions_mutation(document: &str) -> bool {
         .any(|word| word == "mutation")
 }
 
+pub(crate) fn line(from: &serde_json::Value, key: &str, max: usize) -> Option<String> {
+    let text = from.get(key)?.as_str()?;
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = crate::actions::clean(&words, max).replace('\n', " ");
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
 pub(crate) fn reported(errors: &[serde_json::Value]) -> ProviderError {
-    let line = |key: &str, max| {
-        let text = errors.first()?.get(key)?.as_str()?;
-        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let line = crate::actions::clean(&words, max).replace('\n', " ");
-        (!line.is_empty()).then_some(line)
-    };
+    let line = |key: &str, max| line(errors.first()?, key, max);
     let mut message = match (line("type", 64), line("message", MAX_ERROR_BYTES)) {
         (Some(kind), Some(text)) => format!("GitHub GraphQL: {kind}: {text}"),
         (None, Some(text)) => format!("GitHub GraphQL: {text}"),

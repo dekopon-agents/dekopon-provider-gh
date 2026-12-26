@@ -3,9 +3,10 @@ use crate::{
     content_write::{validate_branch, validate_file_path},
     decode, encode_path,
     error::{ProviderError, WriteOutcome},
-    github_json_request, invalid_input, invalid_response, is_sha, repo_schema,
-    required_sha_property, send_get, status_error, url, validate_body, validate_login,
-    validate_repo,
+    github_json_request,
+    graphql::{MAX_ERROR_BYTES, line},
+    invalid_input, invalid_response, is_sha, repo_schema, required_sha_property, send_get,
+    status_error, url, validate_body, validate_login, validate_repo,
 };
 use dekopon_provider_sdk::provider;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -104,26 +105,49 @@ impl Write {
                 response.status
             )));
         }
-        if response.status == 422 {
-            #[derive(Deserialize)]
-            struct Refusal {
-                message: String,
-            }
-            if let Ok(refusal) = decode::<Refusal>(&response.body) {
-                match (self, refusal.message.trim_end_matches('.')) {
-                    (Self::Branch, "Reference already exists") => {
-                        return Err(ProviderError::write(WriteOutcome::BranchExists));
-                    }
-                    (
-                        Self::Advance,
-                        "Update is not a fast forward" | "Update is not a fast-forward",
-                    ) => return Err(ProviderError::write(WriteOutcome::BranchMoved)),
-                    _ => {}
+        let refused = status_error(&response);
+        if response.status == 422
+            && let Ok(refusal) = decode::<Value>(&response.body)
+        {
+            let message = refusal["message"].as_str().unwrap_or_default();
+            match (self, message.trim_end_matches('.')) {
+                (Self::Branch, "Reference already exists") => {
+                    return Err(ProviderError::write(WriteOutcome::BranchExists));
                 }
+                (
+                    Self::Advance,
+                    "Update is not a fast forward" | "Update is not a fast-forward",
+                ) => {
+                    return Err(ProviderError::write(WriteOutcome::BranchMoved));
+                }
+                _ => {}
+            }
+            if let Some(reason) = reason(&refusal) {
+                return Err(ProviderError::new(
+                    "unprocessable",
+                    format!("{refused}; GitHub says: {reason}"),
+                ));
             }
         }
-        Err(status_error(&response))
+        Err(refused)
     }
+}
+
+fn reason(refusal: &Value) -> Option<String> {
+    let errors = refusal["errors"].as_array().map_or(&[][..], Vec::as_slice);
+    let message = |from: &Value| line(from, "message", MAX_ERROR_BYTES);
+    let code = |key: &str| {
+        errors.iter().find_map(|error| {
+            let place = line(error, key, 64)?;
+            Some(format!("{place}: {}", line(error, "code", 64)?))
+        })
+    };
+    errors
+        .iter()
+        .find_map(message)
+        .or_else(|| code("field"))
+        .or_else(|| code("resource"))
+        .or_else(|| message(refusal))
 }
 
 #[derive(Deserialize)]
@@ -423,4 +447,24 @@ pub(crate) fn pull(input: Value, base: &Base, send: &mut Send<'_>) -> Result<Val
         return Err(invalid_confirmation());
     }
     Ok(json!({"number":created.number,"url":created.html_url}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_native_reason_of_10000_characters_is_cut_at_1024_bytes() {
+        let long = "x".repeat(10_000);
+        let cut = format!(
+            "{} [dekopon: truncated to 1024 bytes of 10000]",
+            "x".repeat(1024)
+        );
+        for refusal in [
+            json!({"message":"Validation Failed","errors":[{"message":long}]}),
+            json!({"message":long}),
+        ] {
+            assert_eq!(reason(&refusal), Some(cut.clone()));
+        }
+    }
 }
