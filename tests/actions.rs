@@ -11,7 +11,10 @@ use dekopon_gh_provider::Gh;
 use dekopon_provider_sdk::{CommandRunOutcome, provider::Response};
 use dekopon_provider_sdk_testkit::{Harness, HttpScript};
 use serde_json::{Value, json};
-use std::{io::Read, sync::Arc};
+use std::{
+    io::{BufRead, Read},
+    sync::Arc,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static REGISTRY: tokio::sync::OnceCell<BrokerProviderRegistry> = tokio::sync::OnceCell::const_new();
@@ -167,6 +170,7 @@ async fn invoke_with_stdin(
         id,
         input,
         stdin,
+        read_all,
         HttpConstraints {
             allowed_hosts: vec![
                 base.strip_prefix("http://")
@@ -223,10 +227,27 @@ async fn invoke_with_stdin(
     }
 }
 
+type Reader = fn(std::os::unix::net::UnixStream) -> Vec<u8>;
+
+fn read_all(mut stdout: std::os::unix::net::UnixStream) -> Vec<u8> {
+    let mut output = Vec::new();
+    stdout.read_to_end(&mut output).expect("stdout");
+    output
+}
+
+fn read_one_line_and_close(stdout: std::os::unix::net::UnixStream) -> Vec<u8> {
+    let mut line = Vec::new();
+    std::io::BufReader::with_capacity(1, stdout)
+        .read_until(b'\n', &mut line)
+        .expect("first line");
+    line
+}
+
 async fn invoke_component(
     id: &str,
     input: Value,
     stdin: Option<Vec<u8>>,
+    read: Reader,
     http: HttpConstraints,
     imports: TestImports,
 ) -> (
@@ -261,12 +282,8 @@ async fn invoke_component(
             },
         )
         .expect("authorize");
-    let (writer, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
-    let capture = tokio::task::spawn_blocking(move || {
-        let mut output = Vec::new();
-        reader.read_to_end(&mut output).expect("stdout");
-        output
-    });
+    let (writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
+    let capture = tokio::task::spawn_blocking(move || read(reader));
     let stdin = stdin.map(|bytes| {
         let (mut writer, reader) = std::os::unix::net::UnixStream::pair().expect("stdin pair");
         std::io::Write::write_all(&mut writer, &bytes).expect("stdin bytes");
@@ -1693,6 +1710,15 @@ async fn log_call(
     storage: dekopon_http_host::Response,
     input: Value,
 ) -> LogCall {
+    log_call_read_by(read_all, api, storage, input).await
+}
+
+async fn log_call_read_by(
+    read: Reader,
+    api: Vec<dekopon_http_host::Response>,
+    storage: dekopon_http_host::Response,
+    input: Value,
+) -> LogCall {
     let hostname = "api.github.com".to_owned();
     let transport = dekopon_http_host::test_transport::Transport::new(
         (hostname.clone(), api),
@@ -1727,7 +1753,7 @@ async fn log_call(
         ..Default::default()
     };
     let (result, stdout) =
-        invoke_component("gh.actions.logs.read", input, None, http, imports).await;
+        invoke_component("gh.actions.logs.read", input, None, read, http, imports).await;
     let requests = transport.requests();
     let (status, stderr, rejection, calls) = match result {
         Ok(out) => (0, out.stderr, None, out.http_calls),
@@ -2428,6 +2454,174 @@ async fn a_later_log_error_preserves_the_tail_and_its_retry_command() {
     let retry = windows(replay(command).await, &log, None, &[11]).await;
     assert_eq!(retry.status, 0);
     assert_eq!(retry.output + &call.output, labelled("build", &log));
+}
+
+fn mixed_jobs(states: &[&str]) -> Vec<dekopon_http_host::Response> {
+    let rows = states
+        .iter()
+        .enumerate()
+        .map(|(index, state)| {
+            let mut row = job_body(2, *state == "failure");
+            row["id"] = json!(11 + index);
+            row["name"] = json!(format!("job-{index}"));
+            if ["queued", "in_progress"].contains(state) {
+                row["status"] = json!(state);
+                row["conclusion"] = Value::Null;
+                row["completed_at"] = Value::Null;
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    vec![
+        api_json(json!({"id":42})),
+        api_json(run_body(2)),
+        api_json(json!({"total_count":states.len(),"jobs":rows})),
+    ]
+}
+
+fn log_requests(call: &LogCall) -> Vec<String> {
+    call.guest_uris()
+        .into_iter()
+        .filter(|uri| uri.ends_with("/logs"))
+        .collect()
+}
+
+fn job_logs(jobs: &[usize]) -> Vec<String> {
+    jobs.iter()
+        .map(|job| format!("https://api.github.com{ROOT}/actions/jobs/{job}/logs"))
+        .collect()
+}
+
+fn unread(flag: &str, index: usize) -> String {
+    format!(
+        "job-{index}: unread. gh run view 7 -R octo/hello {flag} --attempt 2 --job {}\n",
+        11 + index
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_jobs_print_in_order_before_the_running_ones_are_named_with_exit_8() {
+    let log = ascii_log(100_000);
+    for (flag, states, read) in [
+        ("--log-failed", &["in_progress", "failure"][..], &[1][..]),
+        (
+            "--log-failed",
+            &["queued", "failure", "in_progress", "success", "failure"],
+            &[1, 4],
+        ),
+        ("--log", &["in_progress", "success", "failure"], &[1, 2]),
+    ] {
+        let (_, input) = proposal(&[flag]).await;
+        let mut scripts = mixed_jobs(states);
+        let round = read.iter().map(|index| 11 + index).collect::<Vec<_>>();
+        let downloads = [&round[..], &round[..]].concat();
+        scripts.extend(downloads.iter().map(|_| redirect(SIGNED)));
+        let call = log_call(scripts, storage(200, &[], &log), input).await;
+        assert_eq!(call.status, 8, "{states:?}: {}", call.stderr);
+        assert_eq!(log_requests(&call), job_logs(&downloads), "{states:?}");
+        assert_eq!(
+            call.output,
+            read.iter()
+                .map(|index| labelled(&format!("job-{index}"), &log))
+                .collect::<String>()
+        );
+        let running = (0..states.len())
+            .filter(|&index| ["queued", "in_progress"].contains(&states[index]))
+            .map(|index| unread(flag, index))
+            .collect::<String>();
+        assert_eq!(
+            call.stderr,
+            running + "job still running; logs not final.\n"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_with_only_running_jobs_downloads_nothing_and_names_each_in_order() {
+    for flag in ["--log", "--log-failed"] {
+        let (_, input) = proposal(&[flag]).await;
+        let call = log_call(
+            mixed_jobs(&["in_progress", "queued"]),
+            storage(200, &[], b"unused\n"),
+            input,
+        )
+        .await;
+        assert_eq!(call.status, 8);
+        assert!(log_requests(&call).is_empty());
+        assert_eq!(call.output, "");
+        assert_eq!(
+            call.stderr,
+            unread(flag, 0) + &unread(flag, 1) + "job still running; logs not final.\n"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_failed_log_keeps_its_cursor_ahead_of_running_jobs_that_overflow_the_hints() {
+    let log = ascii_log(650_000);
+    let mut states = vec!["in_progress"; 20];
+    states.push("failure");
+    let (_, input) = proposal(&["--log-failed"]).await;
+    let mut scripts = mixed_jobs(&states);
+    scripts.extend((0..6).map(|_| redirect(SIGNED)));
+    let call = log_call(scripts, storage(200, &[], &log), input).await;
+    assert_eq!(call.status, 8, "{}", call.stderr);
+    assert_eq!(log_requests(&call), job_logs(&[31; 6]));
+    let cut = (log.len() - 6 * 65536).next_multiple_of(100);
+    assert_eq!(call.output, labelled("job-20", &log[cut..]));
+    let mut lines = call.stderr.lines();
+    let cursor = lines
+        .next()
+        .unwrap()
+        .strip_prefix(&format!("job-20: {cut} bytes missing. "))
+        .unwrap();
+    assert_opaque_cursor(replay(cursor).await["cursor"].as_str().unwrap());
+    assert_eq!(lines.next(), Some(unread("--log-failed", 0).trim_end()));
+    assert_eq!(
+        lines.next_back(),
+        Some("job still running; logs not final.")
+    );
+    assert!(lines.next_back().unwrap().contains(" hints omitted. "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_download_keeps_its_own_error_and_still_names_the_running_job() {
+    let (_, input) = proposal(&["--log-failed"]).await;
+    let mut scripts = mixed_jobs(&["in_progress", "failure"]);
+    scripts.push(api(410, &[], vec![]));
+    let call = log_call(scripts, storage(200, &[], b"unused\n"), input).await;
+    assert_eq!(call.status, 3);
+    assert_eq!(log_requests(&call), job_logs(&[12]));
+    assert_eq!(call.output, "");
+    assert_eq!(
+        call.stderr,
+        unread("--log-failed", 1) + &unread("--log-failed", 0) + "expired-logs\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_closes_after_one_line_still_gets_the_missing_bytes_and_running_jobs() {
+    let log = ascii_log(650_000);
+    let cut = (log.len() - 6 * 65536).next_multiple_of(100);
+    let (_, input) = proposal(&["--log-failed"]).await;
+    let mut scripts = mixed_jobs(&["in_progress", "failure"]);
+    scripts.extend((0..6).map(|_| redirect(SIGNED)));
+    let call = log_call_read_by(
+        read_one_line_and_close,
+        scripts,
+        storage(200, &[], &log),
+        input,
+    )
+    .await;
+    assert_eq!(call.status, 141, "{}", call.stderr);
+    assert_eq!(log_requests(&call), job_logs(&[12; 6]));
+    assert_eq!(call.output, labelled("job-1", &log[cut..cut + 100]));
+    let (missing, running) = call.stderr.split_once('\n').unwrap();
+    let command = missing
+        .strip_prefix(&format!("job-1: {cut} bytes missing. "))
+        .unwrap();
+    assert_opaque_cursor(replay(command).await["cursor"].as_str().unwrap());
+    assert_eq!(running, unread("--log-failed", 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]

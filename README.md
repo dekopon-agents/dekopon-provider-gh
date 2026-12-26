@@ -574,9 +574,10 @@ A single job usually gets five or six windows per call. A line cut at the start
 of the result stays with the preceding part. Only lines longer than a window
 may split across calls.
 
-Check stderr even when the search succeeds. It lists unread jobs with `--job`
-commands first, then the missing byte count and a `--log-cursor` command for
-each partial log. Run that command to read the preceding part of that job.
+Check stderr even when the search succeeds or `head` stops reading early. It lists
+unread finished jobs with `--job` commands first, then the missing byte count and a
+`--log-cursor` command for each partial log, then the jobs still running. Run the
+cursor command to read the preceding part of that job.
 Prepend each earlier result to reconstruct the log. Hints share 1,024 bytes
 with any error message. If some commands do not fit, retry by job ID.
 A continuation checks the attempt, commit and log size. It cannot detect
@@ -600,8 +601,9 @@ Allow 30 seconds because output waits for the downloads to finish.
 
 Complete reads and reads with only earlier bytes missing exit 0. Jobs left unread
 by the request budget or incomplete metadata give exit 3. If a download fails,
-the command still prints the windows it already read. A running job exits 8 with
-`job still running; logs not final.` API 410/403/404 become `expired-logs`,
+the command still prints the windows it already read. Finished jobs are read and printed
+before a job that still runs is reported, wherever it stands in the run. If those reads
+succeed, a running job exits 8 with `job still running; logs not final.` API 410/403/404 become `expired-logs`,
 `permission-denied`, `not-found-or-not-visible`; rate limiting remains separate.
 Storage 403/410 mean download authorization failure/expiry. Incomplete reads, changed
 sources, refused redirects and storage errors exit 3 with safe labels.
