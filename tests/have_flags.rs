@@ -1221,7 +1221,7 @@ async fn a_cut_typed_pr_diff_exits_zero_with_one_note_line_on_stderr_and_only_wh
     assert_eq!(
         stderr,
         format!(
-            "[dekopon: this diff is incomplete: {whole} of 52 files shown whole ({} of {} bytes). gh pr diff 7 -R octo/hello --name-only lists every file in the same order; the ones after the last file shown are missing. Get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then read each file with gh repo read-file PATH -R octo/hello --ref SHA at each commit. If you can't read them, say in your answer which files you did not read.]\n",
+            "[dekopon: this diff is incomplete: {whole} of 52 files shown whole ({} of {} bytes). gh pr diff 7 -R octo/hello --name-only lists every file in the same order; the ones after the last file shown are missing. Get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then read each file with gh repo read-file PATH -R octo/hello --ref SHA at each commit. baseRefOid can be newer than the commit the branch began from; work merged in between then shows as removed, and is not this pull request's. If you can't read them, say in your answer which files you did not read.]\n",
             grouped(stdout.len()),
             grouped(body.len()),
         )
