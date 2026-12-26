@@ -1258,14 +1258,6 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
             ],
         ),
         (
-            &["--patch"],
-            &many,
-            src,
-            &[
-                " --name-only lists every changed file; everything in the patch after the last file shown is missing.",
-            ],
-        ),
-        (
             &["--name-only"],
             &names,
             deep,
@@ -1282,6 +1274,43 @@ async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_
         assert!(
             !stdout.is_empty() && !stdout.contains("[dekopon:"),
             "{flags:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_patch_warns_that_name_only_can_miss_files_touched_only_in_intermediate_commits() {
+    let net = diff_file("src/huge.rs", 3000);
+    let patch = format!(
+        "From 1 Mon Sep 17 00:00:00 2001\nSubject: [PATCH 1/3] expand\n\n{net}\
+         From 2 Mon Sep 17 00:00:00 2001\nSubject: [PATCH 2/3] add scratch\n\n\
+         diff --git a/tmp/x b/tmp/x\nnew file mode 100644\n--- /dev/null\n+++ b/tmp/x\n@@ -0,0 +1 @@\n+x\n\
+         From 3 Mon Sep 17 00:00:00 2001\nSubject: [PATCH 3/3] remove scratch\n\n\
+         diff --git a/tmp/x b/tmp/x\ndeleted file mode 100644\n--- a/tmp/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+    );
+    let names = typed_diff(&["--name-only"], &net, true, &["", "src"], &[]).await;
+    assert_eq!(names, (0, String::new(), "src/huge.rs\n".to_owned()));
+
+    for (flags, repeat, guides, after) in [
+        (&["--patch"][..], "", &[][..], String::new()),
+        (
+            &["--patch", "--exclude", "*.md"],
+            " (repeat your --exclude)",
+            &[("tmp/AGENTS.md", 40)],
+            format!("guides: tmp/AGENTS.md (40 bytes)\n{}\n", read_line()),
+        ),
+    ] {
+        let (status, stderr, stdout) =
+            typed_diff(flags, &patch, true, &["", "src", "tmp"], guides).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(stdout, &patch[..192 * 1024]);
+        assert_eq!(
+            stderr,
+            format!(
+                "[dekopon: this diff is incomplete: 0 of 3 files shown whole (196,608 of {},{:03} bytes); the first file is shown in part. gh pr diff 7 -R octo/hello --name-only{repeat} shows net changes only, so it may miss files touched only in intermediate commits. Get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then read each file with gh repo read-file PATH -R octo/hello --ref SHA at each commit. baseRefOid can be newer than the commit the branch began from; work merged in between then shows as removed, and is not this pull request's. If you can't read them, say in your answer which files you did not read.]\n{after}",
+                patch.len() / 1000,
+                patch.len() % 1000,
+            )
         );
     }
 }
