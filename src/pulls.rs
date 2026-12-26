@@ -597,6 +597,8 @@ fn files_phrase(count: usize) -> String {
     }
 }
 
+const NEWER_BASE: &str = "baseRefOid can be newer than the commit the branch began from; work merged in between then shows as removed, and is not this pull request's.";
+
 fn diff_notice(
     number: u32,
     owner: &str,
@@ -627,7 +629,7 @@ fn diff_notice(
         ));
     }
     notice.push_str(&format!(
-        ". Read each one you need: get the two commits with {}, then either git clone --bare {owner}/{repo} pr.git, git -C pr.git fetch origin BASE, git -C pr.git diff BASE HEAD -- PATH, or {} at each commit. If you can't read them, say in your answer which files you did not read, and send the operator a note with suggest_improvement, category limits.]",
+        ". Read each one you need: get the two commits with {}, then either git clone --bare {owner}/{repo} pr.git, git -C pr.git fetch origin BASE HEAD, git -C pr.git diff BASE HEAD -- PATH, or {} at each commit. {NEWER_BASE} If you can't read them, say in your answer which files you did not read, and send the operator a note with suggest_improvement, category limits.]",
         view_command(number, owner, repo),
         read_command("PATH", owner, repo, "SHA"),
     ));
@@ -674,7 +676,7 @@ fn diff_note(
         )
     };
     format!(
-        "[dekopon: this diff is incomplete: {whole} of {} shown whole ({} of {} bytes){part}. {list} Get the two commits with {}, then read each file with {} at each commit. If you can't read them, say in your answer which files you did not read.]\n",
+        "[dekopon: this diff is incomplete: {whole} of {} shown whole ({} of {} bytes){part}. {list} Get the two commits with {}, then read each file with {} at each commit. {NEWER_BASE} If you can't read them, say in your answer which files you did not read.]\n",
         files_phrase(files.len()),
         grouped(shown_bytes),
         grouped(total_bytes),
@@ -2085,7 +2087,7 @@ mod tests {
         assert_eq!(
             notice,
             format!(
-                "[dekopon: this diff is incomplete: {whole} of 52 files shown whole ({} of {} bytes); {} files not shown, listed in files with shown \"omitted\". Read each one you need: get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then either git clone --bare octo/hello pr.git, git -C pr.git fetch origin BASE, git -C pr.git diff BASE HEAD -- PATH, or gh repo read-file PATH -R octo/hello --ref SHA at each commit. If you can't read them, say in your answer which files you did not read, and send the operator a note with suggest_improvement, category limits.]",
+                "[dekopon: this diff is incomplete: {whole} of 52 files shown whole ({} of {} bytes); {} files not shown, listed in files with shown \"omitted\". Read each one you need: get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then either git clone --bare octo/hello pr.git, git -C pr.git fetch origin BASE HEAD, git -C pr.git diff BASE HEAD -- PATH, or gh repo read-file PATH -R octo/hello --ref SHA at each commit. baseRefOid can be newer than the commit the branch began from; work merged in between then shows as removed, and is not this pull request's. If you can't read them, say in your answer which files you did not read, and send the operator a note with suggest_improvement, category limits.]",
                 super::grouped(diff.len()),
                 super::grouped(text.len()),
                 52 - whole,
