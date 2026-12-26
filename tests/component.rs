@@ -413,7 +413,8 @@ fn a_branch_list_is_one_get_that_prints_githubs_rows_and_names_the_next_page_onl
 }
 
 #[test]
-fn component_search_scope_and_grant_are_independent() -> Result<(), Box<dyn std::error::Error>> {
+fn component_search_grants_are_independent_and_url_is_the_web_page_or_null()
+-> Result<(), Box<dyn std::error::Error>> {
     for (verb, id, scope, path) in [
         (
             "prs",
@@ -465,24 +466,32 @@ fn component_search_scope_and_grant_are_independent() -> Result<(), Box<dyn std:
         }
         let item = match verb {
             "prs" | "issues" => {
-                json!({"repository_url":"https://api.github.com/repos/octo/hello","number":1,"url":"https://example.invalid/result"})
+                json!({"repository_url":"https://api.github.com/repos/octo/hello","number":1,"url":"https://api.invalid/result","html_url":"https://web.invalid/result"})
             }
-            "repos" => json!({"full_name":"octo/hello","url":"https://example.invalid/result"}),
+            "repos" => {
+                json!({"full_name":"octo/hello","url":"https://api.invalid/result","html_url":"https://web.invalid/result"})
+            }
             "code" => {
-                json!({"repository":{"full_name":"octo/hello"},"path":"src/main.rs","sha":"abc","url":"https://example.invalid/result"})
+                json!({"repository":{"full_name":"octo/hello"},"path":"src/main.rs","sha":"abc","url":"https://api.invalid/result","html_url":"https://web.invalid/result"})
             }
             "commits" => {
-                json!({"sha":"abc","repository":{"full_name":"octo/hello"},"url":"https://example.invalid/result"})
+                json!({"sha":"abc","repository":{"full_name":"octo/hello"},"url":"https://api.invalid/result","html_url":"https://web.invalid/result"})
             }
             _ => unreachable!(),
         };
+        let mut without_page = item.clone();
+        without_page["number"] = json!(2);
+        without_page["sha"] = json!("def");
+        without_page["full_name"] = json!("octo/other");
+        without_page.as_object_mut().unwrap().remove("html_url");
         let output = scripted_component_get(
             Response {
                 status: 200,
                 headers: vec![],
-                body: json!({"total_count":1,"incomplete_results":false,"items":[item]})
-                    .to_string()
-                    .into_bytes(),
+                body:
+                    json!({"total_count":2,"incomplete_results":false,"items":[item, without_page]})
+                        .to_string()
+                        .into_bytes(),
             },
             id,
             input,
@@ -491,7 +500,7 @@ fn component_search_scope_and_grant_are_independent() -> Result<(), Box<dyn std:
         assert_eq!(output.status, 0, "{}", output.stderr);
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout)?,
-            json!([{"url":"https://example.invalid/result"}])
+            json!([{"url":"https://web.invalid/result"},{"url":null}])
         );
     }
     Ok(())

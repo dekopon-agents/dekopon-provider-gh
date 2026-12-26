@@ -211,7 +211,12 @@ fn every_refused_flag_of_a_working_command_is_on_its_own_page_with_the_reason() 
                 }
             }
             unavailable::Kind::UnscopedSearch => {
-                subjects.push(format!("gh {} without --owner or -R", entry.command))
+                let scope = if entry.command == "search repos" {
+                    "--owner"
+                } else {
+                    "--owner or -R"
+                };
+                subjects.push(format!("gh {} without {scope}", entry.command))
             }
         }
         let argv: Vec<_> = entry.command.split_whitespace().chain(["--help"]).collect();
@@ -224,6 +229,8 @@ fn every_refused_flag_of_a_working_command_is_on_its_own_page_with_the_reason() 
             );
         }
     }
+    let repos = page(&runtime, &registry, &["search", "repos", "--help"]);
+    assert!(!repos.contains("-R"), "{repos}");
     for verb in ["view", "checks"] {
         let leaf = page(&runtime, &registry, &["pr", verb, "--help"]);
         assert!(leaf.contains("bare --json lists valid fields and exits 2"));

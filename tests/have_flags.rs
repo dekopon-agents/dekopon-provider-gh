@@ -79,7 +79,7 @@ async fn recorded_have_flags_replay_through_production_capabilities_with_exact_r
         if case["status"] == 3 {
             assert_eq!(
                 stderr,
-                "GitHub found nothing and says its own search was incomplete, so this does not show that the words are absent. The same search will most likely say the same again. Clone the repository and search the files: `git clone https://github.com/dekopon-agents/gh-parity-scratch`, then `rg parity gh-parity-scratch`\n"
+                "GitHub found nothing and says its own search was incomplete, so this does not show that the words are absent. The same search will most likely say the same again. Clone the repository and search the files: `git clone https://github.com/dekopon-agents/gh-parity-scratch`, then `rg -i parity gh-parity-scratch`\n"
             );
             assert!(stdout.is_empty());
         }
