@@ -668,7 +668,7 @@ fn diff_note(
         format!("gh pr view {number} -R {owner}/{repo} --json files lists the changed files.")
     } else if input.patch {
         format!(
-            "{command}{repeat} lists every changed file; everything in the patch after the last file shown is missing."
+            "{command}{repeat} shows net changes only, so it may miss files touched only in intermediate commits."
         )
     } else {
         format!(
