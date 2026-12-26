@@ -266,16 +266,19 @@ impl Job {
         })
     }
 
-    fn window(&self) -> Result<Option<sd::Window>, Outcome> {
-        Ok(Some(match self.next {
-            Next::Running => return Err(Outcome::JobRunning),
-            Next::Done => return Ok(None),
+    fn running(&self) -> bool {
+        matches!(self.next, Next::Running)
+    }
+
+    fn window(&self) -> Option<sd::Window> {
+        Some(match self.next {
+            Next::Running | Next::Done => return None,
             Next::Tail => sd::Window::Tail(WINDOW),
             Next::Earlier(prefix) => sd::Window::Offset(sd::OffsetWindow {
                 start: prefix.before.saturating_sub(u64::from(WINDOW)),
                 length: prefix.before.min(u64::from(WINDOW)) as u32,
             }),
-        }))
+        })
     }
 
     fn fetch(&mut self, input: &Input, base: &Base, window: sd::Window) -> Result<(), Outcome> {
@@ -406,7 +409,7 @@ fn collect(
     loop {
         let mut more = false;
         for job in &mut *jobs {
-            let Some(window) = job.window()? else {
+            let Some(window) = job.window() else {
                 continue;
             };
             if let Err(error) = budget.reserve(&window) {
@@ -444,15 +447,20 @@ fn hints(
     );
     let unread = jobs
         .iter()
-        .filter(|job| job.bytes.is_empty() && jobs.len() > 1)
-        .map(|job| (job, None));
+        .filter(|job| job.bytes.is_empty() && jobs.len() > 1);
+    let running = unread.clone().filter(|job| job.running());
+    let unread = unread.filter(|job| !job.running());
     let partial = jobs.iter().filter_map(|job| match job.next {
         Next::Earlier(prefix) if !job.bytes.is_empty() => Some((job, Some(prefix))),
         Next::Earlier(_) | Next::Running | Next::Tail | Next::Done => None,
     });
-    let count = unread.clone().count() + partial.clone().count();
+    let missing = unread
+        .map(|job| (job, None))
+        .chain(partial)
+        .chain(running.map(|job| (job, None)));
+    let count = missing.clone().count();
     let mut text = String::new();
-    for (index, (job, prefix)) in unread.chain(partial).enumerate() {
+    for (index, (job, prefix)) in missing.enumerate() {
         let line = if let Some(prefix) = prefix {
             let cursor = encode_cursor(&Cursor {
                 v: 2,
@@ -557,17 +565,21 @@ pub(crate) fn execute(
         })
         .map(|job| Job::new(job, previous.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
+    jobs.sort_by_key(Job::running);
     let mut result = collect(&mut jobs, &input, base, budget);
+    if result.is_ok() && jobs.iter().any(Job::running) {
+        result = Err(Outcome::JobRunning);
+    }
     if result.is_ok() && metadata["coverage"]["incomplete"] == true {
         result = Err(Outcome::IncompleteRead);
     }
     for job in &mut jobs {
         job.align();
     }
-    print_jobs(&jobs, out).map_err(|error| {
+    let printed = print_jobs(&jobs, out).map_err(|error| {
         ProviderError::new("incomplete-read", format!("cannot write job logs: {error}"))
-    })?;
-    let error = result.err().map(Outcome::error);
+    });
+    let error = printed.err().or(result.err().map(Outcome::error));
     let limit = STDERR_LIMIT.saturating_sub(error.as_ref().map_or(0, |e| e.message().len() + 1));
     let hints = hints(&input, attempt, sha, &jobs, limit)?;
     if !hints.is_empty() {
