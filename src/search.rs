@@ -353,7 +353,7 @@ fn code_not_searchable(owner: &str, repo: &str, query: &str) -> ProviderError {
     ProviderError::new(
         "incomplete-results",
         format!(
-            "GitHub found nothing and says its own search was incomplete, so this does not show that the words are absent. The same search will most likely say the same again. Clone the repository and search the files: `git clone https://github.com/{owner}/{repo}`, then `rg {words} {repo}`"
+            "GitHub found nothing and says its own search was incomplete, so this does not show that the words are absent. The same search will most likely say the same again. Clone the repository and search the files: `git clone https://github.com/{owner}/{repo}`, then `rg -i {words} {repo}`"
         ),
     )
 }
@@ -434,6 +434,7 @@ fn project(id: &str, fields: &str, item: Value) -> Result<Option<Value>, Provide
             "pushedAt" => "pushed_at",
             "isDraft" => "draft",
             "closedAt" => "closed_at",
+            "url" => "html_url",
             _ => field,
         };
         let value = if field == "repository"
@@ -635,7 +636,7 @@ mod tests {
             assert_eq!(error.code(), "incomplete-results");
             assert!(
                 error.message().ends_with(&format!(
-                    "`git clone https://github.com/octo/hello`, then `rg {words} hello`"
+                    "`git clone https://github.com/octo/hello`, then `rg -i {words} hello`"
                 )),
                 "{query}: {}",
                 error.message()

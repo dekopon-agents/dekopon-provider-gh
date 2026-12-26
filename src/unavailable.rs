@@ -215,10 +215,14 @@ fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
                     help.push_str(&format!("  gh {path} --{name}{short} ({})\n", entry.reason));
                 }
             }
-            Kind::UnscopedSearch => help.push_str(&format!(
-                "  gh {path} without --owner or -R ({})\n",
-                entry.reason
-            )),
+            Kind::UnscopedSearch => {
+                let scope = if path == "search repos" {
+                    "--owner"
+                } else {
+                    "--owner or -R"
+                };
+                help.push_str(&format!("  gh {path} without {scope} ({})\n", entry.reason));
+            }
         }
     }
     if jq {
