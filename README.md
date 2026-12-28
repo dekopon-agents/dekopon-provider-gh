@@ -2,7 +2,7 @@
 
 The GitHub provider for [Dekopon](https://github.com/dekopon-agents/dekopon), as a WebAssembly component.
 
-The provider exposes 46 purpose-specific capabilities and one separate opt-in GraphQL grant.
+The provider exposes 48 purpose-specific capabilities and one separate opt-in GraphQL grant.
 **Granting `gh.graphql.execute` allows agent-written queries and mutations with the full
 GraphQL permissions of the bound GitHub credential.** [Operator guidance](#agent-written-graphql)
 
@@ -218,6 +218,7 @@ keeps [its own sentences](#single-file-writes-on-an-explicit-branch).
 | `gh.content.write` | external-write |
 | `gh.branch.create` / `gh.commit.create` / `gh.pull-request.create` | external-write, separate grants |
 | `gh.pull-request.list` / `.read` / `.read-linked` / `.diff` / `.status` | read-only |
+| `gh.pull-request.label-add` / `.label-remove` | external-write, [separate grants](#pull-request-labels) |
 | `gh.pull-request.approve` | external-write (GraphQL) |
 | `gh.pull-request.comment` / `.request-changes` / `.merge` | external-write |
 | `gh.repo.read` / `gh.repo.list` / `gh.branch.read` / `gh.commit.read` / `gh.user.read` / `gh.user-self.read` | read-only |
@@ -343,7 +344,7 @@ kind. `gh auth status --active` (`-a`) is a no-op for the single broker-bound cr
 `_cliOutput` selection follows the existing command convention; it adds no HTTP authority.
 
 GraphQL requests use `POST` in `allowedMethods`. Purpose-specific commands use provider-owned
-documents. The `gh.graphql.execute` grant accepts caller-supplied documents. There are now forty-seven production capabilities.
+documents. The `gh.graphql.execute` grant accepts caller-supplied documents.
 
 For fine-grained PATs and GitHub App installations, grant repository permissions for the
 capabilities you enable (Read unless marked Write):
@@ -370,6 +371,7 @@ capabilities you enable (Read unless marked Write):
 | `gh.content.read`, `gh.branch.read`, `gh.commit.read` | Contents: Read |
 | `gh.content.write`, `gh.branch.create`, `gh.commit.create` | Contents: Write |
 | `gh.pull-request.create` | Pull requests: Write |
+| `gh.pull-request.label-add`, `gh.pull-request.label-remove` | [Pull requests or Contents: Read](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) plus [Issues or Pull requests: Write](https://docs.github.com/en/rest/issues/labels) |
 | `gh.pull-request.list`, `.read` | Pull requests: Read |
 | `gh.pull-request.diff` | Pull requests: Read; Contents: Read to name the guides |
 | `gh.pull-request.status` | Pull requests: Read; Actions: Read; Commit statuses: Read; Checks: Read (GitHub Apps only; fine-grained PATs have none, classic PATs use `repo`) |
@@ -743,13 +745,74 @@ method.
 | `gh.cache.delete` | external-write | GET, DELETE | 31 | Actions: Write |
 
 The provider and isolated fixture use published Dekopon 0.106.0 dependencies.
-The SDK supports up to 64 capabilities; this provider exports 47.
+The SDK supports up to 64 capabilities; this provider exports 49.
 
 Batch 4b recorded four authenticated GETs against `dekopon-agents/gh-parity-scratch`
 with cassette `4308b585`: repository, empty workflow/cache lists and a missing workflow
 read. Scratch has no workflows, so successful workflow/YAML reads and every write are
 covered by scripts, not claimed as live evidence. `tests/cassettes/actions-b4b/` replays
 these reads through the production component and shares the credential-window redaction test.
+
+## Pull request labels
+
+```sh
+gh pr edit 7 -R octo/hello --add-label team:blue --add-label ready
+gh pr edit https://github.com/octo/hello/pull/7 --remove-label team:blue,ready
+```
+
+Use one direction per invocation. Both Medium risk grants take `owner`, `repo`, `number` and
+an ordered `labels` array of 1–20 names up to 50 characters each. Neither needs GraphQL.
+Set `allowedHosts` to `[api.github.com]` and allow one request plus one per name (up to 21).
+Both start with `GET /repos/OWNER/REPO/pulls/NUMBER` and verify the returned pull number.
+An issue number cannot pass this check.
+
+- `gh.pull-request.label-add` needs GET and POST. Each POST carries just one name in
+  `{"labels":["team:blue"]}`. GitHub may create a missing label. Put a label that starts work last.
+- `gh.pull-request.label-remove` needs GET and DELETE. Only a read confirming absence skips
+  a DELETE. A missing labels field proves nothing. A DELETE 404 fails because the label may
+  have changed or the credential may have lost access.
+
+Stdout lists completed writes in `done`. For cleanup, save only the successful adds listed in
+`absentBefore` (confirmed missing at the initial read). Removals list skips in `alreadyAbsent`.
+Concurrent edits can change that snapshot. On the first write error the command stops, keeps
+the failure and names the label in `refused` (host denial) or `failed`. Check state before
+retrying an uncertain write.
+
+A colon in `team:blue` stays literal. Names such as `area x/y:z` need one encoded segment
+(`area%20x%2Fy%3Az`). The 0.106.0 secret-use binding refuses paths containing percent
+escapes before sending them. Tests without that binding verify encoding and policy decisions
+but cannot establish delivery of an encoded DELETE with a bound credential.
+
+Place these Cedar rules alongside separate permits for the desired actions. They restrict both
+to `octo/hello` and allow only `team:blue` and `ready`. The add rule checks the singleton
+JSON array (a set in Cedar). The remove rule checks the path.
+
+```cedar
+@id("add-named-labels")
+forbid(principal, action == Dekopon::Action::"gh.pull-request.label-add", resource)
+when { context has request }
+unless { context.request.url.host == "api.github.com"
+    && !(context.request.url has query)
+    && ((context.request.method == "GET"
+         && context.request.url.path like "/repos/octo/hello/pulls/*")
+        || (context.request.method == "POST"
+            && context.request.url.path like "/repos/octo/hello/issues/*/labels"
+            && context.request has body
+            && context.request.body has labels
+            && (context.request.body.labels == ["team:blue"]
+                || context.request.body.labels == ["ready"]))) };
+
+@id("remove-named-labels")
+forbid(principal, action == Dekopon::Action::"gh.pull-request.label-remove", resource)
+when { context has request }
+unless { context.request.url.host == "api.github.com"
+    && !(context.request.url has query)
+    && ((context.request.method == "GET"
+         && context.request.url.path like "/repos/octo/hello/pulls/*")
+        || (context.request.method == "DELETE"
+            && (context.request.url.path like "/repos/octo/hello/issues/*/labels/team:blue"
+                || context.request.url.path like "/repos/octo/hello/issues/*/labels/ready"))) };
+```
 
 ## Single-file writes on an explicit branch
 

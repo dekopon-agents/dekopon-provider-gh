@@ -873,6 +873,38 @@ const PULL_REQUESTS: &[Leaf] = &[
         },
     },
     Leaf {
+        name: "edit",
+        about: "Add or remove pull request labels in order",
+        grammar: |command| {
+            command
+                .arg(
+                    Arg::new("pull")
+                        .required(true)
+                        .value_name("NUMBER|URL")
+                        .help("Pull request number with -R, or a GitHub pull request URL"),
+                )
+                .arg(repo_arg(false))
+                .args([
+                    ("add-label", "Add labels with gh.pull-request.label-add"),
+                    ("remove-label", "Remove labels with gh.pull-request.label-remove"),
+                ].map(|(flag, help)| {
+                    Arg::new(flag)
+                        .long(flag)
+                        .help(help)
+                        .action(ArgAction::Append)
+                        .value_delimiter(',')
+                        .value_name("NAME")
+                }))
+                .after_help(format!(
+                    "Repeat one flag or separate names with commas (up to {} labels).
+One GET verifies the pull request, then at most one write per label. Writes stop at the first failure.
+  gh pr edit 7 -R octo/hello --add-label team:blue,ready
+  gh pr edit https://github.com/octo/hello/pull/7 --remove-label team:blue",
+                    crate::MAX_LABELS
+                ))
+        },
+    },
+    Leaf {
         name: "review",
         about: "Submit a review pinned to the verified head SHA",
         grammar: |command| {
@@ -1169,6 +1201,31 @@ fn dispatch(
             }
             insert_repo_and_number(&mut input, matches)?;
             ids::PR_STATUS
+        }
+        ("pr", "edit") => {
+            let (id, names) = match (
+                matches.get_many::<String>("add-label"),
+                matches.get_many::<String>("remove-label"),
+            ) {
+                (Some(names), None) => (ids::PR_LABEL_ADD, names),
+                (None, Some(names)) => (ids::PR_LABEL_REMOVE, names),
+                (Some(_), Some(_)) => {
+                    return Err(usage(
+                        "gh pr edit: run --add-label first, then run gh pr edit again with --remove-label",
+                    ));
+                }
+                (None, None) => {
+                    return Err(usage(
+                        "gh pr edit: supply --add-label NAME or --remove-label NAME",
+                    ));
+                }
+            };
+            let names = names.cloned().collect::<Vec<_>>();
+            crate::labels::validate_names(&names)
+                .map_err(|error| usage(format!("gh pr edit: {error}")))?;
+            insert_edit_target(&mut input, matches)?;
+            input.insert("labels".into(), json!(names));
+            id
         }
         ("pr", "review") => {
             insert_repo_and_number(&mut input, matches)?;
@@ -1627,6 +1684,8 @@ pub(crate) const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("pr", "view", ids::PR_READ),
     ("pr", "diff", ids::PR_DIFF),
     ("pr", "checks", ids::PR_STATUS),
+    ("pr", "edit", ids::PR_LABEL_ADD),
+    ("pr", "edit", ids::PR_LABEL_REMOVE),
     ("pr", "review", ids::PR_APPROVE),
     ("pr", "review", ids::PR_COMMENT),
     ("pr", "review", ids::PR_REQUEST_CHANGES),
@@ -1652,6 +1711,49 @@ pub(crate) const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("search", "code", ids::SEARCH_CODE),
     ("search", "commits", ids::SEARCH_COMMITS),
 ];
+
+fn insert_edit_target(
+    input: &mut Map<String, Value>,
+    matches: &ArgMatches,
+) -> Result<(), ProviderError> {
+    let target = required_text(matches, "pull")?;
+    let repo = matches.get_one::<String>("repo");
+    let selector = || {
+        usage("gh pr edit: use NUMBER -R OWNER/REPO or https://github.com/OWNER/REPO/pull/NUMBER")
+    };
+    let (slug, number) = match target.strip_prefix("https://github.com/") {
+        Some(path) => {
+            let (slug, number) = path
+                .strip_suffix('/')
+                .unwrap_or(path)
+                .rsplit_once("/pull/")
+                .ok_or_else(selector)?;
+            if repo.is_some_and(|given| !given.eq_ignore_ascii_case(slug)) {
+                return Err(usage(
+                    "gh pr edit: -R conflicts with the pull request URL. Use the URL alone",
+                ));
+            }
+            (slug, number)
+        }
+        None => (repo.ok_or_else(selector)?.as_str(), target.as_str()),
+    };
+    let (owner, repo) = parse_repo(slug)?;
+    let number = number.parse::<u32>().map_err(|error| {
+        usage(format!(
+            "gh pr edit: use a numeric pull request ID ({error})"
+        ))
+    })?;
+    if crate::validate_number(number).is_err() {
+        return Err(usage(format!(
+            "gh pr edit: use a pull request number from 1 to {}",
+            crate::MAX_NUMBER
+        )));
+    }
+    input.insert("owner".into(), Value::String(owner));
+    input.insert("repo".into(), Value::String(repo));
+    input.insert("number".into(), Value::from(number));
+    Ok(())
+}
 
 fn insert_repo(input: &mut Map<String, Value>, matches: &ArgMatches) -> Result<(), ProviderError> {
     let slug = required_text(matches, "repo")?;
@@ -2041,6 +2143,22 @@ mod tests {
                 &["pr", "checks", "7", "-R", "o/r"],
                 "gh.pull-request.status",
                 json!({"owner": "o", "repo": "r", "number": 7}),
+            ),
+            (
+                &["pr", "edit", "7", "-R", "o/r", "--add-label", "one,two"],
+                "gh.pull-request.label-add",
+                json!({"owner":"o","repo":"r","number":7,"labels":["one","two"]}),
+            ),
+            (
+                &[
+                    "pr",
+                    "edit",
+                    "https://github.com/o/pull/pull/42",
+                    "--remove-label",
+                    "one",
+                ],
+                "gh.pull-request.label-remove",
+                json!({"owner":"o","repo":"pull","number":42,"labels":["one"]}),
             ),
             (
                 &["pr", "review", "7", "-R", "o/r", "--approve"],

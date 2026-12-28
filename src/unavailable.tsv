@@ -97,6 +97,8 @@ flag	search repos	X7	jq/q:value template/t:value
 flag	accessibility	W5	web/w:bool		a11y
 flag	issue comment	W8-upload	attach:value
 flag	pr create	W8-upload	attach:value
+flag	pr edit	W8-upload	attach:value
+flag	pr edit	B1	title/t:value body/b:value body-file/F:value base/B:value add-reviewer:value remove-reviewer:value add-assignee:value remove-assignee:value add-project:value remove-project:value milestone/m:value remove-milestone:bool
 unlisted	pr checks	B1	required:bool
 unlisted	pr merge	B1	admin:bool author-email:value auto:bool delete-branch:bool disable-auto:bool queue:bool
 unlisted	repo read-file	W8	output:value
@@ -152,7 +154,6 @@ absent	issue unlock	-
 absent	issue unpin	-
 absent	pr close	-
 absent	pr comment	-
-absent	pr edit	-
 absent	pr lock	-
 absent	pr ready	-
 absent	pr reopen	-

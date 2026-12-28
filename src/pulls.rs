@@ -75,7 +75,7 @@ pub(crate) fn fetch_pull(
     fetch_pull_with_raw(send, base, owner, repo, number).map(|(pull, _, _)| pull)
 }
 
-fn fetch_pull_with_raw(
+pub(crate) fn fetch_pull_with_raw(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
     owner: &str,

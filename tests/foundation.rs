@@ -35,8 +35,8 @@ fn valid_refusal_argv(command: &str) -> Vec<String> {
     let args: &[&str] = match command {
         "workflow list" | "cache list" | "run list" | "pr list" | "issue list"
         | "repo read-dir" => &["-R", "octo/hello"],
-        "workflow view" | "run view" | "pr view" | "pr checks" | "pr diff" | "issue view"
-        | "issue comment" => &["7", "-R", "octo/hello"],
+        "workflow view" | "run view" | "pr view" | "pr checks" | "pr diff" | "pr edit"
+        | "issue view" | "issue comment" => &["7", "-R", "octo/hello"],
         "repo read-file" => &["README.md", "-R", "octo/hello"],
         "repo view" => &["octo/hello"],
         "repo list" => &["octo"],

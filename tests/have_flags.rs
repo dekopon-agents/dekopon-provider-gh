@@ -2252,3 +2252,164 @@ async fn a_branch_list_refuses_bad_input_before_http_and_prints_no_rows_from_a_b
     );
     assert!(stdout.is_empty());
 }
+
+#[path = "support/labels.rs"]
+mod labels;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_edit_verifies_the_pull_then_writes_one_label_at_a_time_in_argument_order() {
+    use labels::*;
+    for (args, id, expected, steps, receipt) in [
+        (
+            vec![
+                "7",
+                "-R",
+                "octo/hello",
+                "--add-label",
+                "first,team:blue",
+                "--add-label",
+                "ready",
+            ],
+            ADD,
+            input(&["first", "team:blue", "ready"]),
+            vec![
+                pull(&["First"]),
+                post("first"),
+                post("team:blue"),
+                post("ready"),
+            ],
+            json!({"done":["first","team:blue","ready"],"absentBefore":["team:blue","ready"]}),
+        ),
+        (
+            vec![
+                "https://github.com/octo/hello/pull/7",
+                "--remove-label",
+                "team:blue,missing",
+                "--remove-label",
+                "area x/y:z",
+            ],
+            REMOVE,
+            input(&["team:blue", "missing", "area x/y:z"]),
+            vec![
+                pull(&["area x/y:z", "team:blue", "other"]),
+                delete("team:blue"),
+                delete("area%20x%2Fy%3Az"),
+            ],
+            json!({"done":["team:blue","area x/y:z"],"alreadyAbsent":["missing"]}),
+        ),
+    ] {
+        let argv = ["pr", "edit"]
+            .into_iter()
+            .chain(args)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let outcome = registry()
+            .await
+            .run_command("gh", &argv, false)
+            .await
+            .unwrap();
+        let CommandRunOutcome::Proposed {
+            capability, input, ..
+        } = outcome
+        else {
+            panic!("expected label proposal: {outcome:?}")
+        };
+        assert_eq!(capability.as_str(), id);
+        assert_eq!(input, expected);
+        let (status, stderr, stdout) = invoke(id, input, steps).await;
+        assert_eq!((status, stderr), (0, String::new()));
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), receipt);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn label_edits_stop_at_an_issue_failed_read_or_wrong_pull_number() {
+    use labels::*;
+    for id in [ADD, REMOVE] {
+        for (status, number, message) in [
+            (404, 7, "not found, or not visible to this credential\n"),
+            (
+                401,
+                7,
+                "credential rejected: expired, revoked or malformed\n",
+            ),
+            (200, 8, "endpoint returned an invalid resource\n"),
+        ] {
+            let mut read = pull(&["ready"]);
+            read["response"]["status"] = json!(status);
+            read["response"]["body"]["json"]["number"] = json!(number);
+            let (exit, stderr, stdout) = invoke(id, input(&["ready"]), vec![read]).await;
+            assert_eq!(exit, 3);
+            assert_eq!(stderr, message);
+            assert!(stdout.is_empty());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn label_removal_needs_evidence_to_skip_and_a_delete_404_stops_the_batch() {
+    use labels::*;
+    let read = pull(&["first", "second", "third"]);
+    let mut unknown = read.clone();
+    unknown["response"]["body"]["json"]
+        .as_object_mut()
+        .unwrap()
+        .remove("labels");
+    for pull in [read, unknown] {
+        let mut failure = delete("second");
+        failure["response"]["status"] = json!(404);
+        let (status, stderr, stdout) = invoke(
+            REMOVE,
+            input(&["first", "second", "third"]),
+            vec![pull, delete("first"), failure],
+        )
+        .await;
+        assert_eq!(status, 3);
+        assert_eq!(stderr, "not found, or not visible to this credential\n");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!({"done":["first"],"failed":"second","alreadyAbsent":[]})
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_label_add_preserves_progress_without_retrying() {
+    use labels::*;
+    let mut failure = post("second");
+    failure["response"]["status"] = json!(503);
+    let (exit, stderr, stdout) = invoke(
+        ADD,
+        input(&["first", "second", "third"]),
+        vec![pull(&[]), post("first"), failure],
+    )
+    .await;
+    assert_eq!(exit, 5);
+    assert_eq!(
+        stderr,
+        "write outcome is unknown, read state first (HTTP 503)\n"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({"done":["first"],"absentBefore":["first"],"failed":"second"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_label_calls_refuse_direction_overrides_and_invalid_batches_before_http() {
+    use labels::*;
+    for (id, field) in [(ADD, "removeLabels"), (REMOVE, "addLabels")] {
+        let mut mixed = input(&["first"]);
+        mixed[field] = json!(["other"]);
+        let (exit, stderr, stdout) = invoke(id, mixed, vec![]).await;
+        assert_eq!(exit, 2);
+        assert!(stderr.contains(field), "{stderr}");
+        assert!(stdout.is_empty());
+        for names in [&[][..], &["first", ""], &["first", ".."], &["a"; 21]] {
+            let (exit, stderr, stdout) = invoke(id, input(names), vec![]).await;
+            assert_eq!(exit, 2);
+            assert!(stderr.contains("supply 1–20 nonblank labels"), "{stderr}");
+            assert!(stdout.is_empty());
+        }
+    }
+}

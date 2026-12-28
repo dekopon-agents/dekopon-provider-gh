@@ -44,7 +44,7 @@ fn input_schema(value: Value) -> Schema {
 // The established per-capability schemas remain the model-facing contract. Each typed input
 // has its own schema and keeps the existing native validation at the HTTP boundary.
 macro_rules! capability {
-    ($name:ident, $input:ident, $id:expr, $short:expr, $description:expr, $handler:path, $effect:expr, $risk:expr) => {
+    ($name:ident, $input:ident, $id:expr, $short:expr, $description:expr, $handler:path $(=> $operation:path)?, $effect:expr, $risk:expr) => {
         #[derive(Serialize)]
         #[serde(transparent)]
         pub struct $input(Value);
@@ -134,7 +134,7 @@ macro_rules! capability {
                         input["_cli"] = Value::String(fields.clone());
                     }
                 }
-                let result = $handler(input, base, send)?;
+                let result = $handler(input, base, send $(, $operation, out)?)?;
                 if $id == crate::ids::PR_STATUS {
                     crate::output::require_checks(&result)?;
                 }
@@ -366,6 +366,26 @@ capability!(
     crate::pulls::status,
     EffectKind::ReadOnly,
     RiskLevel::Low
+);
+capability!(
+    PrLabelAdd,
+    PrLabelAddInput,
+    crate::ids::PR_LABEL_ADD,
+    "pull-request.label-add",
+    "Verify the pull request and add labels in order (one GET and one POST per name)",
+    crate::labels::edit => crate::labels::Edit::Add,
+    EffectKind::ExternalWrite,
+    RiskLevel::Medium
+);
+capability!(
+    PrLabelRemove,
+    PrLabelRemoveInput,
+    crate::ids::PR_LABEL_REMOVE,
+    "pull-request.label-remove",
+    "Verify the pull request and remove labels in order (one GET and up to one DELETE per name)",
+    crate::labels::edit => crate::labels::Edit::Remove,
+    EffectKind::ExternalWrite,
+    RiskLevel::Medium
 );
 capability!(
     PrApprove,
@@ -648,6 +668,8 @@ pub(crate) fn proposal(id: &str, input: Value) -> Proposal<Gh> {
         "gh.pull-request.read" => Proposal::to::<PrRead>(PrReadInput(input)),
         "gh.pull-request.diff" => Proposal::to::<PrDiff>(PrDiffInput(input)),
         "gh.pull-request.status" => Proposal::to::<PrStatus>(PrStatusInput(input)),
+        crate::ids::PR_LABEL_ADD => Proposal::to::<PrLabelAdd>(PrLabelAddInput(input)),
+        crate::ids::PR_LABEL_REMOVE => Proposal::to::<PrLabelRemove>(PrLabelRemoveInput(input)),
         "gh.pull-request.approve" => Proposal::to::<PrApprove>(PrApproveInput(input)),
         "gh.pull-request.comment" => Proposal::to::<PrComment>(PrCommentInput(input)),
         "gh.pull-request.request-changes" => {

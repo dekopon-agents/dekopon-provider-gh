@@ -5,8 +5,8 @@ use crate::{
     error::{ProviderError, WriteOutcome},
     github_json_request,
     graphql::{MAX_ERROR_BYTES, line},
-    invalid_input, invalid_response, is_sha, repo_schema, required_sha_property, send_get,
-    status_error, url, validate_body, validate_login, validate_repo,
+    invalid_input, invalid_response, is_sha, repo_schema, required_sha_property, send_get, url,
+    validate_body, validate_login, validate_repo, write_status_error,
 };
 use dekopon_provider_sdk::provider;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -99,13 +99,7 @@ impl Write {
         if response.status == status {
             return decode(&response.body).map_err(ProviderError::unconfirmed);
         }
-        if !(400..=499).contains(&response.status) || matches!(response.status, 408 | 499) {
-            return Err(ProviderError::unconfirmed(format_args!(
-                "HTTP {}",
-                response.status
-            )));
-        }
-        let refused = status_error(&response);
+        let refused = write_status_error(&response);
         if response.status == 422
             && let Ok(refusal) = decode::<Value>(&response.body)
         {

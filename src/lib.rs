@@ -9,7 +9,7 @@
 //!
 //! Review events are separate capabilities (`gh.pull-request.approve`, `.comment`,
 //! `.request-changes`) rather than one capability with an `event` argument, so policy can grant
-//! approval authority independently of the other two. The write capabilities pre-read their pull
+//! approval authority independently of the other two. The review capabilities pre-read their pull
 //! request and pin the observed head SHA into the write, refusing closed, merged, and
 //! (for approval) draft pull requests, and refusing when the caller's `expectedHeadSha` no longer
 //! matches — a retry against the same head converges instead of blessing new commits.
@@ -48,6 +48,7 @@ mod graphql_api;
 mod guides;
 mod issue_comments;
 mod issues;
+mod labels;
 mod list_filters;
 mod logs;
 mod output;
@@ -164,6 +165,8 @@ pub(crate) mod ids {
     pub(crate) const PR_DIFF: &str = "gh.pull-request.diff";
     pub(crate) const PR_STATUS: &str = "gh.pull-request.status";
     pub(crate) const PR_APPROVE: &str = "gh.pull-request.approve";
+    pub(crate) const PR_LABEL_ADD: &str = "gh.pull-request.label-add";
+    pub(crate) const PR_LABEL_REMOVE: &str = "gh.pull-request.label-remove";
     pub(crate) const PR_COMMENT: &str = "gh.pull-request.comment";
     pub(crate) const PR_REQUEST_CHANGES: &str = "gh.pull-request.request-changes";
     pub(crate) const PR_MERGE: &str = "gh.pull-request.merge";
@@ -218,6 +221,8 @@ impl Provider for Gh {
         typed::PrList,
         typed::PrRead,
         typed::PrLinked,
+        typed::PrLabelAdd,
+        typed::PrLabelRemove,
         typed::PrApprove,
         typed::PrComment,
         typed::PrRequestChanges,
@@ -489,6 +494,18 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
             ids::PR_READ,
             <typed::PrRead as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
             repo_schema(json!({"number": number_property()}), &["number"]),
+        ),
+        write(
+            ids::PR_LABEL_ADD,
+            <typed::PrLabelAdd as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            RiskLevel::Medium,
+            labels::schema(),
+        ),
+        write(
+            ids::PR_LABEL_REMOVE,
+            <typed::PrLabelRemove as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            RiskLevel::Medium,
+            labels::schema(),
         ),
         write(
             ids::PR_APPROVE,
@@ -1436,6 +1453,14 @@ fn http_failed(code: HttpErrorCode) -> ProviderError {
     no_answer(code, "ask for fewer items or fields")
 }
 
+fn write_status_error(response: &Response) -> ProviderError {
+    if !(400..=499).contains(&response.status) || matches!(response.status, 408 | 499) {
+        ProviderError::unconfirmed(format_args!("HTTP {}", response.status))
+    } else {
+        status_error(response)
+    }
+}
+
 fn write_failed(code: HttpErrorCode) -> ProviderError {
     match code {
         HttpErrorCode::Timeout
@@ -1974,7 +1999,7 @@ mod tests {
     fn manifest_covers_the_full_designed_surface() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
         assert_eq!(manifest.id.as_str(), "gh");
-        assert_eq!(manifest.capabilities.len(), 47);
+        assert_eq!(manifest.capabilities.len(), 49);
 
         let external_writes = manifest
             .capabilities
@@ -1997,6 +2022,8 @@ mod tests {
                 "gh.branch.create",
                 "gh.commit.create",
                 "gh.pull-request.create",
+                "gh.pull-request.label-add",
+                "gh.pull-request.label-remove",
                 "gh.pull-request.approve",
                 "gh.pull-request.comment",
                 "gh.pull-request.request-changes",
@@ -2161,7 +2188,7 @@ mod tests {
     #[test]
     fn no_capability_schema_names_an_origin() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
-        assert_eq!(manifest.capabilities.len(), 47);
+        assert_eq!(manifest.capabilities.len(), 49);
         for capability in &manifest.capabilities {
             let properties = capability.input_schema["properties"]
                 .as_object()
