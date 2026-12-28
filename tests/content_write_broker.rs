@@ -70,7 +70,20 @@ async fn broker_for(
     max_requests: u32,
     policy: &str,
 ) -> Broker<InMemoryAuditLog> {
-    let constraints = ExecutionConstraints {
+    let constraints = http_constraints(base, methods, max_requests);
+    broker_with(
+        path,
+        base,
+        BrokerHostLimits::default(),
+        (effect, risk),
+        [(capability, constraints)],
+        policy,
+    )
+    .await
+}
+
+fn http_constraints(base: &str, methods: &[&str], max_requests: u32) -> ExecutionConstraints {
+    ExecutionConstraints {
         timeout_ms: 10000,
         http: Some(HttpConstraints {
             allowed_hosts: vec![
@@ -92,16 +105,7 @@ async fn broker_for(
         asset: None,
         storage: None,
         secret_use: None,
-    };
-    broker_with(
-        path,
-        base,
-        BrokerHostLimits::default(),
-        (effect, risk),
-        [(capability, constraints)],
-        policy,
-    )
-    .await
+    }
 }
 
 async fn broker_with<'a>(
@@ -734,3 +738,122 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
 
 #[path = "support/proposals.rs"]
 mod proposals;
+
+#[path = "support/labels.rs"]
+mod labels;
+
+async fn label_broker(base: &str, permitted: &str) -> Broker<InMemoryAuditLog> {
+    let (_, section) = include_str!("../README.md")
+        .split_once("## Pull request labels\n")
+        .unwrap();
+    let (_, policy) = section.split_once("```cedar\n").unwrap();
+    let (fences, _) = policy.split_once("```").unwrap();
+    let (agent, _) = include_str!("../examples/content-write/policies.cedar")
+        .split_once("@id(\"run-file-write\")")
+        .unwrap();
+    let policy = format!(
+        r#"{agent}@id("label-editor")
+permit(principal == Dekopon::Principal::"content-writer",
+       action == Dekopon::Action::"{permitted}",
+       resource == Dekopon::Provider::"gh")
+when {{ context.via == "content-write-gateway" && context.agent == "content-writer" }};
+{fences}"#
+    );
+    broker_with(
+        &component(),
+        base,
+        BrokerHostLimits::default(),
+        (EffectKind::ExternalWrite, RiskLevel::Medium),
+        [
+            (labels::ADD, http_constraints(base, &["GET", "POST"], 4)),
+            (
+                labels::REMOVE,
+                http_constraints(base, &["GET", "DELETE"], 4),
+            ),
+        ],
+        &policy,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_readme_label_policy_limits_each_grant_to_its_direction_repository_and_names() {
+    use labels::*;
+    for (id, opposite, steps) in [
+        (
+            ADD,
+            REMOVE,
+            vec![pull(&[]), post("team:blue"), post("ready"), pull(&[])],
+        ),
+        (
+            REMOVE,
+            ADD,
+            vec![
+                pull(&["team:blue", "ready"]),
+                delete("team:blue"),
+                delete("ready"),
+                pull(&["other"]),
+            ],
+        ),
+    ] {
+        let server = github::GitHub::start(steps).await.unwrap();
+        let broker = label_broker(&server.base, id).await;
+        let allowed = input(&["team:blue", "ready"]);
+        let invoke_label =
+            |id, input| invoke_for(&broker, "content-writer", "content-writer", id, input);
+        let (result, stdout) = invoke_label(opposite, allowed.clone()).await;
+        assert_eq!(result.outcome, InvocationOutcome::Denied, "{result:?}");
+        assert!(stdout.is_empty());
+        assert_eq!(server.egress(), 0);
+
+        let mut elsewhere = allowed.clone();
+        elsewhere["repo"] = json!("elsewhere");
+        let (result, stdout) = invoke_label(id, elsewhere).await;
+        assert_eq!(result.error.as_deref(), Some("denied"), "{result:?}");
+        assert!(stdout.is_empty());
+        assert_eq!(server.egress(), 0);
+
+        let (result, stdout) = invoke_label(id, allowed).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap()["done"],
+            json!(["team:blue", "ready"])
+        );
+        assert_eq!(server.egress(), 3);
+
+        let (result, stdout) = invoke_label(id, input(&["other"])).await;
+        assert_eq!(result.error.as_deref(), Some("denied"), "{result:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap()["refused"],
+            "other"
+        );
+        server.finish().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_denied_second_add_keeps_the_first_label_on_stdout_and_stops_before_the_third() {
+    use labels::*;
+    let server = github::GitHub::start(vec![pull(&[]), post("team:blue")])
+        .await
+        .unwrap();
+    let broker = label_broker(&server.base, ADD).await;
+    let (result, stdout) = invoke_for(
+        &broker,
+        "content-writer",
+        "content-writer",
+        ADD,
+        input(&["team:blue", "other", "ready"]),
+    )
+    .await;
+    assert_eq!(result.outcome, InvocationOutcome::Failed, "{result:?}");
+    assert_eq!(result.error.as_deref(), Some("denied"), "{result:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({
+            "done":["team:blue"], "absentBefore":["team:blue"], "refused":"other"
+        })
+    );
+    assert_eq!(server.egress(), 2);
+    server.finish().await.unwrap();
+}

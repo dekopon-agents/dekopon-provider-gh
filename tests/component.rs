@@ -15,7 +15,7 @@ fn component() -> std::path::PathBuf {
 #[test]
 fn manifest_keeps_read_and_write_grants_independent() {
     let manifest = provider::manifest::<Gh>().expect("closed manifest");
-    assert_eq!(manifest.capabilities.len(), 47);
+    assert_eq!(manifest.capabilities.len(), 49);
     assert!(
         manifest
             .capabilities
@@ -51,6 +51,8 @@ fn manifest_keeps_read_and_write_grants_independent() {
         "gh.workflow.enable",
         "gh.workflow.disable",
         "gh.cache.delete",
+        "gh.pull-request.label-add",
+        "gh.pull-request.label-remove",
         "gh.pull-request.approve",
         "gh.pull-request.comment",
         "gh.pull-request.request-changes",

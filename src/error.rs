@@ -58,6 +58,10 @@ impl ProviderError {
             message: message.into(),
         }
     }
+    pub(crate) fn with_context(mut self, context: String) -> Self {
+        self.message = format!("{} ({context})", self.message);
+        self
+    }
     pub(crate) fn unconfirmed(cause: impl fmt::Display) -> Self {
         Self {
             code: ErrorCode::Write(WriteOutcome::Unknown),

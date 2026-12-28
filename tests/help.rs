@@ -294,10 +294,6 @@ fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
             "pr -R octo/hello ready 7",
             "gh pr ready: not available here.",
         ),
-        (
-            "pr edit 7 --attach a.png",
-            "gh pr edit: not available here.",
-        ),
         ("issue new --editor", "gh issue create: not available here."),
         ("repo fork --clone", "gh repo fork: not available here."),
         ("repo help fork", "gh repo fork: not available here."),
@@ -757,6 +753,85 @@ fn the_rerun_help_and_red_check_skill_say_how_to_judge_a_failed_check_and_allow_
         assert!(
             matches!(outcome, CommandRunOutcome::Proposed { .. }),
             "{command}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn pr_edit_shows_both_directions_and_refuses_mixed_or_unsupported_edits_before_proposal() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    let help = page(&runtime, &registry, &["pr", "edit", "--help"]);
+    eprintln!("{help}");
+    assert!(help.contains("gh pr edit 7 -R octo/hello --add-label team:blue,ready"));
+    assert!(
+        help.contains("gh pr edit https://github.com/octo/hello/pull/7 --remove-label team:blue")
+    );
+    for (command, message) in [
+        (
+            "7 -R octo/hello --remove-label a --add-label b",
+            "run --add-label first, then run gh pr edit again with --remove-label",
+        ),
+        (
+            "7 -R octo/hello",
+            "supply --add-label NAME or --remove-label NAME",
+        ),
+        (
+            "7 --add-label ready",
+            "use NUMBER -R OWNER/REPO or https://github.com/OWNER/REPO/pull/NUMBER",
+        ),
+        (
+            "0 -R octo/hello --add-label ready",
+            "use a pull request number from 1 to 1000000",
+        ),
+        (
+            "abc -R octo/hello --add-label ready",
+            "use a numeric pull request ID (invalid digit found in string)",
+        ),
+        (
+            "https://github.com/octo/hello/pull/7 -R octo/other --add-label ready",
+            "-R conflicts with the pull request URL. Use the URL alone",
+        ),
+        (
+            "https://github.com/octo/hello/issues/7 --remove-label ready",
+            "use NUMBER -R OWNER/REPO or https://github.com/OWNER/REPO/pull/NUMBER",
+        ),
+        (
+            "7 -R octo/hello --add-label first,,last",
+            "supply 1–20 nonblank labels of up to 50 characters each, without controls or dot segments",
+        ),
+    ] {
+        let args = ["pr", "edit"]
+            .into_iter()
+            .chain(command.split_whitespace())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refused(&runtime, &registry, &args),
+            format!("gh pr edit: {message}")
+        );
+    }
+    for (flag, reason) in [
+        ("--title", "not built"),
+        ("--body", "not built"),
+        ("--add-reviewer", "not built"),
+        ("--remove-assignee", "not built"),
+        ("--milestone", "not built"),
+        ("--attach", "needs local file access"),
+    ] {
+        let args = [
+            "pr",
+            "edit",
+            "7",
+            "-R",
+            "octo/hello",
+            "--add-label",
+            "ready",
+            flag,
+            "value",
+        ];
+        assert_eq!(
+            refused(&runtime, &registry, &args),
+            format!("gh pr edit {flag}: not available in this environment ({reason})")
         );
     }
 }

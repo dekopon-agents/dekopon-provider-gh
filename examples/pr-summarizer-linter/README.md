@@ -404,3 +404,7 @@ The separate [proposal bindings](../proposals/constraints.yaml) and
 
 The root README documents the optional writer's exit-status/stderr outcomes and how to handle
 broker timeouts before deciding whether another write is appropriate.
+
+This reviewer has neither `gh.pull-request.label-add` nor `gh.pull-request.label-remove`.
+The [pull request label example](../../README.md#pull-request-labels) shows how to
+grant each direction separately and limit both to named labels in one repository.
