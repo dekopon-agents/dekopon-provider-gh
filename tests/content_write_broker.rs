@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
     ConstraintCatalog, ConstraintSet, IdentityDirectory, InMemoryAuditLog, InvocationRequest,
@@ -272,7 +274,9 @@ async fn invoke_with_stdin(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn real_broker_pins_identity_file_and_branch_before_any_egress() {
-    let server = github::GitHub::start(vec![step(201)]).await;
+    let server = github::GitHub::start(vec![step(201)])
+        .await
+        .expect("start HTTP script");
     let broker = broker(&component(), &server.base).await;
     for (principal, agent, field, value) in [
         ("other", "content-writer", "owner", "octo"),
@@ -300,13 +304,15 @@ async fn real_broker_pins_identity_file_and_branch_before_any_egress() {
         serde_json::from_slice::<Value>(&stdout).expect("output")["commitSha"],
         "c".repeat(40)
     );
-    server.finish().await;
+    server.finish().await.expect("HTTP script completed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn real_broker_denies_opaque_malformed_missing_and_query_requests_with_zero_egress() {
     let fixture = fixture::build(Some("content_write_fence"));
-    let server = github::GitHub::start(vec![step(201)]).await;
+    let server = github::GitHub::start(vec![step(201)])
+        .await
+        .expect("start HTTP script");
     let broker = broker(&fixture, &server.base).await;
     let uri = format!(
         "{}/repos/octo/config/contents/config/mutable/agent.yaml",
@@ -371,7 +377,7 @@ async fn real_broker_denies_opaque_malformed_missing_and_query_requests_with_zer
     .await;
     assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
     assert_eq!(server.egress(), 1);
-    server.finish().await;
+    server.finish().await.expect("HTTP script completed");
 }
 
 #[path = "support/content_write_outcomes.rs"]
@@ -381,7 +387,9 @@ mod outcomes;
 async fn real_broker_write_failures_keep_status_and_message_without_retry() {
     let mut statuses = Vec::new();
     for case in outcomes::CASES {
-        let server = github::GitHub::start(vec![step(case.http_status)]).await;
+        let server = github::GitHub::start(vec![step(case.http_status)])
+            .await
+            .expect("start HTTP script");
         let broker = broker(&component(), &server.base).await;
         let (result, stdout) = invoke(&broker, "content-writer", "content-writer", input()).await;
         assert_ne!(result.outcome, InvocationOutcome::Succeeded);
@@ -394,7 +402,7 @@ async fn real_broker_write_failures_keep_status_and_message_without_retry() {
             case.stderr
         );
         assert_eq!(server.egress(), 1);
-        server.finish().await;
+        server.finish().await.expect("HTTP script completed");
     }
     let unknown = statuses.pop().expect("transport outcome");
     assert!(statuses[..4].iter().all(|status| *status != unknown));
@@ -415,7 +423,9 @@ async fn real_broker_confirmed_writes_with_unreadable_replies_are_unknown() {
                 exchange["request"]["body"]["json"]["sha"] = value["sha"].clone();
             }
             exchange["response"]["body"] = json!({"text":body});
-            let server = github::GitHub::start(vec![exchange]).await;
+            let server = github::GitHub::start(vec![exchange])
+                .await
+                .expect("start HTTP script");
             let broker = broker(&component(), &server.base).await;
             let (result, stdout) = invoke(&broker, "content-writer", "content-writer", value).await;
             assert_ne!(result.outcome, InvocationOutcome::Succeeded);
@@ -426,7 +436,7 @@ async fn real_broker_confirmed_writes_with_unreadable_replies_are_unknown() {
             );
             assert!(stdout.is_empty());
             assert_eq!(server.egress(), 1);
-            server.finish().await;
+            server.finish().await.expect("HTTP script completed");
         }
     }
 }
@@ -466,7 +476,9 @@ async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_an
         (1, vec![read(404)], None),
     ] {
         let expected = steps.len();
-        let server = github::GitHub::start(steps).await;
+        let server = github::GitHub::start(steps)
+            .await
+            .expect("start HTTP script");
         let broker = broker_for(
             &component(),
             &server.base,
@@ -498,7 +510,7 @@ async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_an
         }
         assert!(stdout.is_empty());
         assert_eq!(server.egress(), expected);
-        server.finish().await;
+        server.finish().await.expect("HTTP script completed");
     }
 }
 
@@ -523,7 +535,8 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
         get("/repos/octo/config/branches", json!([main])),
         get("/repos/octo/config/branches/main", main.clone()),
     ])
-    .await;
+    .await
+    .expect("start HTTP script");
     let broker = broker_for(
         &component(),
         &server.base,
@@ -569,7 +582,7 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
             printed
         );
     }
-    server.finish().await;
+    server.finish().await.expect("HTTP script completed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -621,7 +634,9 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
             steps.push(json!({"request":{"method":"POST","path":"/repos/octo/hello/actions/runs/7/rerun-failed-jobs","headers":{"accept":"application/vnd.github+json"},"body":{"json":{"enable_debug_logging":false}}},
                 "response":{"status":201,"headers":{},"body":null}}));
         }
-        let server = github::GitHub::start(steps).await;
+        let server = github::GitHub::start(steps)
+            .await
+            .expect("start HTTP script");
         let broker = broker_for(
             &component(),
             &server.base,
@@ -646,7 +661,7 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
             "{file} {event}: {result:?}"
         );
         assert_eq!(stdout.is_empty(), !allowed);
-        server.finish().await;
+        server.finish().await.expect("HTTP script completed");
     }
 }
 
@@ -681,7 +696,9 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
                 "response":{"status":200,"headers":{},"body":{"text":"diff --git a/x b/x\nnew file mode 100644\n"}}}));
             steps.extend(guides::lookup(&[""], &[("AGENTS.md", 40)]));
         }
-        let server = github::GitHub::start(steps).await;
+        let server = github::GitHub::start(steps)
+            .await
+            .expect("start HTTP script");
         let broker = broker_for(
             &component(),
             &server.base,
@@ -711,7 +728,7 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
         } else {
             assert!(stdout.is_empty());
         }
-        server.finish().await;
+        server.finish().await.expect("HTTP script completed");
     }
 }
 

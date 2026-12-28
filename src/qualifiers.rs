@@ -1082,7 +1082,7 @@ pub(crate) fn dispatch(
                     json!(
                         matches
                             .get_many::<String>(field.flag)
-                            .expect("supplied values")
+                            .ok_or_else(invalid_input)?
                             .cloned()
                             .collect::<Vec<_>>()
                     )
@@ -1090,7 +1090,7 @@ pub(crate) fn dispatch(
                     json!(
                         matches
                             .get_one::<String>(field.flag)
-                            .expect("supplied value")
+                            .ok_or_else(invalid_input)?
                     )
                 }
             }
@@ -1345,10 +1345,7 @@ pub(crate) fn terms(command: &str, input: &Value) -> Vec<String> {
                         "is:unmerged".into()
                     }
                 }
-                Kind::Missing if value == true => format!(
-                    "no:{}",
-                    field.flag.strip_prefix("no-").expect("missing qualifier")
-                ),
+                Kind::Missing if value == true => field.flag.replacen('-', ":", 1),
                 Kind::Reviewer if text.contains('/') => format!("team-review-requested:{text}"),
                 Kind::Login
                 | Kind::Count

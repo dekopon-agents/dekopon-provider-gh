@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 #[path = "support/component.rs"]
 mod component_harness;
 #[path = "support/guides.rs"]

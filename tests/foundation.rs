@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_gh_provider::Gh;
 use dekopon_provider_sdk::provider::Response;
@@ -68,7 +70,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
         BrokerHostLimits::default(),
     ))?;
     let mut cases = 0;
-    for entry in unavailable::entries() {
+    for entry in unavailable::entries().expect("valid refusal registry") {
         match entry.kind {
             unavailable::Kind::Absent | unavailable::Kind::Syntax | unavailable::Kind::Unlisted => {
                 continue;
@@ -81,7 +83,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
         if whole_command(entry.kind) {
             variants.push(None);
         }
-        for flag in entry.flags() {
+        for flag in &entry.flags {
             let value = match flag.arity {
                 unavailable::Arity::Boolean => None,
                 unavailable::Arity::Value => Some("value"),
@@ -115,6 +117,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
                 panic!("{argv:?}: {outcome:?}")
             };
             let reason = unavailable::entries()
+                .expect("valid refusal registry")
                 .find(|row| row.command == entry.command && whole_command(row.kind))
                 .map_or(entry.reason, |row| row.reason);
             assert_eq!(error.code, "usage", "{argv:?}");
@@ -131,6 +134,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
     }
     assert_eq!(
         unavailable::entries()
+            .expect("valid refusal registry")
             .filter(|entry| whole_command(entry.kind))
             .count(),
         51

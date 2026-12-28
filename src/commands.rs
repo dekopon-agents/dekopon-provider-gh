@@ -104,10 +104,9 @@ impl FromArgMatches for GhArgs {
             && let Some((name, _)) = matches.subcommand()
             && let Some(text) = pure_text(name)
         {
-            return Err(Command::new("gh")
+            Command::new("gh")
                 .override_help(format!("{text}\n"))
-                .try_get_matches_from(["gh", "--help"])
-                .expect_err("pure commands render help"));
+                .try_get_matches_from(["gh", "--help"])?;
         }
         Ok(Self(matches.clone(), external))
     }
@@ -1076,13 +1075,13 @@ fn dispatch(
 ) -> Result<(&'static str, Value), ProviderError> {
     let (area, area_matches) = matches
         .subcommand()
-        .expect("the tree requires a subcommand");
+        .ok_or_else(|| usage("gh: missing command"))?;
     if area == "api" {
         return api_route(area_matches, stdin_piped);
     }
     let (verb, matches) = area_matches
         .subcommand()
-        .expect("the supported tree requires a subcommand");
+        .ok_or_else(|| usage(format!("gh {area}: missing subcommand")))?;
     let command = format!("{area} {verb}");
     let mut input = Map::new();
 
@@ -1105,7 +1104,7 @@ fn dispatch(
         ("pr", "create") => {
             insert_repo(&mut input, matches)?;
             for key in ["base", "head", "title"] {
-                insert_required_text(&mut input, key, matches);
+                insert_required_text(&mut input, key, matches)?;
             }
             let body = body_text(matches, stdin_piped)?
                 .ok_or_else(|| usage("gh pr create: supply --body or --body-file -"))?;
@@ -1238,14 +1237,14 @@ fn dispatch(
             ids::PR_MERGE
         }
         ("repo", "list") => {
-            let owner = matches.get_one::<String>("owner").expect("required owner");
+            let owner = required_text(matches, "owner")?;
             crate::validate_login(owner).map_err(|_| usage("gh repo list: invalid owner"))?;
             insert_text(&mut input, "owner", Some(owner));
             crate::qualifiers::repo_dispatch(matches, &mut input)?;
             ids::REPO_LIST
         }
         ("repo", "view") => {
-            let slug = matches.get_one::<String>("slug").expect("required slug");
+            let slug = required_text(matches, "slug")?;
             let (owner, repo) = parse_repo(slug)?;
             input.insert("owner".to_owned(), Value::String(owner));
             input.insert("repo".to_owned(), Value::String(repo));
@@ -1253,7 +1252,7 @@ fn dispatch(
         }
         ("repo", "create-branch") => {
             insert_repo(&mut input, matches)?;
-            insert_required_text(&mut input, "name", matches);
+            insert_required_text(&mut input, "name", matches)?;
             let from = matches
                 .get_one::<String>("from")
                 .filter(|sha| crate::is_sha(sha))
@@ -1263,8 +1262,8 @@ fn dispatch(
         }
         ("repo", "commit") => {
             insert_repo(&mut input, matches)?;
-            insert_required_text(&mut input, "branch", matches);
-            insert_required_text(&mut input, "message", matches);
+            insert_required_text(&mut input, "branch", matches)?;
+            insert_required_text(&mut input, "message", matches)?;
             if !stdin_piped {
                 return Err(usage(crate::proposals::FILES_HINT));
             }
@@ -1272,15 +1271,11 @@ fn dispatch(
         }
         ("repo", "write-file") => {
             insert_repo(&mut input, matches)?;
-            for key in ["path", "branch", "message"] {
-                insert_required_text(&mut input, key, matches);
-            }
-            crate::content_write::validate_target(
-                input["path"].as_str().expect("path"),
-                input["branch"].as_str().expect("branch"),
-                input["message"].as_str().expect("message"),
-            )
-            .map_err(|_| usage("gh repo write-file: invalid path, branch, or message"))?;
+            let path = insert_required_text(&mut input, "path", matches)?;
+            let branch = insert_required_text(&mut input, "branch", matches)?;
+            let message = insert_required_text(&mut input, "message", matches)?;
+            crate::content_write::validate_target(path, branch, message)
+                .map_err(|_| usage("gh repo write-file: invalid path, branch, or message"))?;
             if let Some(sha) = matches.get_one::<String>("sha") {
                 crate::validate_expected_sha(Some(sha))
                     .map_err(|_| usage("gh repo write-file: invalid blob SHA"))?;
@@ -1298,24 +1293,16 @@ fn dispatch(
         }
         ("repo", "read-file" | "read-dir") => {
             insert_repo(&mut input, matches)?;
-            if verb == "read-file" {
+            let path = if verb == "read-file" {
                 if matches.get_flag("allow-escape-sequences") {
                     input.insert("allowEscapeSequences".into(), json!(true));
                 }
-                insert_required_text(&mut input, "path", matches);
+                required_text(matches, "path")?.as_str()
             } else {
-                input.insert(
-                    "path".to_owned(),
-                    Value::String(
-                        matches
-                            .get_one::<String>("path")
-                            .cloned()
-                            .unwrap_or_default(),
-                    ),
-                );
-            }
-            crate::validate_path(input["path"].as_str().expect("path is a string"))
-                .map_err(|_| usage("gh: invalid content path"))?;
+                matches.get_one::<String>("path").map_or("", String::as_str)
+            };
+            crate::validate_path(path).map_err(|_| usage("gh: invalid content path"))?;
+            input.insert("path".into(), json!(path));
             if let Some(reference) = matches.get_one::<String>("ref") {
                 crate::validate_ref(reference).map_err(|_| usage("gh: invalid ref"))?;
                 insert_text(&mut input, "ref", Some(reference));
@@ -1514,7 +1501,7 @@ fn dispatch(
 }
 
 fn api_route(matches: &ArgMatches, piped: bool) -> Result<(&'static str, Value), ProviderError> {
-    let route = matches.get_one::<String>("route").expect("required route");
+    let route = required_text(matches, "route")?;
     let route = route.strip_prefix('/').unwrap_or(route);
     if route == "graphql" {
         return Ok((
@@ -1667,9 +1654,7 @@ pub(crate) const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
 ];
 
 fn insert_repo(input: &mut Map<String, Value>, matches: &ArgMatches) -> Result<(), ProviderError> {
-    let slug = matches
-        .get_one::<String>("repo")
-        .expect("the tree requires -R");
+    let slug = required_text(matches, "repo")?;
     let (owner, repo) = parse_repo(slug)?;
     input.insert("owner".to_owned(), Value::String(owner));
     input.insert("repo".to_owned(), Value::String(repo));
@@ -1683,7 +1668,7 @@ fn insert_repo_and_number(
     insert_repo(input, matches)?;
     let number = matches
         .get_one::<u64>("number")
-        .expect("the tree requires a number");
+        .ok_or_else(|| usage("gh: missing number"))?;
     input.insert("number".to_owned(), Value::from(*number));
     Ok(())
 }
@@ -1694,11 +1679,20 @@ fn insert_text(input: &mut Map<String, Value>, key: &str, value: Option<&String>
     }
 }
 
-fn insert_required_text(input: &mut Map<String, Value>, key: &str, matches: &ArgMatches) {
-    let value = matches
+fn required_text<'a>(matches: &'a ArgMatches, key: &str) -> Result<&'a String, ProviderError> {
+    matches
         .get_one::<String>(key)
-        .expect("the tree requires this argument");
-    input.insert(key.to_owned(), Value::String(value.clone()));
+        .ok_or_else(|| usage(format!("gh: missing {key}")))
+}
+
+fn insert_required_text<'a>(
+    input: &mut Map<String, Value>,
+    key: &str,
+    matches: &'a ArgMatches,
+) -> Result<&'a str, ProviderError> {
+    let value = required_text(matches, key)?;
+    insert_text(input, key, Some(value));
+    Ok(value)
 }
 
 fn mark_piped_body(input: &mut Map<String, Value>, matches: &ArgMatches) {

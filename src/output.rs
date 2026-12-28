@@ -95,7 +95,7 @@ pub(crate) fn validate_selection(
         ("gh.search.commits", None) => ("search", "commits"),
         _ => return Err(crate::invalid_input()),
     };
-    let allowed = fields(area, verb).expect("CLI fields exist");
+    let allowed = fields(area, verb).ok_or_else(crate::invalid_input)?;
     if (id == crate::ids::PR_READ && crate::pr_view::needs_linked(selection))
         || (id == crate::ids::PR_LINKED && !crate::pr_view::needs_linked(selection))
         || selection.len() > selection_limit(id)

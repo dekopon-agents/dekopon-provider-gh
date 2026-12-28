@@ -24,7 +24,6 @@
 //! component bindings contain `unsafe` by construction. No hand-written code here is unsafe.
 
 use crate::error::ProviderError;
-#[cfg(test)]
 use dekopon_provider_sdk::CapabilityId;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{Header, HttpError, HttpErrorCode, Request, Response, method};
@@ -330,20 +329,26 @@ where
 // Manifest
 // ---------------------------------------------------------------------------
 
-fn capabilities() -> Vec<ProviderCapability> {
-    let read = |id: &str, description: &str, schema: Value| ProviderCapability {
-        id: id.parse().expect("static capability ID is valid"),
-        description: description.to_owned(),
-        effect: EffectKind::ReadOnly,
-        risk: RiskLevel::Low,
-        input_schema: schema,
+type CapabilityIdError = <CapabilityId as std::str::FromStr>::Err;
+
+fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
+    let read = |id: &str, description: &str, schema: Value| {
+        Ok::<_, CapabilityIdError>(ProviderCapability {
+            id: id.parse()?,
+            description: description.to_owned(),
+            effect: EffectKind::ReadOnly,
+            risk: RiskLevel::Low,
+            input_schema: schema,
+        })
     };
-    let write = |id: &str, description: &str, risk, schema: Value| ProviderCapability {
-        id: id.parse().expect("static capability ID is valid"),
-        description: description.to_owned(),
-        effect: EffectKind::ExternalWrite,
-        risk,
-        input_schema: schema,
+    let write = |id: &str, description: &str, risk, schema: Value| {
+        Ok::<_, CapabilityIdError>(ProviderCapability {
+            id: id.parse()?,
+            description: description.to_owned(),
+            effect: EffectKind::ExternalWrite,
+            risk,
+            input_schema: schema,
+        })
     };
 
     let mut capabilities = vec![
@@ -660,7 +665,7 @@ fn capabilities() -> Vec<ProviderCapability> {
                 &["login"],
             ),
         ),
-    ];
+    ].into_iter().collect::<Result<Vec<_>, _>>()?;
     for (id, description, body) in [
         (
             ids::ISSUE_COMMENT_EDIT,
@@ -695,7 +700,7 @@ fn capabilities() -> Vec<ProviderCapability> {
                     &["number"]
                 },
             ),
-        ));
+        )?);
     }
     for capability in &mut capabilities {
         if capability.id.as_str() == ids::PR_COMMENT {
@@ -748,7 +753,7 @@ fn capabilities() -> Vec<ProviderCapability> {
         crate::qualifiers::add_schema(command, properties);
         crate::qualifiers::query_schema(command, &mut capability.input_schema);
     }
-    capabilities
+    Ok(capabilities)
 }
 
 fn search_schema(id: &str) -> Value {
@@ -772,8 +777,10 @@ fn search_schema(id: &str) -> Value {
 }
 
 /// Builds an object schema whose properties always include `owner` and `repo`.
-fn repo_schema(mut extra: Value, required: &[&str]) -> Value {
-    let properties = extra.as_object_mut().expect("schema fragments are objects");
+fn repo_schema(extra: Value, required: &[&str]) -> Value {
+    let Value::Object(mut properties) = extra else {
+        return json!({"not": {}, "description": "Invalid repository schema properties"});
+    };
     properties.insert(
         "owner".to_owned(),
         json!({"type": "string", "maxLength": MAX_OWNER_BYTES, "description": "Repository owner login or organization."}),
@@ -784,7 +791,7 @@ fn repo_schema(mut extra: Value, required: &[&str]) -> Value {
     );
     let mut all_required = vec!["owner", "repo"];
     all_required.extend_from_slice(required);
-    object_schema(Value::Object(properties.clone()), &all_required)
+    object_schema(Value::Object(properties), &all_required)
 }
 
 fn object_schema(properties: Value, required: &[&str]) -> Value {
@@ -963,17 +970,10 @@ fn percent_encode(value: &str) -> String {
                 encoded.push(byte as char);
             }
             other => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
                 encoded.push('%');
-                encoded.push(
-                    char::from_digit(u32::from(other >> 4), 16)
-                        .expect("nibble")
-                        .to_ascii_uppercase(),
-                );
-                encoded.push(
-                    char::from_digit(u32::from(other & 0xf), 16)
-                        .expect("nibble")
-                        .to_ascii_uppercase(),
-                );
+                encoded.push(HEX[usize::from(other >> 4)] as char);
+                encoded.push(HEX[usize::from(other & 0xf)] as char);
             }
         }
     }
@@ -2052,7 +2052,7 @@ mod tests {
     #[test]
     fn typed_manifest_preserves_all_operation_descriptions() {
         let typed = provider::manifest::<Gh>().expect("typed manifest");
-        for previous in super::capabilities() {
+        for previous in super::capabilities().expect("valid capability ids") {
             let current = typed
                 .capabilities
                 .iter()

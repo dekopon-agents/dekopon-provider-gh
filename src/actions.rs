@@ -1056,7 +1056,7 @@ pub(crate) fn execute(
     let rendered = match selection.as_deref() {
         Some("") => render(&value, id == crate::ids::RUN_LIST, verbose)?,
         Some(fields) => {
-            serde_json::to_string(&selected(&value, fields, id == crate::ids::RUN_LIST))
+            serde_json::to_string(&selected(&value, fields, id == crate::ids::RUN_LIST)?)
                 .map_err(|_| invalid_response())?
                 + "\n"
         }
@@ -1078,9 +1078,9 @@ pub(crate) fn execute(
     }
     Ok(())
 }
-fn selected(value: &Value, fields: &str, list: bool) -> Value {
-    let mut value = value.clone();
-    let project = |row: &Value| {
+fn selected(value: &Value, fields: &str, list: bool) -> Result<Value, ProviderError> {
+    let project = |row: &Value| -> Result<Value, ProviderError> {
+        let row = row.as_object().ok_or_else(invalid_response)?;
         let mut selected = Map::new();
         for field in fields.split(',').chain([
             "databaseId",
@@ -1099,24 +1099,24 @@ fn selected(value: &Value, fields: &str, list: bool) -> Value {
                 selected.insert(field.into(), v.clone());
             }
         }
-        Value::Object(selected)
+        Ok(Value::Object(selected))
     };
     if list {
-        value["runs"] = Value::Array(
-            value["runs"]
-                .as_array()
-                .expect("projected runs")
-                .iter()
-                .map(project)
-                .collect(),
-        );
-        value
+        let mut output = value.clone();
+        let runs = output
+            .get_mut("runs")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(invalid_response)?;
+        for run in runs {
+            *run = project(run)?;
+        }
+        Ok(output)
     } else {
-        let mut row = project(&value);
+        let mut row = project(value)?;
         for f in ["latestAttempt", "existingAttempts", "requestsUsed"] {
             row[f] = value[f].clone();
         }
-        row
+        Ok(row)
     }
 }
 fn render(value: &Value, list: bool, verbose: bool) -> Result<String, ProviderError> {
@@ -1320,7 +1320,7 @@ pub(crate) fn dispatch(
     } else {
         input.insert(
             "runId".into(),
-            json!(matches.get_one::<u64>("runId").expect("required run")),
+            json!(matches.get_one::<u64>("runId").ok_or_else(invalid_input)?),
         );
         if let Some(a) = matches.get_one::<u32>("attempt") {
             input.insert("attempt".into(), json!(a));
@@ -1362,6 +1362,18 @@ pub(crate) fn dispatch(
 mod tests {
     use super::*;
     use dekopon_provider_sdk::provider::Failure;
+    #[test]
+    fn native_run_selection_rejects_malformed_lists_and_rows() {
+        for value in [
+            json!({}),
+            json!({"runs":{}}),
+            json!({"runs":[{"databaseId":7},null]}),
+        ] {
+            let error = selected(&value, "databaseId", true).expect_err("invalid run list");
+            assert_eq!(error.code(), "invalid-response");
+        }
+    }
+
     #[test]
     fn native_log_metadata_transport_preserves_typed_failures_and_exact_requests() {
         for (status, headers, body, expected) in [

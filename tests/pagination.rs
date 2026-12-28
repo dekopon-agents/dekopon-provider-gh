@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, PlaintextHosts,
     Streams, TestImports, asset::AssetInputs,

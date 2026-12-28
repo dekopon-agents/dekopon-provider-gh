@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use dekopon_broker::{ConstraintSet, PolicyEngine, PolicyWorld};
 use serde_json::{Value, json};
 
