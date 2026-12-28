@@ -767,6 +767,18 @@ fn pr_edit_shows_both_directions_and_refuses_mixed_or_unsupported_edits_before_p
     assert!(
         help.contains("gh pr edit https://github.com/octo/hello/pull/7 --remove-label team:blue")
     );
+    for flag in ["--add-label", "--remove-label"] {
+        let args = ["pr", "edit", "7", "-R", "octo/hello", flag, "a, b"];
+        assert_eq!(
+            refused(&runtime, &registry, &args),
+            "gh pr edit: remove leading or trailing whitespace from label 2"
+        );
+        let too_many = ["a"; 21].join(",");
+        let args = ["pr", "edit", "7", "-R", "octo/hello", flag, &too_many];
+        assert!(refused(&runtime, &registry, &args).contains("supply 1–20"));
+    }
+    assert!(help.contains("first spelling and order"));
+    assert!(help.contains("leading or trailing whitespace"));
     for (command, message) in [
         (
             "7 -R octo/hello --remove-label a --add-label b",

@@ -408,3 +408,4 @@ broker timeouts before deciding whether another write is appropriate.
 This reviewer has neither `gh.pull-request.label-add` nor `gh.pull-request.label-remove`.
 The [pull request label example](../../README.md#pull-request-labels) shows how to
 grant each direction separately and limit both to named labels in one repository.
+Each edit handles repeated names once, ignoring case. Omit whitespace around each name.

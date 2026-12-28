@@ -372,7 +372,7 @@ capability!(
     PrLabelAddInput,
     crate::ids::PR_LABEL_ADD,
     "pull-request.label-add",
-    "Verify the pull request and add labels in order (one GET and one POST per name)",
+    "Verify the pull request and add labels in order (one GET and one POST per distinct name)",
     crate::labels::edit => crate::labels::Edit::Add,
     EffectKind::ExternalWrite,
     RiskLevel::Medium
@@ -382,7 +382,7 @@ capability!(
     PrLabelRemoveInput,
     crate::ids::PR_LABEL_REMOVE,
     "pull-request.label-remove",
-    "Verify the pull request and remove labels in order (one GET and up to one DELETE per name)",
+    "Verify the pull request and remove labels in order (one GET and up to one DELETE per distinct name)",
     crate::labels::edit => crate::labels::Edit::Remove,
     EffectKind::ExternalWrite,
     RiskLevel::Medium
