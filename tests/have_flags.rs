@@ -2316,6 +2316,24 @@ async fn repeated_label_flags_and_comma_lists_produce_a_receipt_that_cleans_up_b
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn direct_removal_accepts_twenty_supplied_names_and_reaches_the_last_distinct_label() {
+    use labels::*;
+    let mut names = ["z"; 20];
+    names[19] = "a";
+    let (status, stderr, stdout) = invoke(
+        REMOVE,
+        input(&names),
+        vec![pull(&["a", "Z"]), delete("z"), delete("a")],
+    )
+    .await;
+    assert_eq!((status, stderr), (0, String::new()));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({"done":["z","a"],"alreadyAbsent":[]})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pr_edit_verifies_the_pull_then_writes_one_label_at_a_time_in_argument_order() {
     use labels::*;
     for (args, id, expected, steps, receipt) in [
