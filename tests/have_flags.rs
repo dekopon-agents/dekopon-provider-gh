@@ -2256,6 +2256,65 @@ async fn a_branch_list_refuses_bad_input_before_http_and_prints_no_rows_from_a_b
 #[path = "support/labels.rs"]
 mod labels;
 
+async fn run_label_edit(args: Vec<&str>, id: &str, expected: Value, steps: Vec<Value>) -> Value {
+    let argv = ["pr", "edit"]
+        .into_iter()
+        .chain(args)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let outcome = registry()
+        .await
+        .run_command("gh", &argv, false)
+        .await
+        .unwrap();
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = outcome
+    else {
+        panic!("expected label proposal: {outcome:?}")
+    };
+    assert_eq!(capability.as_str(), id);
+    assert_eq!(input, expected);
+    let (status, stderr, stdout) = invoke(id, input, steps).await;
+    assert_eq!((status, stderr), (0, String::new()));
+    serde_json::from_slice(&stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_label_flags_and_comma_lists_produce_a_receipt_that_cleans_up_both_labels() {
+    use labels::*;
+    let added = run_label_edit(
+        vec![
+            "7",
+            "-R",
+            "octo/hello",
+            "--add-label",
+            "a",
+            "--add-label",
+            "a,b",
+        ],
+        ADD,
+        input(&["a", "a", "b"]),
+        vec![pull(&[]), post("a"), post("b")],
+    )
+    .await;
+    assert_eq!(added, json!({"done":["a","b"],"absentBefore":["a","b"]}));
+
+    let mut cleanup = input(&[]);
+    cleanup["labels"] = added["absentBefore"].clone();
+    let (status, stderr, stdout) = invoke(
+        REMOVE,
+        cleanup,
+        vec![pull(&["a", "b"]), delete("a"), delete("b")],
+    )
+    .await;
+    assert_eq!((status, stderr), (0, String::new()));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({"done":["a","b"],"alreadyAbsent":[]})
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pr_edit_verifies_the_pull_then_writes_one_label_at_a_time_in_argument_order() {
     use labels::*;
@@ -2266,19 +2325,19 @@ async fn pr_edit_verifies_the_pull_then_writes_one_label_at_a_time_in_argument_o
                 "-R",
                 "octo/hello",
                 "--add-label",
-                "first,team:blue",
+                "first,Écho",
                 "--add-label",
-                "ready",
+                "écho,needs review",
             ],
             ADD,
-            input(&["first", "team:blue", "ready"]),
+            input(&["first", "Écho", "écho", "needs review"]),
             vec![
                 pull(&["First"]),
                 post("first"),
-                post("team:blue"),
-                post("ready"),
+                post("Écho"),
+                post("needs review"),
             ],
-            json!({"done":["first","team:blue","ready"],"absentBefore":["team:blue","ready"]}),
+            json!({"done":["first","Écho","needs review"],"absentBefore":["Écho","needs review"]}),
         ),
         (
             vec![
@@ -2286,10 +2345,10 @@ async fn pr_edit_verifies_the_pull_then_writes_one_label_at_a_time_in_argument_o
                 "--remove-label",
                 "team:blue,missing",
                 "--remove-label",
-                "area x/y:z",
+                "TEAM:blue,area x/y:z,Missing",
             ],
             REMOVE,
-            input(&["team:blue", "missing", "area x/y:z"]),
+            input(&["team:blue", "missing", "TEAM:blue", "area x/y:z", "Missing"]),
             vec![
                 pull(&["area x/y:z", "team:blue", "other"]),
                 delete("team:blue"),
@@ -2298,27 +2357,7 @@ async fn pr_edit_verifies_the_pull_then_writes_one_label_at_a_time_in_argument_o
             json!({"done":["team:blue","area x/y:z"],"alreadyAbsent":["missing"]}),
         ),
     ] {
-        let argv = ["pr", "edit"]
-            .into_iter()
-            .chain(args)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let outcome = registry()
-            .await
-            .run_command("gh", &argv, false)
-            .await
-            .unwrap();
-        let CommandRunOutcome::Proposed {
-            capability, input, ..
-        } = outcome
-        else {
-            panic!("expected label proposal: {outcome:?}")
-        };
-        assert_eq!(capability.as_str(), id);
-        assert_eq!(input, expected);
-        let (status, stderr, stdout) = invoke(id, input, steps).await;
-        assert_eq!((status, stderr), (0, String::new()));
-        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), receipt);
+        assert_eq!(run_label_edit(args, id, expected, steps).await, receipt);
     }
 }
 
@@ -2347,6 +2386,25 @@ async fn label_edits_stop_at_an_issue_failed_read_or_wrong_pull_number() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_404_on_the_first_label_delete_reports_skips_once_and_stops_before_the_next_delete() {
+    use labels::*;
+    let mut failure = delete("a");
+    failure["response"]["status"] = json!(404);
+    let (status, stderr, stdout) = invoke(
+        REMOVE,
+        input(&["missing", "Missing", "a", "a", "b"]),
+        vec![pull(&["A", "b"]), failure],
+    )
+    .await;
+    assert_eq!(status, 3);
+    assert_eq!(stderr, "not found, or not visible to this credential\n");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({"done":[],"alreadyAbsent":["missing"],"failed":"a"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn label_removal_needs_evidence_to_skip_and_a_delete_404_stops_the_batch() {
     use labels::*;
     let read = pull(&["first", "second", "third"]);
@@ -2360,7 +2418,7 @@ async fn label_removal_needs_evidence_to_skip_and_a_delete_404_stops_the_batch()
         failure["response"]["status"] = json!(404);
         let (status, stderr, stdout) = invoke(
             REMOVE,
-            input(&["first", "second", "third"]),
+            input(&["first", "First", "second", "third"]),
             vec![pull, delete("first"), failure],
         )
         .await;
@@ -2380,7 +2438,7 @@ async fn an_unconfirmed_label_add_preserves_progress_without_retrying() {
     failure["response"]["status"] = json!(503);
     let (exit, stderr, stdout) = invoke(
         ADD,
-        input(&["first", "second", "third"]),
+        input(&["first", "FIRST", "second", "third"]),
         vec![pull(&[]), post("first"), failure],
     )
     .await;
@@ -2405,6 +2463,15 @@ async fn direct_label_calls_refuse_direction_overrides_and_invalid_batches_befor
         assert_eq!(exit, 2);
         assert!(stderr.contains(field), "{stderr}");
         assert!(stdout.is_empty());
+        for name in [" b", "b ", "b\u{a0}"] {
+            let (exit, stderr, stdout) = invoke(id, input(&["a", name]), vec![]).await;
+            assert_eq!(exit, 2);
+            assert_eq!(
+                stderr,
+                "remove leading or trailing whitespace from label 2\n"
+            );
+            assert!(stdout.is_empty());
+        }
         for names in [&[][..], &["first", ""], &["first", ".."], &["a"; 21]] {
             let (exit, stderr, stdout) = invoke(id, input(names), vec![]).await;
             assert_eq!(exit, 2);

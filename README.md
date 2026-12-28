@@ -762,7 +762,13 @@ gh pr edit https://github.com/octo/hello/pull/7 --remove-label team:blue,ready
 
 Use one direction per invocation. Both Medium risk grants take `owner`, `repo`, `number` and
 an ordered `labels` array of 1–20 names up to 50 characters each. Neither needs GraphQL.
-Set `allowedHosts` to `[api.github.com]` and allow one request plus one per name (up to 21).
+Repeated flags and comma lists count toward the same 20-name limit, including duplicates.
+Both commands and direct calls reject leading or trailing whitespace before any request.
+Use `a,b` instead of `"a, b"`. Spaces inside a name are fine, as in `"needs review"`.
+
+The provider compares lowercase names just as it does when checking the pull request.
+It processes each label once, keeping the first spelling and order in writes and receipts.
+Set `allowedHosts` to `[api.github.com]` and allow one request plus one per distinct name (up to 21).
 Both start with `GET /repos/OWNER/REPO/pulls/NUMBER` and verify the returned pull number.
 An issue number cannot pass this check.
 

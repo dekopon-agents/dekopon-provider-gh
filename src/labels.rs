@@ -38,7 +38,7 @@ pub(crate) fn schema() -> Value {
 pub(crate) fn validate_names(names: &[String]) -> Result<(), ProviderError> {
     if !(1..=MAX_LABELS).contains(&names.len())
         || names.iter().any(|name| {
-            name.trim().is_empty()
+            name.is_empty()
                 || matches!(name.as_str(), "." | "..")
                 || name.chars().count() > MAX_NAME
                 || name.chars().any(char::is_control)
@@ -48,6 +48,15 @@ pub(crate) fn validate_names(names: &[String]) -> Result<(), ProviderError> {
             "invalid-input",
             format!(
                 "supply 1–{MAX_LABELS} nonblank labels of up to {MAX_NAME} characters each, without controls or dot segments"
+            ),
+        ));
+    }
+    if let Some(index) = names.iter().position(|name| name.trim() != name) {
+        return Err(ProviderError::new(
+            "invalid-input",
+            format!(
+                "remove leading or trailing whitespace from label {}",
+                index + 1
             ),
         ));
     }
@@ -135,10 +144,13 @@ pub(crate) fn edit(
         Edit::Add => json!({"done":done, "absentBefore":absent}),
         Edit::Remove => json!({"done":done, "alreadyAbsent":absent}),
     };
+    let mut seen = BTreeSet::new();
     for name in &labels {
-        let missing = present
-            .as_ref()
-            .is_some_and(|names| !names.contains(&name.to_lowercase()));
+        let key = name.to_lowercase();
+        let missing = present.as_ref().is_some_and(|names| !names.contains(&key));
+        if !seen.insert(key) {
+            continue;
+        }
         match edit {
             Edit::Remove if missing => {
                 absent.push(name.as_str());

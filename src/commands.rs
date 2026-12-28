@@ -896,8 +896,10 @@ const PULL_REQUESTS: &[Leaf] = &[
                         .value_name("NAME")
                 }))
                 .after_help(format!(
-                    "Repeat one flag or separate names with commas (up to {} labels).
-One GET verifies the pull request, then at most one write per label. Writes stop at the first failure.
+                    "Repeat one flag or separate names with commas (up to {} names including repeats).
+Names match case-insensitively. Writes and receipts keep the first spelling and order.
+Names with leading or trailing whitespace are rejected. Keep internal spaces, as in \"needs review\".
+One GET verifies the pull request, then at most one write per distinct label. Writes stop at the first failure.
   gh pr edit 7 -R octo/hello --add-label team:blue,ready
   gh pr edit https://github.com/octo/hello/pull/7 --remove-label team:blue",
                     crate::MAX_LABELS
