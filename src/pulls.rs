@@ -1073,7 +1073,7 @@ pub(crate) fn status(
         let mut checks: Vec<Value> = unique.into_values().collect();
         for row in &mut checks {
             row.as_object_mut()
-                .expect("created rows are objects")
+                .ok_or_else(invalid_response)?
                 .remove("_sortAt");
         }
         checks.sort_by(|a, b| {

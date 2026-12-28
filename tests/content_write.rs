@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_gh_provider::Gh;

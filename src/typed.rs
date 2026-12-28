@@ -7,6 +7,40 @@ use std::io::{Read, Write};
 
 use crate::{Gh, GhSettings, error::ProviderError};
 
+#[derive(Debug)]
+enum SchemaError {
+    InvalidId(crate::CapabilityIdError),
+    Missing(&'static str),
+    NotObject,
+}
+
+impl SchemaError {
+    fn reject(self) -> Schema {
+        let reason = match self {
+            Self::InvalidId(error) => format!("Invalid gh capability ID: {error}"),
+            Self::Missing(id) => format!("Missing gh capability: {id}"),
+            Self::NotObject => "Invalid gh input schema, expected an object".into(),
+        };
+        schemars::json_schema!({"not": {}, "description": reason})
+    }
+}
+
+fn declared_schema(id: &'static str) -> Result<Value, SchemaError> {
+    crate::capabilities()
+        .map_err(SchemaError::InvalidId)?
+        .into_iter()
+        .find(|c| c.id.as_str() == id)
+        .map(|c| c.input_schema)
+        .ok_or(SchemaError::Missing(id))
+}
+
+fn input_schema(value: Value) -> Schema {
+    match value {
+        Value::Object(properties) => properties.into(),
+        _ => SchemaError::NotObject.reject(),
+    }
+}
+
 // The established per-capability schemas remain the model-facing contract. Each typed input
 // has its own schema and keeps the existing native validation at the HTTP boundary.
 macro_rules! capability {
@@ -31,11 +65,10 @@ macro_rules! capability {
                 stringify!($input).into()
             }
             fn json_schema(_: &mut SchemaGenerator) -> Schema {
-                let mut schema = crate::capabilities()
-                    .into_iter()
-                    .find(|c| c.id.as_str() == $id)
-                    .expect("declared gh capability")
-                    .input_schema;
+                let mut schema = match declared_schema($id) {
+                    Ok(schema) => schema,
+                    Err(error) => return error.reject(),
+                };
                 if matches!($id, "gh.auth.status" | "gh.pull-request.list" | "gh.pull-request.read" | "gh.pull-request.read-linked" | "gh.issue.list" | "gh.issue.read" | "gh.repo.read" | "gh.repo.list" | "gh.content.read" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits" | "gh.pull-request.status" | "gh.pull-request.diff") {
                     schema["properties"]["_cliOutput"] = serde_json::json!({"type": "string", "maxLength": crate::output::selection_limit($id)});
                     if matches!($id, "gh.pull-request.list" | "gh.issue.list" | "gh.repo.list" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits") {
@@ -51,7 +84,7 @@ macro_rules! capability {
                         "description": "Internal marker for --body-file -; set by command rewrite, not literal body text."
                     });
                 }
-                serde_json::from_value(schema).expect("valid gh schema")
+                input_schema(schema)
             }
         }
         pub struct $name;
@@ -476,7 +509,7 @@ impl JsonSchema for GraphqlExecuteInput {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        serde_json::from_value(crate::graphql_api::schema()).expect("valid GraphQL schema")
+        input_schema(crate::graphql_api::schema())
     }
 }
 
@@ -769,3 +802,23 @@ capability!(
     EffectKind::ExternalWrite,
     RiskLevel::Medium
 );
+
+#[test]
+fn native_missing_or_malformed_schemas_reject_all_inputs_and_name_the_cause() {
+    for (schema, cause) in [
+        (
+            declared_schema("gh.missing")
+                .expect_err("missing capability")
+                .reject(),
+            "Missing gh capability: gh.missing",
+        ),
+        (
+            input_schema(Value::Null),
+            "Invalid gh input schema, expected an object",
+        ),
+    ] {
+        let value = serde_json::to_value(schema).expect("schema");
+        assert_eq!(value["not"], serde_json::json!({}));
+        assert_eq!(value["description"], cause);
+    }
+}

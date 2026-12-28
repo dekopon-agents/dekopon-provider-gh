@@ -35,91 +35,153 @@ pub(crate) struct Entry {
     pub command: &'static str,
     pub kind: Kind,
     pub reason: &'static str,
-    pub flags: &'static str,
+    pub flags: Vec<Flag>,
     pub parsing: Parsing,
     pub aliases: &'static str,
     pub inherited: &'static str,
 }
 
-impl Entry {
-    pub(crate) fn flags(&self) -> impl Iterator<Item = Flag> {
-        self.flags.split_whitespace().map(|token| {
-            let (spelling, arity) = token.split_once(':').expect("registry flag arity");
-            let arity = match arity {
-                "bool" => Arity::Boolean,
-                "value" => Arity::Value,
-                _ => unreachable!("closed registry arities"),
-            };
-            let (name, short) = spelling
-                .split_once('/')
-                .map_or((spelling, None), |(name, short)| {
-                    (name, short.chars().next())
-                });
-            Flag { name, short, arity }
-        })
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum EntryError {
+    Missing(&'static str),
+    Invalid(&'static str),
+    ExtraColumn,
 }
 
-pub(crate) fn entries() -> impl Iterator<Item = Entry> {
-    include_str!("unavailable.tsv").lines().map(|line| {
-        let mut fields = line.split('\t');
-        let kind = match fields.next().expect("entry kind") {
-            "absent" => Kind::Absent,
-            "command" => Kind::Command,
-            "flag" => Kind::Flag,
-            "unlisted" => Kind::Unlisted,
-            "scope" => Kind::UnscopedSearch,
-            "syntax" => Kind::Syntax,
-            _ => unreachable!("closed entry kinds"),
-        };
-        let command = fields.next().expect("command");
-        let reason = match fields.next().expect("reason") {
-            "-" => "",
-            "W1" => "needs a local git checkout",
-            "W2" => "needs an interactive terminal",
-            "W3" => "needs a browser or device OAuth flow",
-            "W4" => "needs a local credential store",
-            "W5" => "needs a browser or local application",
-            "W6" => "needs a long-lived invocation",
-            "W7" => "needs a dev tunnel or websocket",
-            "W8" => "needs a local filesystem",
-            "W8-upload" => "needs local file access",
-            "W10" => "needs redirects to rotating storage hosts",
-            "W12" => "needs local executable support",
-            "W13" => "needs a local configuration store",
-            "W14" => "needs a host-shell completion hook",
-            "B1" => "not built",
-            "R1" => "For versions, read CHANGELOG.md with gh repo read-file.",
-            "X1" | "X2" | "X3" | "X4" | "X5" | "X6" | "X7" => "by policy",
-            _ => unreachable!("closed inventory reasons"),
-        };
-        let flags = fields.next().unwrap_or_default();
-        let parsing = match fields.next() {
-            None | Some("") => Parsing::Flags,
-            Some("pass-through") => Parsing::PassThrough,
-            Some("no-positionals") => Parsing::NoPositionals,
-            Some(_) => unreachable!("closed registry parsing modes"),
-        };
-        Entry {
-            command,
-            kind,
-            reason,
-            flags,
-            parsing,
-            aliases: fields.next().unwrap_or_default(),
-            inherited: fields.next().unwrap_or_default(),
+impl std::fmt::Display for EntryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(field) => write!(f, "missing {field}"),
+            Self::Invalid(field) => write!(f, "invalid {field}"),
+            Self::ExtraColumn => f.write_str("extra registry column"),
         }
-    })
+    }
 }
 
-type Groups = std::collections::BTreeMap<&'static str, Vec<Entry>>;
-
-fn groups() -> Groups {
-    let mut groups = Groups::new();
-    for entry in entries() {
-        groups.entry(entry.command).or_default().push(entry);
+fn parse_flag(token: &'static str) -> Result<Flag, EntryError> {
+    let (spelling, arity) = token
+        .split_once(':')
+        .ok_or(EntryError::Missing("flag arity"))?;
+    let arity = match arity {
+        "bool" => Arity::Boolean,
+        "value" => Arity::Value,
+        _ => return Err(EntryError::Invalid("flag arity")),
+    };
+    let (name, short) = match spelling.split_once('/') {
+        Some((name, short)) => {
+            let mut chars = short.chars();
+            let short = chars.next().ok_or(EntryError::Missing("short flag"))?;
+            if chars.next().is_some() {
+                return Err(EntryError::Invalid("short flag"));
+            }
+            (name, Some(short))
+        }
+        None => (spelling, None),
+    };
+    if name.is_empty() {
+        return Err(EntryError::Missing("flag name"));
     }
-    groups
+    Ok(Flag { name, short, arity })
+}
+
+fn parse_entry(line: &'static str) -> Result<Entry, EntryError> {
+    let mut fields = line.split('\t');
+    let kind = match fields.next().ok_or(EntryError::Missing("entry kind"))? {
+        "absent" => Kind::Absent,
+        "command" => Kind::Command,
+        "flag" => Kind::Flag,
+        "unlisted" => Kind::Unlisted,
+        "scope" => Kind::UnscopedSearch,
+        "syntax" => Kind::Syntax,
+        _ => return Err(EntryError::Invalid("entry kind")),
+    };
+    let command = fields
+        .next()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or(EntryError::Missing("command"))?;
+    let reason = match fields.next().ok_or(EntryError::Missing("reason"))? {
+        "-" => "",
+        "W1" => "needs a local git checkout",
+        "W2" => "needs an interactive terminal",
+        "W3" => "needs a browser or device OAuth flow",
+        "W4" => "needs a local credential store",
+        "W5" => "needs a browser or local application",
+        "W6" => "needs a long-lived invocation",
+        "W7" => "needs a dev tunnel or websocket",
+        "W8" => "needs a local filesystem",
+        "W8-upload" => "needs local file access",
+        "W10" => "needs redirects to rotating storage hosts",
+        "W12" => "needs local executable support",
+        "W13" => "needs a local configuration store",
+        "W14" => "needs a host-shell completion hook",
+        "B1" => "not built",
+        "R1" => "For versions, read CHANGELOG.md with gh repo read-file.",
+        "X1" | "X2" | "X3" | "X4" | "X5" | "X6" | "X7" => "by policy",
+        _ => return Err(EntryError::Invalid("reason")),
+    };
+    let flags = fields
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(parse_flag)
+        .collect::<Result<_, _>>()?;
+    let parsing = match fields.next() {
+        None | Some("") => Parsing::Flags,
+        Some("pass-through") => Parsing::PassThrough,
+        Some("no-positionals") => Parsing::NoPositionals,
+        Some(_) => return Err(EntryError::Invalid("parsing mode")),
+    };
+    let entry = Entry {
+        command,
+        kind,
+        reason,
+        flags,
+        parsing,
+        aliases: fields.next().unwrap_or_default(),
+        inherited: fields.next().unwrap_or_default(),
+    };
+    if fields.next().is_some() {
+        return Err(EntryError::ExtraColumn);
+    }
+    Ok(entry)
+}
+
+#[derive(Debug)]
+pub(crate) struct RegistryError {
+    line: usize,
+    error: EntryError,
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unavailable.tsv line {}: {}", self.line, self.error)
+    }
+}
+
+fn parse_registry(text: &'static str) -> Result<Vec<Entry>, RegistryError> {
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| {
+            parse_entry(line).map_err(|error| RegistryError {
+                line: index + 1,
+                error,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn entries() -> Result<std::slice::Iter<'static, Entry>, &'static RegistryError> {
+    static REGISTRY: std::sync::LazyLock<Result<Vec<Entry>, RegistryError>> =
+        std::sync::LazyLock::new(|| parse_registry(include_str!("unavailable.tsv")));
+    REGISTRY.as_ref().map(|entries| entries.iter())
+}
+
+fn invalid_registry(reason: &str) -> Command {
+    Command::new("gh")
+        .disable_help_flag(true)
+        .arg_required_else_help(true)
+        .override_usage(reason.to_owned())
+        .override_help(reason.to_owned())
 }
 
 fn absent(name: &'static str) -> Command {
@@ -129,7 +191,7 @@ fn absent(name: &'static str) -> Command {
         .disable_help_subcommand(true)
 }
 
-fn node<'a>(root: &'a mut Command, path: &'static str) -> (&'a mut Command, bool) {
+fn node<'a>(root: &'a mut Command, path: &'static str) -> Option<(&'a mut Command, bool)> {
     let mut command = root;
     let mut existing = true;
     for word in path.split_whitespace() {
@@ -137,9 +199,9 @@ fn node<'a>(root: &'a mut Command, path: &'static str) -> (&'a mut Command, bool
         if !existing {
             *command = std::mem::take(command).subcommand(absent(word));
         }
-        command = command.find_subcommand_mut(word).expect("declared command");
+        command = command.find_subcommand_mut(word)?;
     }
-    (command, existing)
+    Some((command, existing))
 }
 
 fn flag_arg(flag: Flag) -> Arg {
@@ -197,7 +259,7 @@ fn below(path: &str, ancestor: &str) -> bool {
         .is_some_and(|tail| tail.starts_with(' '))
 }
 
-fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
+fn exclusion_help<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
     let mut help = String::new();
     let mut jq = false;
     for entry in entries {
@@ -206,7 +268,7 @@ fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
             Kind::Absent | Kind::Syntax => {}
             Kind::Command => help.push_str(&format!("  gh {path} ({})\n", entry.reason)),
             Kind::Flag | Kind::Unlisted => {
-                for flag in entry.flags() {
+                for &flag in &entry.flags {
                     let name = flag.name;
                     jq |= name == "jq";
                     let short = flag
@@ -235,7 +297,7 @@ fn exclusion_help(entries: impl Iterator<Item = Entry>) -> String {
     }
 }
 
-fn complete(mut command: Command, entries: &[Entry], existing: bool) -> Command {
+fn complete(mut command: Command, entries: &[&Entry], existing: bool) -> Command {
     let mut parsing = &Parsing::Flags;
     for entry in entries {
         command = command.aliases(entry.aliases.split_whitespace());
@@ -251,7 +313,7 @@ fn complete(mut command: Command, entries: &[Entry], existing: bool) -> Command 
             }
             Kind::Command | Kind::Flag | Kind::UnscopedSearch | Kind::Syntax => {}
         }
-        for flag in entry.flags() {
+        for &flag in &entry.flags {
             if command.get_arguments().any(|arg| arg.get_id() == flag.name) {
                 continue;
             }
@@ -328,7 +390,11 @@ pub(crate) fn expand(shell: Command, supported: fn(&str) -> Option<Command>) -> 
     let path = path_of(&shell);
     let mut own = Vec::new();
     let mut inherited = Vec::new();
-    for entry in entries() {
+    let entries = match entries() {
+        Ok(entries) => entries,
+        Err(reason) => return invalid_registry(&reason.to_string()),
+    };
+    for entry in entries {
         if entry.command == path {
             own.push(entry);
         } else if below(&path, entry.command) {
@@ -383,10 +449,23 @@ fn defer(parent: &mut Command, prefix: &str, expand: fn(Command) -> Command) {
 }
 
 pub(crate) fn register(mut root: Command, expand: fn(Command) -> Command) -> Command {
-    let mut groups = groups().into_iter().peekable();
+    let entries = match entries() {
+        Ok(entries) => entries,
+        Err(reason) => return invalid_registry(&reason.to_string()),
+    };
+    let mut groups = std::collections::BTreeMap::new();
+    for entry in entries {
+        groups
+            .entry(entry.command)
+            .or_insert_with(Vec::new)
+            .push(entry);
+    }
+    let mut groups = groups.into_iter().peekable();
     while let Some((path, entries)) = groups.next() {
         let parent = groups.peek().is_some_and(|(next, _)| below(next, path));
-        let (command, existing) = node(&mut root, path);
+        let Some((command, existing)) = node(&mut root, path) else {
+            return invalid_registry(&format!("cannot register gh {path}"));
+        };
         if parent || command.has_subcommands() {
             *command = complete(std::mem::take(command), &entries, existing);
         } else {
@@ -425,9 +504,13 @@ pub(crate) fn named(root: &Command, words: &[&str]) -> Option<Usage> {
         command = next;
     }
     let path = path.join(" ");
-    entries()
+    let mut entries = match entries() {
+        Ok(entries) => entries,
+        Err(reason) => return Some(Usage::new(reason.to_string())),
+    };
+    entries
         .find(|entry| entry.command == path && matches!(entry.kind, Kind::Absent | Kind::Command))
-        .map(|entry| Usage::new(message(&entry, "")))
+        .map(|entry| Usage::new(message(entry, "")))
 }
 
 pub(crate) fn selected(matches: &ArgMatches) -> (Vec<&str>, &ArgMatches) {
@@ -443,21 +526,46 @@ pub(crate) fn selected(matches: &ArgMatches) -> (Vec<&str>, &ArgMatches) {
 pub(crate) fn refusal(matches: &ArgMatches) -> Option<Usage> {
     let (words, current) = selected(matches);
     let command = words.join(" ");
-    for entry in entries().filter(|entry| entry.command == command) {
+    let entries = match entries() {
+        Ok(entries) => entries,
+        Err(reason) => return Some(Usage::new(reason.to_string())),
+    };
+    for entry in entries.filter(|entry| entry.command == command) {
         match entry.kind {
             Kind::Syntax | Kind::Unlisted | Kind::UnscopedSearch => {}
-            Kind::Absent | Kind::Command => return Some(Usage::new(message(&entry, ""))),
+            Kind::Absent | Kind::Command => return Some(Usage::new(message(entry, ""))),
             Kind::Flag => {
-                for flag in entry.flags() {
+                for &flag in &entry.flags {
                     if matches!(
                         current.value_source(flag.name),
                         Some(clap::parser::ValueSource::CommandLine)
                     ) {
-                        return Some(Usage::new(message(&entry, &format!(" --{}", flag.name))));
+                        return Some(Usage::new(message(entry, &format!(" --{}", flag.name))));
                     }
                 }
             }
         }
     }
     None
+}
+
+#[test]
+fn native_malformed_registry_rows_fail_the_whole_inventory_with_the_line_and_cause() {
+    for (text, cause) in [
+        ("command\ta\tW1\nflag", EntryError::Missing("command")),
+        ("command\ta\tW1\nflag\tb", EntryError::Missing("reason")),
+        (
+            "command\ta\tW1\nflag\tb\tW1\tweb:bool json",
+            EntryError::Missing("flag arity"),
+        ),
+        (
+            "command\ta\tW1\nflag\tb\tW1\tweb:other",
+            EntryError::Invalid("flag arity"),
+        ),
+    ] {
+        assert!(matches!(
+            parse_registry(text),
+            Err(RegistryError { line: 2, error }) if error == cause
+        ));
+    }
 }

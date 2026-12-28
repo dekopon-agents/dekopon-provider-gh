@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use base64::Engine as _;
 use dekopon_gh_provider::Gh;
 use dekopon_provider_sdk::provider::{Header, Response};

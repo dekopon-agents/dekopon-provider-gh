@@ -156,7 +156,9 @@ async fn run(
     stdin: Option<Vec<u8>>,
     steps: Vec<Value>,
 ) -> (InvocationResult, Vec<u8>) {
-    let server = github::GitHub::start(steps).await;
+    let server = github::GitHub::start(steps)
+        .await
+        .expect("start HTTP script");
     let example: Value =
         serde_yaml_ng::from_str(include_str!("../../examples/proposals/constraints.yaml")).unwrap();
     let limits = BrokerHostLimits {
@@ -204,7 +206,7 @@ async fn run(
         stdin,
     )
     .await;
-    server.finish().await;
+    server.finish().await.expect("HTTP script completed");
     result
 }
 

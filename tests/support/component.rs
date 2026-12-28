@@ -88,7 +88,9 @@ pub async fn invoke_under(
     reader_open: bool,
 ) -> (u8, String, Vec<u8>) {
     let expected = steps.len();
-    let server = github::GitHub::start(steps).await;
+    let server = github::GitHub::start(steps)
+        .await
+        .expect("start HTTP script");
     let base = server.base.clone();
     let http = grant.http.as_mut().expect("HTTP grant");
     http.allowed_hosts = vec![
@@ -159,7 +161,7 @@ pub async fn invoke_under(
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
     let stdout = capture.await.expect("capture joined");
-    server.finish().await;
+    server.finish().await.expect("HTTP script completed");
     match result {
         Ok(output) => {
             assert_eq!(output.http_calls.len(), expected);

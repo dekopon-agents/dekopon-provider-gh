@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use base64::Engine as _;
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, PlaintextHosts,
@@ -383,6 +385,12 @@ async fn selected_completed_job_reports_one_of_eight_in_text_and_json_for_both_a
                 );
             } else {
                 let value: Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(value["databaseId"], 7);
+                assert_eq!(value["attempt"], attempt);
+                assert_eq!(value["run_attempt"], attempt);
+                assert_eq!(value["latestAttempt"], 2);
+                assert_eq!(value["existingAttempts"], json!({"first":1,"last":2}));
+                assert_eq!(value["requestsUsed"], if attempt == 1 { 5 } else { 4 });
                 assert_eq!(value["completedJobDurationSeconds"], 60);
                 assert_eq!(value["coverage"]["scope"], "selected-job");
                 assert_eq!(value["coverage"]["incomplete"], false);
@@ -1123,6 +1131,26 @@ fn workflows() -> Value {
     )
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_second_run_fails_json_selection_without_printing_partial_results() {
+    let mut second = run_body(1);
+    second["id"] = json!(8);
+    second["head_sha"] = json!("invalid");
+    let page = get(
+        &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+        json!({"total_count":2,"workflow_runs":[run_body(2),second]}),
+    );
+    let (status, error, out) = invoke(
+        "gh.run.list",
+        json!({"owner":"octo","repo":"hello","_cliOutput":"displayTitle"}),
+        vec![get(ROOT, json!({"id":42})), workflows(), page],
+    )
+    .await;
+    assert_eq!(status, 3);
+    assert_eq!(error, "endpoint returned an invalid resource\n");
+    assert!(out.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn caller_limits_including_the_default_are_notes_and_stop_before_the_next_page() {
     for limit in [2, 20] {
         for output in ["", "databaseId"] {
@@ -1158,6 +1186,12 @@ async fn caller_limits_including_the_default_are_notes_and_stop_before_the_next_
             } else {
                 let v: Value = serde_json::from_slice(&out).unwrap();
                 assert_eq!(v["runs"].as_array().unwrap().len(), limit);
+                for (i, row) in v["runs"].as_array().unwrap().iter().enumerate() {
+                    assert_eq!(row["databaseId"], 7 + i);
+                    assert_eq!(row["attempt"], 2);
+                    assert_eq!(row["headSha"], "a".repeat(40));
+                    assert!(row.get("displayTitle").is_none());
+                }
                 assert_eq!(v["coverage"]["notes"], json!(["limit"]));
                 assert_eq!(v["coverage"]["incomplete"], false);
                 assert_eq!(v["requestsUsed"], 3);

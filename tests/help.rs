@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
@@ -135,7 +137,7 @@ fn each_group_page_describes_its_commands_and_ends_with_one_line_of_absent_names
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
     let mut absent: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for entry in unavailable::entries() {
+    for entry in unavailable::entries().expect("valid refusal registry") {
         if !matches!(
             entry.kind,
             unavailable::Kind::Absent | unavailable::Kind::Command
@@ -196,14 +198,14 @@ fn each_group_page_describes_its_commands_and_ends_with_one_line_of_absent_names
 fn every_refused_flag_of_a_working_command_is_on_its_own_page_with_the_reason() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
-    for entry in unavailable::entries() {
+    for entry in unavailable::entries().expect("valid refusal registry") {
         let mut subjects = vec![];
         match entry.kind {
             unavailable::Kind::Absent | unavailable::Kind::Command | unavailable::Kind::Syntax => {
                 continue;
             }
             unavailable::Kind::Flag | unavailable::Kind::Unlisted => {
-                for flag in entry.flags() {
+                for flag in &entry.flags {
                     let short = flag
                         .short
                         .map_or(String::new(), |short| format!("/-{short}"));
@@ -307,7 +309,7 @@ fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
         let argv: Vec<_> = command.split_whitespace().collect();
         assert_eq!(refused(&runtime, &registry, &argv), line, "gh {command}");
     }
-    for entry in unavailable::entries() {
+    for entry in unavailable::entries().expect("valid refusal registry") {
         if !matches!(entry.kind, unavailable::Kind::Absent) {
             continue;
         }
