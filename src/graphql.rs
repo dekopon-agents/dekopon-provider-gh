@@ -136,7 +136,10 @@ pub(crate) fn check_rate_limit(
     response: &Response,
     errors: &[serde_json::Value],
 ) -> Result<(), ProviderError> {
-    if errors.iter().any(|error| error["type"] == "RATE_LIMITED") {
+    if errors
+        .iter()
+        .any(|error| matches!(error["type"].as_str(), Some("RATE_LIMIT" | "RATE_LIMITED")))
+    {
         return Err(crate::rate_limited(response));
     }
     Ok(())

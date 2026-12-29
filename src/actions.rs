@@ -292,7 +292,7 @@ pub(crate) struct Coverage {
     total: Option<u64>,
     reasons: Vec<&'static str>,
     notes: Vec<&'static str>,
-    page_error: Option<ProviderError>,
+    pub(crate) page_error: Option<ProviderError>,
 }
 impl Coverage {
     fn mark(&mut self, reason: &'static str) {
@@ -1011,6 +1011,16 @@ fn annotations(
     Ok((result, coverage))
 }
 
+pub(crate) fn write_output(
+    out: &mut dyn Write,
+    text: &str,
+    page_error: Option<ProviderError>,
+) -> Result<(), ProviderError> {
+    out.write_all(text.as_bytes())
+        .map_err(|_| invalid_response())?;
+    page_error.map_or(Ok(()), Err)
+}
+
 pub(crate) fn execute(
     id: &str,
     mut input: Value,
@@ -1041,11 +1051,7 @@ pub(crate) fn execute(
         }
         None => serde_json::to_string(&value).map_err(|_| invalid_response())? + "\n",
     };
-    out.write_all(rendered.as_bytes())
-        .map_err(|_| invalid_response())?;
-    if let Some(error) = page_error {
-        return Err(error);
-    }
+    write_output(out, &rendered, page_error)?;
     let reasons = value["coverage"]["reasons"]
         .as_array()
         .ok_or_else(invalid_response)?;

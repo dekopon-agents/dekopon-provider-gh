@@ -700,7 +700,8 @@ mod tests {
     }
 
     #[test]
-    fn native_approval_mutation_errors_distinguish_limits_without_another_request() {
+    fn native_approval_queries_and_mutations_distinguish_limits_without_another_request() {
+        let wait = "HTTP 200: GitHub is throttling this login. Wait 60 s before the next request. Every agent on this login shares it.";
         for (kind, code, status, message) in [
             (
                 "FORBIDDEN",
@@ -708,37 +709,42 @@ mod tests {
                 3,
                 "GitHub GraphQL: FORBIDDEN: error text",
             ),
-            (
-                "RATE_LIMITED",
-                "rate-limited",
-                75,
-                "HTTP 200: GitHub is throttling this login. Wait 60 s before the next request. Every agent on this login shares it.",
-            ),
+            ("RATE_LIMIT", "rate-limited", 75, wait),
+            ("RATE_LIMITED", "rate-limited", 75, wait),
         ] {
-            let mut response = approval_echo("APPROVED", &"a".repeat(40));
-            response["errors"] = json!([{"type":kind,"message":"error text"}]);
-            let error = invoke_with(
-                &capability("gh.pull-request.approve"),
-                json!({"owner":"octo","repo":"hello","number":7}),
-                scripted(vec![
-                    step(
-                        assert_approval_lookup,
-                        json_response(200, &approval_pull("OPEN", false)),
-                    ),
-                    step(
-                        |request| assert_approval_mutation(request, None),
-                        crate::testutil::response_with_headers(
-                            200,
-                            &[("Retry-After", "60")],
-                            &response,
+            for mutation in [false, true] {
+                let mut response = if mutation {
+                    approval_echo("APPROVED", &"a".repeat(40))
+                } else {
+                    approval_pull("OPEN", false)
+                };
+                response["errors"] = json!([{"type":kind,"message":"error text"}]);
+                let refusal = crate::testutil::response_with_headers(
+                    200,
+                    &[("Retry-After", "60")],
+                    &response,
+                );
+                let steps = if mutation {
+                    vec![
+                        step(
+                            assert_approval_lookup,
+                            json_response(200, &approval_pull("OPEN", false)),
                         ),
-                    ),
-                ]),
-            )
-            .expect_err("GraphQL refusal fails");
-            assert_eq!(error.code(), code);
-            assert_eq!(Failure::code(&error).status().get(), status);
-            assert_eq!(error.message(), message);
+                        step(|request| assert_approval_mutation(request, None), refusal),
+                    ]
+                } else {
+                    vec![step(assert_approval_lookup, refusal)]
+                };
+                let error = invoke_with(
+                    &capability("gh.pull-request.approve"),
+                    json!({"owner":"octo","repo":"hello","number":7}),
+                    scripted(steps),
+                )
+                .expect_err("GraphQL refusal fails");
+                assert_eq!(error.code(), code);
+                assert_eq!(Failure::code(&error).status().get(), status);
+                assert_eq!(error.message(), message);
+            }
         }
     }
 

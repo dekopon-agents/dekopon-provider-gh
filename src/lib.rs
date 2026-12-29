@@ -277,14 +277,16 @@ where
 {
     let send: &mut dyn FnMut(Request) -> Result<Response, HttpError> = &mut send;
     let base = &GITHUB_API;
+    let complete = |(output, error): (Value, Option<ProviderError>)| error.map_or(Ok(output), Err);
     match capability.as_str() {
-        ids::CACHE_DELETE => caches::run(ids::CACHE_DELETE, input, base, send),
-        ids::CACHE_LIST => caches::run(ids::CACHE_LIST, input, base, send),
-        ids::WORKFLOW_DISABLE => workflows::run(ids::WORKFLOW_DISABLE, input, base, send),
-        ids::WORKFLOW_ENABLE => workflows::run(ids::WORKFLOW_ENABLE, input, base, send),
-        ids::WORKFLOW_RUN => workflows::run(ids::WORKFLOW_RUN, input, base, send),
-        ids::WORKFLOW_READ => workflows::run(ids::WORKFLOW_READ, input, base, send),
-        ids::WORKFLOW_LIST => workflows::run(ids::WORKFLOW_LIST, input, base, send),
+        id @ (ids::CACHE_DELETE | ids::CACHE_LIST) => {
+            caches::run(id, input, base, send).and_then(complete)
+        }
+        id @ (ids::WORKFLOW_DISABLE
+        | ids::WORKFLOW_ENABLE
+        | ids::WORKFLOW_RUN
+        | ids::WORKFLOW_READ
+        | ids::WORKFLOW_LIST) => workflows::run(id, input, base, send).and_then(complete),
         ids::RUN_DELETE => action_writes::run(ids::RUN_DELETE, input, base, send),
         ids::RUN_RERUN => action_writes::run(ids::RUN_RERUN, input, base, send),
         ids::RUN_FORCE_CANCEL => action_writes::run(ids::RUN_FORCE_CANCEL, input, base, send),

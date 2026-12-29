@@ -1123,27 +1123,26 @@ async fn a_guide_lookup_github_refuses_leaves_the_diff_at_status_zero_and_says_w
     let (body, folders, guides) = guided_change();
     let no = "guides: lookup failed, HTTP 403: GitHub refused this call. GitHub says: no";
     let forbidden = json!({"status":403,"headers":{},"body":{"json":{"message":"no"}}});
+    let limited = |kind| json!({"status":200,"headers":{"retry-after":"9"},"body":{"json":{"errors":[{"type":kind,"message":"sample-login"}]}}});
+    let wait = "guides: lookup failed, HTTP 200: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it.";
     for (refused, reply, notice) in [
         (1, forbidden.clone(), no),
         (2, forbidden, no),
-        (
-            2,
-            json!({"status":200,"headers":{"retry-after":"9"},"body":{"json":{"errors":[{"type":"RATE_LIMITED","message":"sample-login"}]}}}),
-            "guides: lookup failed, HTTP 200: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it.",
-        ),
+        (2, limited("RATE_LIMIT"), wait),
+        (2, limited("RATE_LIMITED"), wait),
     ] {
         let mut steps = diff_steps("diff", &body, &folders, &guides);
         steps.truncate(refused + 1);
         steps[refused]["response"] = reply;
         let output = diff(typed_diff_input(&[]), steps.clone(), true).await;
         assert_eq!(output, (0, format!("{notice}\n"), body.clone()));
-        let (status, _, stdout) = diff(
+        let (status, stderr, stdout) = diff(
             json!({"owner":"octo","repo":"hello","number":7}),
             steps,
             true,
         )
         .await;
-        assert_eq!(status, 0);
+        assert_eq!((status, stderr.as_str()), (0, ""));
         assert_eq!(
             serde_json::from_str::<Value>(&stdout).expect("JSON"),
             json!({"guidesNotice":notice,"diff":body,"diffTruncated":false,"number":7})
@@ -1993,10 +1992,17 @@ async fn agent_written_mutations_use_the_same_explicit_write_grant_with_nested_v
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_envelopes() {
+fn graphql_page(more: bool) -> Value {
+    json!({"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":more,"endCursor":"cursor"}}}}})
+}
+
+async fn slurp_pages(last: &Value, silent: bool) -> (u8, String, Vec<u8>) {
     let document = "query($endCursor:String) { viewer { repositories(first:2,after:$endCursor) { pageInfo { hasNextPage endCursor } } } }";
-    let args = ["api", "graphql", "-F", "query=@-", "--paginate", "--slurp"].map(str::to_owned);
+    let mut args =
+        Vec::from(["api", "graphql", "-F", "query=@-", "--paginate", "--slurp"].map(str::to_owned));
+    if silent {
+        args.push("--silent".into());
+    }
     let CommandRunOutcome::Proposed {
         capability, input, ..
     } = registry()
@@ -2008,28 +2014,75 @@ async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_en
         panic!("expected a GraphQL execution proposal")
     };
     assert_eq!(capability.as_str(), "gh.graphql.execute");
-    let page = |more: bool| json!({"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":more,"endCursor":"cursor"}}}}});
+    let mut second = exchange(
+        "/graphql",
+        "POST",
+        json!({"query":document,"variables":{"endCursor":"cursor"}}),
+        last.clone(),
+    );
+    second["response"]["headers"]["Retry-After"] = json!("9");
     let steps = vec![
-        exchange("/graphql", "POST", json!({"query":document}), page(true)),
         exchange(
             "/graphql",
             "POST",
-            json!({"query":document,"variables":{"endCursor":"cursor"}}),
-            page(false),
+            json!({"query":document}),
+            graphql_page(true),
         ),
+        second,
     ];
-    let (status, stderr, stdout) = invoke_with_stdin(
+    invoke_with_stdin(
         capability.as_str(),
         input,
         steps,
         Some(document.as_bytes().to_vec()),
     )
-    .await;
-    assert_eq!(status, 0, "{stderr}");
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_envelopes() {
+    let (status, stderr, stdout) = slurp_pages(&graphql_page(false), false).await;
+    assert_eq!((status, stderr.as_str()), (0, ""));
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
-        json!([page(true), page(false)])
+        json!([graphql_page(true), graphql_page(false)])
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slurp_keeps_ordinary_graphql_errors_but_closes_the_array_before_a_limited_page() {
+    let denied = json!({"data":null,"errors":[{"type":"FORBIDDEN","message":"denied"}]});
+    let (status, stderr, stdout) = slurp_pages(&denied, false).await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (3, "GitHub GraphQL: FORBIDDEN: denied\n")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!([graphql_page(true), denied])
+    );
+
+    for kind in ["RATE_LIMITED", "RATE_LIMIT"] {
+        let limited = json!({"data":{"viewer":{"login":"sample-login"}},"errors":[
+            {"message":"first"},{"type":kind,"message":"limit for sample-login"}
+        ]});
+        for silent in [false, true] {
+            let (status, stderr, stdout) = slurp_pages(&limited, silent).await;
+            assert_eq!(status, 75);
+            assert_eq!(
+                stderr,
+                "HTTP 200: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it.\n"
+            );
+            if silent {
+                assert!(stdout.is_empty());
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&stdout).unwrap(),
+                    json!([graphql_page(true)])
+                );
+            }
+        }
+    }
 }
 
 fn shell_words(line: &str) -> Vec<String> {

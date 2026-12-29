@@ -182,8 +182,10 @@ and optional `variablesJson` containing a serialized JSON object. Each request i
 For a paginated query, declare `$endCursor`, request `pageInfo { hasNextPage endCursor }` on
 one connection and use `--paginate`. This repeats the supplied operation once per page.
 `--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. If any error on a page
-has type `RATE_LIMITED`, the provider suppresses that page (it can identify the account),
-reports the wait on stderr and exits 75. Other GraphQL errors preserve the returned JSON
+has type `RATE_LIMIT` or `RATE_LIMITED`, the provider suppresses the entire page, including
+partial data that can identify the account. It reports the wait on stderr and exits 75.
+With `--slurp`, it closes the array of earlier pages. A limit on the first page leaves
+stdout empty. Other GraphQL errors preserve the returned JSON
 envelope and exit 3. Stderr carries GitHub's first error even with `--silent`. A mutation may
 have taken effect even if the response reports an error. A document containing the word
 `mutation` counts as a write when GitHub gives no definitive answer.
@@ -428,7 +430,7 @@ A content reply GitHub mangles is `invalid-response` with `endpoint GET /repos/.
 invalid resource: field F ...`, naming the request and the field that is missing, of the wrong
 type, or doesn't echo the request.
 
-A 429, a GraphQL `RATE_LIMITED` error, or a 403 with `Retry-After`,
+A 429, a GraphQL `RATE_LIMIT` or `RATE_LIMITED` error over HTTP 200, or a 403 with `Retry-After`,
 `x-ratelimit-remaining: 0` or “rate limit” in its message gives `rate-limited` (exit 75).
 `Retry-After` seconds take precedence over a refill calculated from GitHub's `Date` and
 reset headers for an exhausted bucket. Without timing information GitHub asks for at
@@ -735,6 +737,9 @@ The default sort is last access descending. Closed `--json` fields are
 Both list capabilities make at most eleven GETs: repository plus ten 100-row pages.
 They reuse Actions coverage: caller-selected limits are notes; count drift, duplicates,
 failed successor pages and exhausted budgets are explicitly incomplete.
+Like `gh run list`, both commands print eligible rows before reporting a failed later page.
+JSON coverage includes `page-failed` and the original code in `coverage.pageError`.
+The command keeps the page's error message and exit status, including 75 for a rate limit.
 
 `gh cache delete ID|KEY -R OWNER/REPO` first discovers cache identities through at most
 ten pages; id deletion uses one DELETE by id, key deletion one DELETE by exact key,

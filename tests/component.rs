@@ -1990,31 +1990,35 @@ fn a_secondary_limit_with_quota_left_takes_precedence_over_the_endpoint_permissi
 #[test]
 fn a_graphql_limit_anywhere_in_the_page_suppresses_the_envelope_and_uses_its_clock()
 -> Result<(), Box<dyn std::error::Error>> {
-    let output = scripted_component_request(
-        "POST",
-        Response {
-            status: 200,
-            headers: vec![
-                Header::text("x-ratelimit-remaining", "0")?,
-                Header::text("x-ratelimit-reset", "1795375700")?,
-                Header::text("Date", "Sun, 22 Nov 2026 19:27:32 GMT")?,
-                Header::text("x-ratelimit-resource", "graphql")?,
-            ],
-            body: json!({
-                "data":{"viewer":{"login":"sample-login"}},
-                "errors":[{"message":"first"},{"type":"RATE_LIMITED","message":"limit for sample-login"}]
-            }).to_string().into_bytes(),
-        },
-        "gh.graphql.execute",
-        json!({"query":"{viewer{login}}"}),
-        "/graphql",
-    )?;
-    assert_eq!(output.status, 75);
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        output.stderr,
-        "HTTP 200: GitHub API quota used up for this login (graphql bucket). It refills at 19:28:20Z, in 48s. Every agent on this login shares it.\n"
-    );
+    for errors in [
+        json!([{"type":"RATE_LIMIT","code":"graphql_rate_limit","message":"limit for sample-login"}]),
+        json!([{"message":"first"},{"type":"RATE_LIMITED","message":"limit for sample-login"}]),
+    ] {
+        let output = scripted_component_request(
+            "POST",
+            Response {
+                status: 200,
+                headers: vec![
+                    Header::text("x-ratelimit-remaining", "0")?,
+                    Header::text("x-ratelimit-reset", "1795375700")?,
+                    Header::text("Date", "Sun, 22 Nov 2026 19:27:32 GMT")?,
+                    Header::text("x-ratelimit-resource", "graphql")?,
+                ],
+                body: json!({"data":{"viewer":{"login":"sample-login"}},"errors":errors})
+                    .to_string()
+                    .into_bytes(),
+            },
+            "gh.graphql.execute",
+            json!({"query":"{viewer{login}}","paginate":true,"slurp":true}),
+            "/graphql",
+        )?;
+        assert_eq!(output.status, 75);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            "HTTP 200: GitHub API quota used up for this login (graphql bucket). It refills at 19:28:20Z, in 48s. Every agent on this login shares it.\n"
+        );
+    }
     Ok(())
 }
 

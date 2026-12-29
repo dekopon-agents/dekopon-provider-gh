@@ -3269,6 +3269,75 @@ async fn b4b_workflow_and_cache_list_flags_preserve_typed_filters_and_exact_quer
     }
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn workflow_and_cache_lists_print_eligible_rows_before_reporting_the_failed_page() {
+    let mut disabled = b4b_workflow("disabled_manually");
+    disabled["id"] = json!(10);
+    for (command, path, body, rows, text) in [
+        (
+            "workflow",
+            "workflows?",
+            json!({"total_count":3,"workflows":[disabled,b4b_workflow("active")]}),
+            json!([{"id":9}]),
+            "9\tCI\tactive\t.github/workflows/ci.yml\n",
+        ),
+        (
+            "cache",
+            "caches?sort=last_accessed_at&direction=desc&",
+            json!({"total_count":2,"actions_caches":[b4b_cache(5)]}),
+            json!([{"id":5}]),
+            "5\tbuild-linux\trefs/heads/main\t1024\n",
+        ),
+    ] {
+        let page = |n| format!("{ROOT}/actions/{path}page={n}&per_page=100");
+        let mut first = get(&page(1), body);
+        let (status, stderr, stdout) = invoke(
+            &format!("gh.{command}.list"),
+            json!({"owner":"octo","repo":"hello"}),
+            vec![get(ROOT, json!({"id":42})), first.clone()],
+        )
+        .await;
+        assert_eq!(status, 3);
+        assert_eq!(
+            stderr,
+            "Actions discovery is incomplete; no further writes attempted\n"
+        );
+        let value: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(value["coverage"]["reasons"], json!(["count-mismatch"]));
+        assert_eq!(value["coverage"]["pageError"], Value::Null);
+
+        first["response"]["headers"]["link"] = json!("<https://ignored.test/next>; rel=\"next\"");
+        let mut second = get(&page(2), json!({"message":"limit for sample-login"}));
+        second["response"]["status"] = json!(429);
+        second["response"]["headers"]["Retry-After"] = json!("8");
+        let steps = vec![get(ROOT, json!({"id":42})), first, second];
+        for selected in [true, false] {
+            let mut args = vec![command, "list", "-R", "octo/hello"];
+            if selected {
+                args.extend(["--json", "id"]);
+            }
+            let (id, input) = b4b_proposal(&args, false).await;
+            let (status, stderr, stdout) = invoke(&id, input, steps.clone()).await;
+            assert_eq!(status, 75, "{command}: {stderr}");
+            assert_eq!(
+                stderr,
+                "HTTP 429: GitHub is throttling this login. Wait 8 s before the next request. Every agent on this login shares it.\n"
+            );
+            if selected {
+                let value: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(value[format!("{command}s")], rows);
+                assert_eq!(value["requestsUsed"], 3);
+                assert_eq!(value["coverage"]["returnedCount"], 1);
+                assert_eq!(value["coverage"]["incomplete"], true);
+                assert_eq!(value["coverage"]["reasons"], json!(["page-failed"]));
+                assert_eq!(value["coverage"]["pageError"], "rate-limited");
+            } else {
+                assert_eq!(stdout, text.as_bytes());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_delete_by_cache_key_may_have_taken_effect() {
     let (exit, error, out) = invoke(
         "gh.cache.delete",
