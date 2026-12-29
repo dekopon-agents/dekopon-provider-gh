@@ -120,7 +120,7 @@ old grant every `gh pr diff` that changes a file fails, because the broker ends 
 the grant, and the diff is lost with it. The credential binding needs POST too. `timeoutMs` covers all three requests
 together, and a lookup that hangs past it loses the diff as well, so allow 30000. The capability stays read-only.
 A path fence has to let `/graphql` through for it, and can't see which repository the query names: there
-the token's scope is the limit ([example](examples/pr-summarizer-linter/README.md#2-create-the-github-token)).
+the token's scope is the limit ([example](examples/pr-summarizer-linter/README.md#repository-scope-and-graphql)).
 
 `--allow-escape-sequences` on `pr diff` and `repo read-file` is a documented no-op:
 base output already preserves ESC, so output bytes are identical with or without the flag.
@@ -360,13 +360,14 @@ local uploads and arbitrary REST routes remain unavailable.
 
 ## Using it
 
-The component grants nothing on its own. An operator points `dekopon-brokerd` at it and writes a
-constraint set per capability — allowed hosts, methods, request counts, timeouts, and the symbolic
-credential to inject. See [the broker's configuration reference](https://github.com/dekopon-agents/dekopon/blob/main/crates/dekopon-brokerd/README.md)
-and [`examples/pr-summarizer-linter/`](examples/pr-summarizer-linter/README.md), an end-to-end
-walkthrough of a Slack-driven pull-request reviewer built on these capabilities. It moved here from
-the dekopon tree with the provider, because it exercises this component rather than dekopon's own
-machinery.
+[Try the pull request reviewer offline](examples/pr-summarizer-linter/README.md#first-offline-review).
+Start with a GitHub App or a file-backed fine-grained PAT. The reviewer can summarize a
+pull request in chat. [Posting a COMMENT review](examples/pr-summarizer-linter/README.md#enable-one-comment-review)
+takes a separate grant.
+
+The component grants nothing on its own. In the
+[broker configuration](https://github.com/dekopon-agents/dekopon/blob/main/crates/dekopon-brokerd/README.md),
+set the hosts, methods, request limits and timeouts for each capability.
 
 Drop `gh-provider.wasm` into a provider directory the broker loads:
 
@@ -397,12 +398,14 @@ and install it on the intended account and repositories. Bind it as a broker cre
 installation token, optionally downscoped by `repositories` and `permissions`. This provider does
 not mint or refresh tokens.
 
-For either credential kind, use the broker's owner-only credentials file and bind its symbolic
-name to each granted capability's constraint set. Bind its destinations to `api.github.com`, or
-the authority in the owner's `baseUrl` (PATs only); the guest receives no token. See the
-[credential template](examples/pr-summarizer-linter/broker-credentials.yaml.example) and
-[broker constraints](examples/pr-summarizer-linter/broker.yaml). Never put a token in capability
-input, model text, or provider settings.
+Use a [secret map](examples/pr-summarizer-linter/secret-map.yaml.example) to bind each
+credential to its capabilities, Bearer destination, methods and paths. Point
+[`secretMapPath`](examples/pr-summarizer-linter/broker.yaml) at the map outside the
+broker configuration directory. Select the secret DRNs under
+`agents.<agent>.credentials.gh.default` and grant the actions and secret use in
+[Cedar](examples/pr-summarizer-linter/policies.cedar). Use `api.github.com`, or for a PAT
+the authority in the owner's `baseUrl`. Keep token values out of capability inputs, model
+text and provider settings.
 
 Grant each capability separately. `gh pr merge N -R owner/repo` requires exactly one of
 `--merge`, `--squash`, or `--rebase`; the typed merge input requires `mergeMethod`.
@@ -439,6 +442,8 @@ Plain `gh auth status` and direct input `{}` return all available fields.
 
 GraphQL requests use `POST` in `allowedMethods`. Purpose-specific commands use provider-owned
 documents. The `gh.graphql.execute` grant accepts caller-supplied documents.
+
+#### Repository permissions by capability
 
 For fine-grained PATs and GitHub App installations, grant repository permissions for the
 capabilities you enable (Read unless marked Write):
@@ -557,6 +562,7 @@ Both pins are exact, because neither Rust codegen nor component encoding is stab
 versions and the build asserts its own reproducibility:
 
 ```console
+git clone --depth 1 https://github.com/dekopon-agents/provider-workflows ../provider-workflows
 rustup toolchain install 1.98.1 --profile minimal
 cargo install wasm-tools --version 1.264.0 --locked
 ../provider-workflows/build.sh

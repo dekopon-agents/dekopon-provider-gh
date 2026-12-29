@@ -13,23 +13,18 @@ catalogPath: dekopon.yaml
 broker:
   # Must be the socketPath from broker.yaml. serverUid is the UID that owns the broker process;
   # the client verifies it before sending anything.
-  socketPath: /home/you/.local/run/dekopon/broker.sock
+  socketPath: broker.sock
   serverUid: 501
 
 transports:
   - name: workspace-slack
     kind: slackSocketMode
     # Environment variable NAMES, never values. Pasting a token here is a startup failure, and a
-    # missing variable is reported by name. See dekopon's examples/slack/README.md for creating
+    # missing variable is reported by name. See the Slack section of the deployment guide for creating
     # the app and both tokens.
     appTokenEnv: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
     botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
-    # This example uses examples/slack/manifest-agent.yaml. Agent DMs are thread-scoped; if the
-    # workspace plan/admin disables Agent status, the fixed tangerine reaction is used instead.
     experience: agent
-    activity:
-      mode: native
-      classicFallback: reaction
 
 models:
   - name: local-reasoning
@@ -45,17 +40,14 @@ models:
 
 routes:
   - transport: workspace-slack
-    match: { kind: directMessage }
+    conversation: { kind: [directMessage] }
     agent: pr-summarizer-linter
     limits:
       # One review is a handful of steps: inspect metadata, files, diff, checks, optional source
-      # context, then post one comment and answer. Too little budget cannot finish; too much loops.
+      # context, optionally post one comment and answer. Too little budget cannot finish; too much loops.
       maxSteps: 8
       maxCapabilityCalls: 16
-    conversation:
-      # Remembered, so "and the second one?" is a question this bot can answer. Omit this block
-      # entirely for `mode: oneShot`, where every message starts from an empty prompt. The window
-      # is what bounds the bill: it applies however long a conversation has been alive.
+    memory:
       mode: persistent
       idleTimeoutMs: 900000
       maxTurns: 12
@@ -64,17 +56,6 @@ routes:
 sessions:
   maxConcurrent: 4
   replyOnBusy: true
-  # Conversations tracked at once, across every persistent route. Reaching it evicts the least
-  # recently used conversation rather than refusing a message.
   maxConversations: 1024
 
 shutdownGraceMs: 120000
-
-# Optional, same shape as broker.yaml's. `telemetryPayloads: true` would add chat text and the
-# canonical subject to spans, which declares the sink in scope for every message this gateway sees.
-# telemetry:
-#   endpoint: http://127.0.0.1:5080/api/default
-#   transport: http
-#   serviceName: dekopon-gatewayd
-#   exportTimeoutMs: 10000
-#   telemetryPayloads: false

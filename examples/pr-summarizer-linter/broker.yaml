@@ -1,49 +1,28 @@
-# dekopon-brokerd — the only process in this example that holds any authority.
-# Hygiene, all checked at startup and all fatal:
-#   chmod 0600 broker.yaml policies.cedar
-#   chmod 0600 broker-credentials.yaml     # 0o077 — group/world *readable* is refused too
-#   chmod 0700 ~/.local/run/dekopon ~/.local/share/dekopon-assets
-# Every relative path below resolves against this file's own directory, so the example runs from a
-# checkout without editing repository paths. The absolute `/home/you/...` paths are runtime
-# state and are the ones to change.
 apiVersion: dekopon.dev/brokerd/v1alpha1
-
-socketPath: /home/you/.local/run/dekopon/broker.sock
-
+socketPath: ../broker.sock
 assets:
-  rootPath: /home/you/.local/share/dekopon-assets
+  rootPath: /run/dekopon-assets
   maxInFlightBytes: 67108864
-
-
-# Copy broker-credentials.yaml.example, fill in the PAT, and `chmod 600` it. Startup fails closed
-# if it is missing, group-readable, or names no `github-pat`.
-credentialsPath: broker-credentials.yaml
-policiesPath: policies.cedar
-
-# This deployment's provider set is fixed and checked in. A capability typo is a mistake, not an
-# anticipation, so refuse startup instead of warning.
+secretMapPath: ../secret-map.yaml
 strict: true
-
-providers:
-  # It must be a regular single-link file owned by this UID under owner-controlled directories.
-  - ../../gh-provider.wasm
+providers: [../gh-provider.wasm]
 
 identities:
-  # 501 is the server's own UID, which is what the owner-only socket currently permits. Change it
-  # to your own (`id -u`). In this single-UID deployment the attestor grant buys attribution and
-  # deny-by-default scoping, not process isolation.
   - uid: 501
     principal: dekopon-gatewayd
-    actor:
-      type: service
-      principal: dekopon-gatewayd
     attestor:
-      # Segment-boundary prefixes, service name first. This lets the gateway name Slack subjects
-      # in this workspace; it resolves none of them to a principal.
-      namespaces: [slack.t0123abcd]
+      namespaces: ["drn:slack:user:t0123abcd:*"]
 principals:
   maintainer:
-    subjects: [slack.t0123abcd.u0123abcd]
+    subjects: [drn:slack:user:t0123abcd:u0123abcd]
+
+agents:
+  pr-summarizer-linter:
+    credentials:
+      gh:
+        default:
+          - drn:secret:example/github/reader
+#post           - drn:secret:example/github/commenter
 
 hostLimits:
   maxOutputBytes: 4194304
@@ -51,14 +30,7 @@ hostLimits:
 capabilities:
   gh:
     capabilities:
-      # One entry per capability policy may reach. A capability with no entry is denied
-      # `unconstrained-capability` before Cedar is consulted.
-      #
-      # Every read also carries `credential: github-pat`: a private repository returns 404 without
-      # authentication. The credential is destination-bound to api.github.com and injected inside the
-      # broker's native HTTP engine; the model, shell session, and guest component never observe it.
       gh.content.read:
-        credential: github-pat
         constraints:
           timeoutMs: 10000
           http:
@@ -69,7 +41,6 @@ capabilities:
             maxResponseBytes: 2097152
             allowPlaintextLoopback: false
       gh.pull-request.read:
-        credential: github-pat
         constraints:
           timeoutMs: 10000
           http:
@@ -80,7 +51,6 @@ capabilities:
             maxResponseBytes: 262144
             allowPlaintextLoopback: false
       gh.pull-request.diff:
-        credential: github-pat
         constraints:
           timeoutMs: 30000
           http:
@@ -92,7 +62,6 @@ capabilities:
             maxResponseBytes: 2097152
             allowPlaintextLoopback: false
       gh.pull-request.status:
-        credential: github-pat
         constraints:
           timeoutMs: 30000
           http:
@@ -102,21 +71,17 @@ capabilities:
             maxRequestBytes: 16384
             maxResponseBytes: 4194304
             allowPlaintextLoopback: false
-      gh.pull-request.comment:
-        credential: github-pat
-        constraints:
-          timeoutMs: 15000
-          http:
-            allowedHosts: [api.github.com]
-            # The write pre-reads the pull request, then posts one COMMENT review pinned to that head.
-            allowedMethods: [GET, POST]
-            maxRequests: 2
-            maxRequestBytes: 16384
-            maxResponseBytes: 262144
-            allowPlaintextLoopback: false
-
+#post       gh.pull-request.comment:
+#post         constraints:
+#post           timeoutMs: 15000
+#post           http:
+#post             allowedHosts: [api.github.com]
+#post             allowedMethods: [GET, POST]
+#post             maxRequests: 2
+#post             maxRequestBytes: 16384
+#post             maxResponseBytes: 262144
+#post             allowPlaintextLoopback: false
       gh.run.list:
-        credential: github-pat
         constraints:
           timeoutMs: 30000
           http:
@@ -127,7 +92,6 @@ capabilities:
             maxResponseBytes: 4194304
             allowPlaintextLoopback: false
       gh.run.read:
-        credential: github-pat
         constraints:
           timeoutMs: 30000
           http:
@@ -139,7 +103,6 @@ capabilities:
             allowPlaintextLoopback: false
 
       gh.actions.logs.read:
-        credential: github-pat
         constraints:
           timeoutMs: 30000
           http:
@@ -151,18 +114,8 @@ capabilities:
             signedDownload: github-actions-logs-v1
             allowPlaintextLoopback: false
 
-# Optional. Uncomment to export broker spans; the ingest token is read from
-# OTEL_EXPORTER_OTLP_HEADERS by the SDK and never appears in this file.
-# telemetry:
-#   endpoint: http://127.0.0.1:5080/api/default
-#   transport: http
-#   serviceName: dekopon-brokerd
-#   exportTimeoutMs: 5000
-#   telemetryPayloads: false
-
-# Optional batch 4b grants; uncomment only the individually authorized entries.
+# Optional Actions grants also need matching secret bindings and Cedar permits.
 #      gh.run.cancel:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -173,7 +126,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.run.force-cancel:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -184,7 +136,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.run.rerun:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -195,7 +146,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.run.delete:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -206,7 +156,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.workflow.list:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -217,7 +166,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.workflow.read:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -228,7 +176,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.workflow.run:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -239,7 +186,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.workflow.enable:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -250,7 +196,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.workflow.disable:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -261,7 +206,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.cache.list:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -272,7 +216,6 @@ capabilities:
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
 #      gh.cache.delete:
-#        credential: github-pat
 #        constraints:
 #          timeoutMs: 30000
 #          http:
@@ -282,3 +225,10 @@ capabilities:
 #            maxRequestBytes: 16384
 #            maxResponseBytes: 4194304
 #            allowPlaintextLoopback: false
+
+# Optional. Uncomment to export broker spans.
+# telemetry:
+#   endpoint: http://127.0.0.1:5080/api/default
+#   transport: http
+#   serviceName: dekopon-brokerd
+#   exportTimeoutMs: 5000
