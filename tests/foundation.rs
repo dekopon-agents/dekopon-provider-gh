@@ -388,7 +388,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
             assert_eq!(error.message, expected, "{argv:?}");
         }
     }
-    let argv = ["pr", "view", "7", "-R", "octo/hello", "--jq", "--web"].map(str::to_owned);
+    let argv = ["pr", "view", "7", "-R", "octo/hello", "--template", "--web"].map(str::to_owned);
     let CommandRunOutcome::Failed { error } =
         runtime.block_on(registry.run_command("gh", &argv, false))?
     else {
@@ -396,7 +396,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
     };
     assert_eq!(
         error.message,
-        "gh pr view --jq: not available in this environment (by policy)"
+        "gh pr view --template: not available in this environment (by policy)"
     );
     for (words, reason) in [
         (

@@ -11,8 +11,8 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub(crate) const LIST_FIELDS: &str = "databaseId,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds";
-pub(crate) const READ_FIELDS: &str = "databaseId,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds,jobs,latestAttempt,existingAttempts,completedJobDurationSeconds";
+pub(crate) const LIST_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds";
+pub(crate) const READ_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds,jobs,latestAttempt,existingAttempts,completedJobDurationSeconds";
 const STATUSES: &[&str] = &[
     "queued",
     "in_progress",
@@ -510,7 +510,8 @@ pub(crate) fn list(
         input.limit,
         true,
         |run| {
-            let row = run_row(run, None, None)?;
+            let mut row = run_row(run, None, None)?;
+            selected_fields(&mut row, run, input.output.as_deref())?;
             let workflow = positive(run, "workflow_id")?;
             let eligible = if input.all || input.workflow.is_some() {
                 true
@@ -617,6 +618,21 @@ pub(crate) fn run_row(
         json!({"databaseId":id,"attempt":attempt,"run_attempt":attempt,"headSha":string(run,"head_sha")?,"headBranch":branch,"event":text(run,"event",64)?,"status":status,"conclusion":conclusion,"workflowName":text(run,"name",256)?,"displayTitle":text(run,"display_title",256)?,"workflowDatabaseId":positive(run,"workflow_id")?,"createdAt":stamp(run,"created_at")?,"startedAt":start,"updatedAt":updated,"wallClockSeconds":wall,"url":text(run,"html_url",2048)?}),
     )
 }
+fn selected_fields(
+    row: &mut Value,
+    run: &Value,
+    fields: Option<&str>,
+) -> Result<(), ProviderError> {
+    for field in fields.into_iter().flat_map(|fields| fields.split(',')) {
+        match field {
+            "name" => row["name"] = row["workflowName"].clone(),
+            "number" => row["number"] = json!(positive(run, "run_number")?),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn job_row(job: &Value, run: &Value) -> Result<Value, ProviderError> {
     let id = positive(job, "id")?;
     if job["run_id"] != run["databaseId"]
@@ -648,7 +664,7 @@ fn job_row(job: &Value, run: &Value) -> Result<Value, ProviderError> {
         projected.push(json!({"number":number,"name":text(step,"name",256)?,"status":status,"conclusion":conclusion,"startedAt":stamp(step,"started_at")?,"completedAt":stamp(step,"completed_at")?}));
     }
     Ok(
-        json!({"databaseId":id,"runId":run["databaseId"],"attempt":run["attempt"],"run_attempt":run["attempt"],"headSha":run["headSha"],"name":text(job,"name",256)?,"status":status,"conclusion":conclusion,"startedAt":start,"completedAt":end,"durationSeconds":elapsed,"steps":projected,"annotations":[],"annotationCoverage":{"returnedCount":0,"total_count":0,"incomplete":false,"reasons":[]}}),
+        json!({"databaseId":id,"runId":run["databaseId"],"attempt":run["attempt"],"run_attempt":run["attempt"],"headSha":run["headSha"],"name":text(job,"name",256)?,"url":text(job,"html_url",2048)?,"status":status,"conclusion":conclusion,"startedAt":start,"completedAt":end,"durationSeconds":elapsed,"steps":projected,"annotations":[],"annotationCoverage":{"returnedCount":0,"total_count":0,"incomplete":false,"reasons":[]}}),
     )
 }
 
@@ -682,7 +698,7 @@ pub(crate) fn read(
     if attempt > latest_attempt {
         return Err(ActionError::NotFoundOrNotAccessible.into());
     }
-    let mut run = if input.attempt.is_some() {
+    let (mut run, raw) = if input.attempt.is_some() {
         let value = reads.value(&format!(
             "{root}/actions/runs/{}/attempts/{attempt}",
             input.run_id
@@ -691,10 +707,11 @@ pub(crate) fn read(
         if row["headSha"] != latest_row["headSha"] {
             return Err(invalid_response());
         }
-        row
+        (row, value)
     } else {
-        latest_row
+        (latest_row, latest)
     };
+    selected_fields(&mut run, &raw, input.output.as_deref())?;
     let jobs_path = format!(
         "{root}/actions/runs/{}/attempts/{attempt}/jobs?",
         input.run_id
@@ -1034,7 +1051,7 @@ fn annotations(
 
 pub(crate) fn execute(
     id: &str,
-    mut input: Value,
+    input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     out: &mut dyn Write,
@@ -1045,9 +1062,6 @@ pub(crate) fn execute(
         .map(str::to_owned);
     let verbose = input["verbose"] == true;
     let exit = input["exitStatus"] == true;
-    if let Some(object) = input.as_object_mut() {
-        object.remove("_cliOutput");
-    }
     let value = if id == crate::ids::RUN_LIST {
         list(input, base, send)?
     } else {
@@ -1221,12 +1235,7 @@ fn repo_arg() -> Arg {
 pub(crate) fn list_args(command: Command) -> Command {
     let mut list = command
         .arg(repo_arg())
-        .arg(
-            Arg::new("json")
-                .long("json")
-                .num_args(0..=1)
-                .default_missing_value(""),
-        )
+        .args(crate::commands::json_args())
         .arg(
             Arg::new("limit")
                 .long("limit")
@@ -1234,7 +1243,8 @@ pub(crate) fn list_args(command: Command) -> Command {
                 .value_parser(clap::value_parser!(u64).range(1..=100))
                 .help("At most 100; 20 if omitted"),
         )
-        .arg(boolean("all", Some('a')));
+        .arg(boolean("all", Some('a')))
+        .after_help(crate::commands::LIST_JQ_HELP);
     for (name, short) in [
         ("workflow", Some('w')),
         ("branch", Some('b')),
@@ -1284,12 +1294,7 @@ pub(crate) fn view_args(command: Command) -> Command {
         .arg(Arg::new("log-cursor").long("log-cursor").value_name("CURSOR").help("Read earlier lines for one job with the same log flag and the cursor from stderr"))
         .arg(boolean("verbose", Some('v')))
         .arg(boolean("exit-status", None))
-        .arg(
-            Arg::new("json")
-                .long("json")
-                .num_args(0..=1)
-                .default_missing_value(""),
-        )
+        .args(crate::commands::json_args())
 }
 pub(crate) fn dispatch(
     verb: &str,

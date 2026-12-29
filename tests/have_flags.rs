@@ -29,6 +29,168 @@ fn exchange(path: &str, method: &str, body: Value, response: Value) -> Value {
     json!({"request":{"method":method,"path":path,"query":query,"headers":{"accept":"application/vnd.github+json"},"body": if body.is_null() { Value::Null } else { json!({"json":body}) }},"response":{"status":200,"headers":{},"body":{"json":response}}})
 }
 
+async fn filtered(
+    words: &[&str],
+    steps: Vec<Value>,
+    stdin: Option<Vec<u8>>,
+) -> (u8, String, Vec<u8>) {
+    let args: Vec<_> = words.iter().map(|s| s.to_string()).collect();
+    let proposal = registry()
+        .await
+        .run_command("gh", &args, stdin.is_some())
+        .await
+        .expect("parse");
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = proposal
+    else {
+        panic!("expected a proposal for {args:?}, got {proposal:?}")
+    };
+    invoke_with_stdin(capability.as_str(), input, steps, stdin).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_prints_each_result_and_distinguishes_filter_failures_from_request_failures() {
+    let pull = json!({"number":7,"title":"Review","state":"open","draft":false,"merged":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","head":{"ref":"feature","sha":"a".repeat(40)},"base":{"ref":"main","sha":"c".repeat(40)}});
+    for (args, path, body) in [
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "octo/hello",
+                "--json",
+                "title",
+                "--jq",
+            ],
+            "/repos/octo/hello/pulls/7",
+            pull,
+        ),
+        (
+            vec!["api", "user", "-q"],
+            "/user",
+            json!({"login":"octo","title":"Review"}),
+        ),
+    ] {
+        let step = exchange(path, "GET", Value::Null, body);
+        let mut words = args;
+        words.push(r#".title, .number, 1.25, true, false, {title}, [.title, null], empty"#);
+        let (status, stderr, stdout) = filtered(&words, vec![step.clone()], None).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(
+            stdout,
+            b"Review\n\n1.25\ntrue\nfalse\n{\"title\":\"Review\"}\n[\"Review\",null]\n"
+        );
+        words.pop();
+        for (expr, detail) in [
+            (". |", "byte 3 near \"\": expected term"),
+            ("env", "byte 0 near \"env\": undefined filter"),
+            (". | now", "byte 4 near \"now\": undefined filter"),
+            ("unknown", "byte 0 near \"unknown\": undefined filter"),
+        ] {
+            words.push(expr);
+            let (status, stderr, stdout) = filtered(&words, vec![], None).await;
+            assert_eq!(status, 2, "{stderr}");
+            assert_eq!(
+                stderr,
+                format!("failed to parse jq expression at {detail}\n")
+            );
+            assert!(stdout.is_empty());
+            words.pop();
+        }
+        words.push(".title, ([] | .a)");
+        let (status, stderr, stdout) = filtered(&words, vec![step.clone()], None).await;
+        assert_eq!(status, 3, "{stderr}");
+        assert_eq!(stdout, b"Review\n");
+        assert_eq!(
+            stderr,
+            "GitHub answered and the request worked; only the --jq filter failed: cannot index [] with \"a\"\n"
+        );
+        let mut failed = step;
+        failed["response"]["status"] = json!(404);
+        let result = filtered(&words, vec![failed.clone()], None).await;
+        assert_eq!(result.0, 3);
+        assert_eq!(
+            result,
+            filtered(&words[..words.len() - 2], vec![failed], None).await
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_filters_all_five_rest_routes_without_changing_their_requests() {
+    let branch = json!({"name":"main","commit":{"sha":"a".repeat(40)},"protected":false});
+    for (route, response, expr) in [
+        ("user", json!({"login":"main"}), ".login"),
+        ("users/main", json!({"login":"main"}), ".login"),
+        ("repos/octo/hello/branches", json!([branch]), ".[0].name"),
+        ("repos/octo/hello/branches/main", branch, ".name"),
+        (
+            "repos/octo/hello/commits/main",
+            json!({"sha":"a".repeat(40),"commit":{"message":"main"}}),
+            ".commit.message",
+        ),
+    ] {
+        let step = exchange(&format!("/{route}"), "GET", Value::Null, response);
+        let (status, stderr, stdout) =
+            filtered(&["api", route, "--jq", expr], vec![step], None).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(stdout, b"main\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_preserves_graphql_errors_and_warns_after_a_mutation_only_when_the_filter_failed() {
+    let body = json!({"query":"mutation { change }"});
+    let args = [
+        "api",
+        "graphql",
+        "--input",
+        "-",
+        "--jq",
+        ".data.change, ([] | .a)",
+    ];
+    let send = |response| {
+        filtered(
+            &args,
+            vec![exchange("/graphql", "POST", body.clone(), response)],
+            Some(body.to_string().into_bytes()),
+        )
+    };
+    let (status, stderr, stdout) = send(json!({"data":{"change":true}})).await;
+    assert_eq!(status, 3, "{stderr}");
+    assert_eq!(stdout, b"true\n");
+    assert_eq!(
+        stderr,
+        "GitHub answered and the request worked; only the --jq filter failed: cannot index [] with \"a\"\nThe mutation was sent before the filter ran; sending it again would do it twice.\n"
+    );
+    let envelope = json!({"data":null,"errors":[{"message":"denied"}]});
+    let (status, stderr, stdout) = send(envelope.clone()).await;
+    assert_eq!(status, 3);
+    assert_eq!(stderr, "GitHub GraphQL: denied\n");
+    assert_eq!(stdout, format!("{envelope}\n").as_bytes());
+    let (status, stderr, stdout) = filtered(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=mutation { change }",
+            "--jq",
+            "[",
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("failed to parse jq expression") && stderr.contains("unclosed"),
+        "{stderr}"
+    );
+    assert!(stdout.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_have_flags_replay_through_production_capabilities_with_exact_requests() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cassettes");
@@ -2012,6 +2174,22 @@ async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_en
             page(false),
         ),
     ];
+    let (status, stderr, stdout) = filtered(
+        &[
+            "api",
+            "graphql",
+            "-F",
+            "query=@-",
+            "--paginate",
+            "-q",
+            ".data.viewer.repositories.pageInfo.hasNextPage",
+        ],
+        steps.clone(),
+        Some(document.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, b"true\nfalse\n");
     let (status, stderr, stdout) = invoke_with_stdin(
         capability.as_str(),
         input,

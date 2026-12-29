@@ -49,6 +49,8 @@ fn reading_one_command_in_the_real_component_stays_under_twenty_million_fuel() {
     let mut over = vec![];
     for command in [
         "pr view 42 -R acme/widgets --json number",
+        "pr view 42 -R acme/widgets --json number --jq .number",
+        "api graphql -f query={viewer{login}} -q .data.viewer.login",
         "pr checks 42 -R acme/widgets",
         "search prs term -R acme/widgets",
         "--help",

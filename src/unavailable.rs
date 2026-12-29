@@ -261,7 +261,6 @@ fn below(path: &str, ancestor: &str) -> bool {
 
 fn exclusion_help<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
     let mut help = String::new();
-    let mut jq = false;
     for entry in entries {
         let path = entry.command;
         match entry.kind {
@@ -270,7 +269,6 @@ fn exclusion_help<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
             Kind::Flag | Kind::Unlisted => {
                 for &flag in &entry.flags {
                     let name = flag.name;
-                    jq |= name == "jq";
                     let short = flag
                         .short
                         .map_or(String::new(), |short| format!("/-{short}"));
@@ -286,9 +284,6 @@ fn exclusion_help<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
                 help.push_str(&format!("  gh {path} without {scope} ({})\n", entry.reason));
             }
         }
-    }
-    if jq {
-        help.push_str("Pipe the output to jq instead of --jq.\n");
     }
     if help.is_empty() {
         help

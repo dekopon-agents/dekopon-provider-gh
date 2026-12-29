@@ -17,6 +17,9 @@ crate-type = ["cdylib", "rlib"]
 base64 = "0.22.1"
 dekopon-provider-sdk = "=0.106.0"
 clap = { version = "=4.6.6", features = ["derive"] }
+jaq-core = { version = "=3.1.2", default-features = false, features = ["std"] }
+jaq-json = { version = "=2.0.3", default-features = false, features = ["std"] }
+jaq-std = { version = "=3.0.4", default-features = false, features = ["format", "log", "math", "regex", "std", "time"] }
 schemars = "=1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

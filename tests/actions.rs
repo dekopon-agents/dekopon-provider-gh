@@ -319,10 +319,10 @@ fn exchange(path: &str, method: &str, body: Value, response: Value) -> Value {
 
 const ROOT: &str = "/repos/octo/hello";
 fn run_body(attempt: u32) -> Value {
-    json!({"id":7,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"topic","event":"push","status":"completed","conclusion":"failure","name":"CI","path":".github/workflows/ci.yml","display_title":"test","workflow_id":9,"created_at":"2026-01-01T00:00:00Z","run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z","html_url":"https://github.com/octo/hello/actions/runs/7"})
+    json!({"id":7,"run_number":42,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"topic","event":"push","status":"completed","conclusion":"failure","name":"CI","path":".github/workflows/ci.yml","display_title":"test","workflow_id":9,"created_at":"2026-01-01T00:00:00Z","run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z","html_url":"https://github.com/octo/hello/actions/runs/7"})
 }
 fn job_body(attempt: u32, failed: bool) -> Value {
-    json!({"id":11,"run_id":7,"run_attempt":attempt,"head_sha":"a".repeat(40),"name":"build","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z","steps":[{"number":1,"name":"test","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z"}],"check_run_url":"https://api.github.com/repos/octo/hello/check-runs/13"})
+    json!({"id":11,"run_id":7,"html_url":"https://example.test/jobs/11","run_attempt":attempt,"head_sha":"a".repeat(40),"name":"build","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z","steps":[{"number":1,"name":"test","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z"}],"check_run_url":"https://api.github.com/repos/octo/hello/check-runs/13"})
 }
 fn get(path: &str, response: Value) -> Value {
     exchange(path, "GET", Value::Null, response)
@@ -363,6 +363,126 @@ fn view_steps(attempt: u32, selected: bool, failed: bool) -> Vec<Value> {
     }
     steps
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_sees_only_selected_run_fields_and_job_urls_also_print_without_a_filter() {
+    for (fields, expr, expected) in [
+        (
+            "jobs",
+            r#".jobs[] | select(.conclusion=="failure") | .url"#,
+            "https://example.test/jobs/11\n",
+        ),
+        ("name,number", ".", "{\"name\":\"CI\",\"number\":42}\n"),
+    ] {
+        let mut args = vec!["run", "view", "7", "-R", "octo/hello", "--json", fields];
+        let (id, input) = b4b_proposal(&args, false).await;
+        let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+        assert_eq!(status, 0, "{error}");
+        let row: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(row["databaseId"], 7);
+        if fields == "jobs" {
+            assert_eq!(row["jobs"][0]["url"], "https://example.test/jobs/11");
+            assert!(row.get("name").is_none() && row.get("number").is_none());
+        } else {
+            assert_eq!(row["name"], "CI");
+            assert_eq!(row["number"], 42);
+        }
+        args.extend(["--jq", expr]);
+        let (id, input) = b4b_proposal(&args, false).await;
+        let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+        assert_eq!(status, 0, "{error}");
+        assert_eq!(out, expected.as_bytes());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_receives_bare_lists_and_exact_run_ids_but_incomplete_rows_keep_their_envelope() {
+    let mut run = run_body(2);
+    run["id"] = json!(9_007_199_254_740_993_u64);
+    let list = |total| {
+        vec![
+            get(ROOT, json!({"id":42})),
+            workflows(),
+            get(
+                &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+                json!({"total_count":total,"workflow_runs":[run]}),
+            ),
+        ]
+    };
+    for (area, fields, expr, steps, expected) in [
+        (
+            "run",
+            "databaseId",
+            ".[0].databaseId",
+            list(1),
+            "9007199254740993\n",
+        ),
+        (
+            "run",
+            "name,number",
+            ".",
+            list(1),
+            "[{\"name\":\"CI\",\"number\":42}]\n",
+        ),
+        (
+            "workflow",
+            "name",
+            ".[0].name",
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!("{ROOT}/actions/workflows?page=1&per_page=100"),
+                    json!({"total_count":1,"workflows":[b4b_workflow("active")]}),
+                ),
+            ],
+            "CI\n",
+        ),
+        (
+            "cache",
+            "key",
+            ".[0].key",
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!(
+                        "{ROOT}/actions/caches?sort=last_accessed_at&direction=desc&page=1&per_page=100"
+                    ),
+                    json!({"total_count":1,"actions_caches":[b4b_cache(5)]}),
+                ),
+            ],
+            "build-linux\n",
+        ),
+    ] {
+        let (id, input) = b4b_proposal(
+            &[
+                area,
+                "list",
+                "-R",
+                "octo/hello",
+                "--json",
+                fields,
+                "--jq",
+                expr,
+            ],
+            false,
+        )
+        .await;
+        let (status, error, out) = invoke(&id, input, steps).await;
+        assert_eq!(status, 0, "{error}");
+        assert_eq!(out, expected.as_bytes());
+    }
+    let mut argv = vec!["run", "list", "-R", "octo/hello", "--json", "name,number"];
+    let (id, input) = b4b_proposal(&argv, false).await;
+    let original = invoke(&id, input, list(2)).await;
+    assert_eq!(original.0, 3);
+    let result: Value = serde_json::from_slice(&original.2).unwrap();
+    assert_eq!(result["runs"][0]["name"], "CI");
+    assert_eq!(result["runs"][0]["number"], 42);
+    assert_eq!(result["coverage"]["incomplete"], true);
+    argv.extend(["-q", "empty"]);
+    let (id, input) = b4b_proposal(&argv, false).await;
+    assert_eq!(invoke(&id, input, list(2)).await, original);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn selected_completed_job_reports_one_of_eight_in_text_and_json_for_both_attempt_modes() {
     for attempt in [1, 2] {
@@ -673,7 +793,7 @@ async fn every_bad_value_and_registry_refusal_makes_zero_http_calls() {
         vec!["run", "watch", "7"],
         vec!["run", "download", "7"],
         vec!["run", "list", "-R", "octo/hello", "--json", "bogus"],
-        vec!["run", "list", "-R", "octo/hello", "--jq", "."],
+        vec!["run", "view", "7", "-R", "octo/hello", "--log", "--jq", "."],
     ] {
         let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
         let outcome = registry()

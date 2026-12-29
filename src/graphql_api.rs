@@ -34,6 +34,8 @@ struct Input {
     paginate: bool,
     slurp: bool,
     silent: bool,
+    #[serde(rename = "_cliJq")]
+    jq: Option<String>,
 }
 
 fn usage(message: &str) -> ProviderError {
@@ -50,7 +52,8 @@ pub(crate) fn schema() -> Value {
             "_stdinQuery":{"type":"boolean","const":true},
             "paginate":{"type":"boolean"},
             "slurp":{"type":"boolean"},
-            "silent":{"type":"boolean"}
+            "silent":{"type":"boolean"},
+            "_cliJq":{"type":"string"}
         }),
         &[],
     );
@@ -249,6 +252,14 @@ pub(crate) fn execute(
     out: &mut dyn Write,
 ) -> Result<(), ProviderError> {
     let mut options: Input = serde_json::from_value(input).map_err(|_| invalid_input())?;
+    if options.jq.is_some() && (options.silent || options.slurp) {
+        return Err(usage("--jq cannot be used with --silent or --slurp"));
+    }
+    let filter = options
+        .jq
+        .as_deref()
+        .map(crate::jq::Filter::compile)
+        .transpose()?;
     let mut payload = options.payload()?;
     let mut seen = HashSet::new();
     let mut first = true;
@@ -281,7 +292,13 @@ pub(crate) fn execute(
             ),
             _ => None,
         };
-        if !options.silent {
+        if let Some(filter) = filter.as_ref().filter(|_| !errors) {
+            filter.apply(
+                &response.body,
+                crate::graphql::mentions_mutation(&payload.query),
+                out,
+            )?;
+        } else if !options.silent {
             if options.slurp {
                 out.write_all(if first { b"[" } else { b"," })
                     .map_err(|_| invalid_response())?;

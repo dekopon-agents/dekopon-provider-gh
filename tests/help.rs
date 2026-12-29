@@ -116,6 +116,7 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
         );
     }
     assert!(root.contains("no raw REST passthrough"));
+    assert!(root.contains("env and now are unavailable"));
     for route in [
         "user",
         "users/LOGIN",
@@ -413,8 +414,8 @@ fn non_help_usage_and_refusal_selection_remain_unchanged_in_the_real_component()
             "gh pr view --web: not available in this environment (needs a browser or local application)",
         ),
         (
-            vec!["pr", "view", "7", "-R", "octo/hello", "--jq", "--web"],
-            "gh pr view --jq: not available in this environment (by policy)",
+            vec!["pr", "view", "7", "-R", "octo/hello", "--jq", ".title"],
+            "cannot use `--jq` without specifying `--json`",
         ),
         (
             vec!["search", "prs", "term"],
@@ -509,6 +510,51 @@ fn flags_the_real_gh_has_and_this_grammar_does_not_declare_are_named_on_their_he
 }
 
 #[test]
+fn jq_help_covers_every_json_output_command_and_explains_bare_lists() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for command in [
+        "api",
+        "auth status",
+        "run list",
+        "run view",
+        "workflow list",
+        "cache list",
+        "pr list",
+        "pr view",
+        "pr checks",
+        "issue list",
+        "issue view",
+        "repo read-file",
+        "repo read-dir",
+        "repo view",
+        "repo list",
+        "search prs",
+        "search issues",
+        "search repos",
+        "search code",
+        "search commits",
+    ] {
+        let argv: Vec<_> = command.split_whitespace().chain(["--help"]).collect();
+        let help = page(&runtime, &registry, &argv);
+        assert!(
+            help.contains("-q, --jq <EXPR>")
+                && help.contains("Filter the JSON with a jq expression"),
+            "{help}"
+        );
+        assert!(!help.contains("Pipe the output to jq"));
+        if matches!(command, "run list" | "workflow list" | "cache list") {
+            assert!(
+                help.contains(
+                    "--jq filters the list of selected rows without the coverage envelope."
+                ),
+                "{help}"
+            );
+        }
+    }
+}
+
+#[test]
 fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
@@ -529,7 +575,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
                 "Reviews by a User are the human ones",
                 "reviewDecision is whether the branch's rules still require an approval",
                 "(not yet limited by operation or repository)",
-                "Pipe the output to jq instead of --jq.",
+                "Filter the JSON with a jq expression",
             ][..],
         ),
         (
@@ -538,7 +584,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
                 "--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.",
                 "With --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.",
                 "At most 100; 30 if omitted",
-                "Pipe the output to jq instead of --jq.",
+                "Filter the JSON with a jq expression",
             ],
         ),
         (
