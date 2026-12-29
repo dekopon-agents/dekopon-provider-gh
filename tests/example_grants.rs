@@ -38,15 +38,14 @@ fn each_proposal_capability_has_one_github_app_binding_and_a_valid_cedar_policy(
     PolicyEngine::new(include_str!("../examples/proposals/policies.cedar"), &world)
         .expect("valid Cedar");
 
-    for id in CAPABILITIES {
+    for (id, requests) in CAPABILITIES.into_iter().zip([1, 5, 1]) {
         let mut set = sets[id].clone();
         set["provider"] = json!("gh");
         set["effect"] = json!("external-write");
         set["risk"] = json!(dekopon_core::RiskLevel::High);
         assert!(set.get("credential").is_none());
+        assert!(set.get("defaultSecretUse").is_none());
         let set: ConstraintSet = serde_json::from_value(set).expect("valid broker constraints");
-        let default = set.default_secret_use.expect("explicit source");
-        assert_eq!(default.drn.as_str(), SOURCE);
         let mut bindings = map["secrets"]
             .as_array()
             .expect("secret sources")
@@ -80,6 +79,7 @@ fn each_proposal_capability_has_one_github_app_binding_and_a_valid_cedar_policy(
         );
         let http = set.constraints.http.expect("HTTP constraint");
         assert_eq!(json!(http.allowed_methods), binding["allowedMethods"]);
+        assert_eq!(http.max_requests, requests);
         assert_eq!(json!(http.max_requests), binding["maxInjections"]);
     }
 }
