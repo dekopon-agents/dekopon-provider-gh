@@ -2735,8 +2735,8 @@
       "_cliLimit": 30,
       "_cliOutput": ""
     },
-    "path": "/users/o/repos?type=owner&page=1&per_page=100",
-    "search": false
+    "status": 2,
+    "error": "gh repo list reads public repositories only"
   },
   {
     "name": "repo list --public",
@@ -2772,8 +2772,8 @@
       "_cliLimit": 30,
       "_cliOutput": ""
     },
-    "path": "/users/o/repos?type=owner&page=1&per_page=100",
-    "search": false
+    "status": 2,
+    "error": "gh repo list reads public repositories only"
   },
   {
     "name": "repo list --language",

@@ -217,7 +217,9 @@ dekopon-gatewayd --config gatewayd.yaml
 `capability.count: 0` is intentional. The startup probe asks what the gateway’s own direct identity
 may do; both Cedar statements require an attested sender and agent. The gateway reaches the eight
 capabilities only while vouching for an allowed Slack subject. `gh repo list OWNER` is a separate
-`gh.repo.list` read grant; this example does not grant it.
+`gh.repo.list` read grant outside this example. It lists public repositories only.
+Check stderr before quoting a list count. A filtered list can have more pages without
+knowing whether any more rows match.
 
 ## 6. Summarize and lint a pull request
 
@@ -367,6 +369,7 @@ against the entire selected attempt's job count. Ordinary run reads fetch no log
 and separate from broker state and provider paths. It retains API-only credential destinations; storage redirects
 are native and unauthenticated. Allow 30 seconds for the shared request budget.
 Search with `gh run view 7 -R octo/hello --log-failed | grep FAILED`, or use `--log` for all jobs.
+If no job failed, stderr gives the selected attempt's conclusion.
 Each plain log line starts with the job name and a tab. The command reads backwards in
 64 KiB windows and prints each job in file order. Check stderr for `--job` commands for
 unread jobs (exit 3) and `--log-cursor` commands for earlier lines (exit 0 if otherwise
@@ -374,7 +377,9 @@ successful). While other jobs still run, finished jobs are printed first, then s
 the running ones (exit 8). Retry by job ID if hints were omitted. Signed storage is covered by scripted signed-download component tests and has no cassette.
 
 Caller-chosen run-list limits, including the default 20, stop collection once that many
-eligible runs are available and appear as coverage notes with exit 0. The 21-GET grant is
+eligible runs are available. Check stderr for a limit notice and the number of disabled
+workflows whose runs were omitted. Use `--all` to include them. A cut list retains its
+coverage note and exits 0 when otherwise complete. The 21-GET grant is
 a worst-case ceiling; a one-page workflow catalog and sufficient first-page runs use three
 GETs. Count mismatches, unread annotation successors, and a page bound reached before the
 requested count remain incomplete (exit 3). Unknown start times, and an end before its start,

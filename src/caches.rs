@@ -135,7 +135,7 @@ pub(crate) fn run(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<(Value, Option<ProviderError>), ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     validate(id, input.clone())?;
     if id == crate::ids::CACHE_LIST {
         let i: ListInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
@@ -159,10 +159,15 @@ pub(crate) fn run(
             i.sort.wire(),
             i.order.wire()
         );
-        let (rows, coverage) =
-            actions::pages_with(&mut reads, &p, "actions_caches", 10, i.limit, true, |v| {
-                Ok(Some(row(v)?))
-            })?;
+        let (rows, coverage) = actions::pages_with(
+            &mut reads,
+            &p,
+            "actions_caches",
+            10,
+            i.limit,
+            Some(crate::Projection::KeepsEveryRow),
+            |v| Ok(Some(row(v)?)),
+        )?;
         let rows = if let Some(fields) = i.output.filter(|s| !s.is_empty()) {
             rows.iter()
                 .map(|r| crate::output::select(r, &fields, false))
@@ -170,10 +175,8 @@ pub(crate) fn run(
         } else {
             rows
         };
-        return Ok((
-            json!({"caches":rows,"coverage":coverage.json(),"requestsUsed":reads.used}),
-            coverage.page_error,
-        ));
+        let value = json!({"caches":rows,"coverage":coverage.json(),"requestsUsed":reads.used});
+        return Ok(coverage.report(value, &i.owner, &i.repo));
     }
     let i: DeleteInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     let mut reads = Reads {
@@ -187,7 +190,7 @@ pub(crate) fn run(
     writes::repository(&mut reads, &root)?;
     let p = path(&root, i.key.as_deref(), i.reference.as_deref());
     let (rows, coverage) =
-        actions::pages_with(&mut reads, &p, "actions_caches", 10, 1000, false, |v| {
+        actions::pages_with(&mut reads, &p, "actions_caches", 10, 1000, None, |v| {
             row(v)?;
             let selected = if let Some(id) = i.cache_id {
                 v["id"] == id.0
@@ -210,9 +213,8 @@ pub(crate) fn run(
     }
     if rows.is_empty() {
         if i.succeed_on_no_caches {
-            return Ok((
+            return Ok(crate::Report::from(
                 json!({"deletedIds":[],"outcome":"no-caches","requestsUsed":reads.used}),
-                None,
             ));
         }
         return Err(Outcome::NotFound.into());
@@ -264,9 +266,8 @@ pub(crate) fn run(
             deleted.push(actions::positive(cache, "id")?);
         }
     }
-    Ok((
+    Ok(crate::Report::from(
         json!({"deletedIds":deleted,"outcome":"deleted","requestsUsed":reads.used}),
-        None,
     ))
 }
 pub(crate) fn execute(
@@ -280,27 +281,33 @@ pub(crate) fn execute(
         .get("_cliOutput")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let (result, page_error) = run(id, input, base, send)?;
+    let report = run(id, input, base, send)?;
+    let result = &report.value;
+    let incomplete = result["coverage"]["incomplete"] == true;
     let text = if selection.as_deref() == Some("") {
-        result["caches"]
-            .as_array()
-            .ok_or_else(invalid_response)?
-            .iter()
-            .map(|r| {
-                format!(
-                    "{}\t{}\t{}\t{}\n",
-                    r["id"],
-                    r["key"].as_str().unwrap_or(""),
-                    r["ref"].as_str().unwrap_or(""),
-                    r["sizeInBytes"]
-                )
-            })
-            .collect()
+        Some(
+            result["caches"]
+                .as_array()
+                .ok_or_else(invalid_response)?
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}\t{}\t{}\t{}\n",
+                        r["id"],
+                        r["key"].as_str().unwrap_or(""),
+                        r["ref"].as_str().unwrap_or(""),
+                        r["sizeInBytes"]
+                    )
+                })
+                .collect::<String>(),
+        )
+    } else if selection.is_some() {
+        Some(serde_json::to_string(result).map_err(|_| invalid_response())? + "\n")
     } else {
-        serde_json::to_string(&result).map_err(|_| invalid_response())? + "\n"
+        None
     };
-    actions::write_output(out, &text, page_error)?;
-    if result["coverage"]["incomplete"] == true {
+    report.write(id, out, text.as_deref())?;
+    if incomplete {
         return Err(Outcome::Incomplete.into());
     }
     Ok(())

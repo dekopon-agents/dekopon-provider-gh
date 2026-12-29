@@ -515,7 +515,7 @@ async fn draft_closed_and_moved_approvals_refuse_after_only_the_graphql_query() 
 }
 
 #[test]
-fn every_search_and_list_flag_proposes_typed_fields_and_sends_one_exact_request() {
+fn each_search_and_list_flag_sends_one_exact_request_or_refuses_before_http() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let cases: Value =
         serde_json::from_str(include_str!("have-flags-matrix.json")).expect("flag cases");
@@ -529,6 +529,19 @@ fn every_search_and_list_flag_proposes_typed_fields_and_sends_one_exact_request(
         let outcome = runtime
             .block_on(async { registry().await.run_command("gh", &argv, false).await })
             .expect("command");
+        if case["status"] == 2 {
+            let CommandRunOutcome::Failed { error } = outcome else {
+                panic!("unexpected proposal for {argv:?}")
+            };
+            assert_eq!(error.code, "usage");
+            assert_eq!(error.message, case["error"]);
+            let (status, stderr, stdout) =
+                runtime.block_on(invoke("gh.repo.list", case["input"].clone(), vec![]));
+            assert_eq!(status, 2);
+            assert_eq!(stderr, format!("{}\n", error.message));
+            assert!(stdout.is_empty());
+            continue;
+        }
         let CommandRunOutcome::Proposed {
             capability, input, ..
         } = outcome
@@ -635,6 +648,10 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
                 "-",
             ],
             "gh issue comment: --delete-last and --body-file cannot be used together",
+        ),
+        (
+            vec!["repo", "list", "o", "--visibility", "private"],
+            "gh repo list reads public repositories only",
         ),
         (
             vec!["repo", "list", "o", "--source", "--fork"],
@@ -1877,7 +1894,7 @@ async fn filtered_lists_reject_out_of_contract_limits_before_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn filtered_lists_refuse_incomplete_searches_in_direct_and_cli_calls() {
+async fn filtered_lists_keep_incomplete_search_hits_in_direct_and_cli_calls() {
     for id in ["gh.issue.list", "gh.pull-request.list"] {
         for cli in [false, true] {
             let mut input = json!({"owner":"o","repo":"r","search":"bug"});
@@ -1889,23 +1906,37 @@ async fn filtered_lists_refuse_incomplete_searches_in_direct_and_cli_calls() {
             let path = format!(
                 "/search/issues?q=bug%20repo%3Ao%2Fr%20is%3A{kind}%20is%3Aopen&page=1&per_page={page_size}"
             );
-            let (status, stderr, stdout) = invoke(
-                id,
-                input,
-                vec![exchange(
-                    &path,
-                    "GET",
-                    Value::Null,
-                    json!({"incomplete_results":true,"total_count":0,"items":[]}),
-                )],
-            )
-            .await;
-            assert_eq!(status, 3);
-            assert_eq!(
-                stderr,
-                "search indexing is incomplete; results are not exhaustive\n"
-            );
-            assert!(stdout.is_empty());
+            for (incomplete, note) in [
+                (
+                    true,
+                    "GitHub's search stopped early; there may be more matches\n",
+                ),
+                (false, "GitHub counted 40 matches and sent 1\n"),
+            ] {
+                let body = json!({
+                    "incomplete_results": incomplete,
+                    "total_count": 40,
+                    "items": [list_item(7)]
+                });
+                let page = list_page(&path, body, false);
+                let (status, stderr, stdout) = invoke(id, input.clone(), vec![page]).await;
+                assert_eq!(status, 3);
+                assert_eq!(stderr, note);
+                let result: Value = serde_json::from_slice(&stdout).unwrap();
+                if cli {
+                    assert_eq!(result, json!([{"number":7}]));
+                } else {
+                    let key = if kind == "issue" {
+                        "issues"
+                    } else {
+                        "pullRequests"
+                    };
+                    assert_eq!(result[key][0]["number"], 7);
+                    assert_eq!(result["page"], 1);
+                    assert_eq!(result["hasMore"], false);
+                    assert_eq!(result["note"], stderr.trim_end());
+                }
+            }
         }
     }
 }
@@ -2819,6 +2850,371 @@ async fn direct_label_calls_refuse_direction_overrides_and_invalid_batches_befor
             assert_eq!(exit, 2);
             assert!(stderr.contains("supply 1–20 nonblank labels"), "{stderr}");
             assert!(stdout.is_empty());
+        }
+    }
+}
+
+fn list_item(number: usize) -> Value {
+    json!({"id":number,"number":number,"title":"Fix","state":"open",
+        "repository_url":"https://example.test/repos/o/r","user":{"login":"dev"},
+        "head":{"ref":"topic","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},
+        "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"})
+}
+
+fn list_page(path: &str, body: Value, next: bool) -> Value {
+    let mut step = exchange(path, "GET", Value::Null, body);
+    if next {
+        step["response"]["headers"]["link"] = json!("<next>; rel=\"next\"");
+    }
+    step
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_limits_change_only_the_notice_and_never_request_a_probe_page() {
+    for (count, note) in [
+        (30, "showing 30 of 412; -L goes to 100\n"),
+        (100, "showing 100 of 412\n"),
+    ] {
+        let mut args = vec!["search", "prs", "-R", "o/r", "--json", "number"];
+        if count == 100 {
+            args.extend(["-L", "100"]);
+        }
+        let items = (1..=count).map(list_item).collect::<Vec<_>>();
+        let rows = (1..=count)
+            .map(|number| json!({"number":number}))
+            .collect::<Vec<_>>();
+        let expected = serde_json::to_string(&rows).unwrap() + "\n";
+        for next in [false, true] {
+            let page = list_page(
+                &format!("/search/issues?q=repo%3Ao%2Fr%20is%3Apr&page=1&per_page={count}"),
+                json!({"total_count":if next {412} else {count},"incomplete_results":false,"items":items}),
+                next,
+            );
+            let (status, stderr, stdout) = filtered(&args, vec![page], None).await;
+            assert_eq!((status, stderr.as_str()), (0, if next { note } else { "" }));
+            assert_eq!(stdout, expected.as_bytes());
+            assert_eq!(serde_json::from_slice::<Vec<Value>>(&stdout).unwrap(), rows);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_and_hybrid_search_keep_their_single_page_when_github_reports_more_hits() {
+    for kind in ["semantic", "hybrid"] {
+        let page = list_page(
+            &format!(
+                "/search/issues?q=repo%3Ao%2Fr%20term%20is%3Aissue&search_type={kind}&page=1&per_page=30"
+            ),
+            json!({"total_count":40,"incomplete_results":false,"items":[list_item(7)]}),
+            true,
+        );
+        let (status, stderr, stdout) = filtered(
+            &[
+                "search",
+                "issues",
+                "term",
+                "-R",
+                "o/r",
+                "--search-type",
+                kind,
+                "--json",
+                "number",
+            ],
+            vec![page],
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (3, "GitHub counted 40 matches and sent 1\n")
+        );
+        assert_eq!(stdout, b"[{\"number\":7}]\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_another_unique_issue_proves_a_filtered_list_left_out_a_match() {
+    let mut pull = list_item(2);
+    pull["pull_request"] = json!({});
+    for (last, next, note) in [
+        (pull.clone(), false, ""),
+        (
+            pull,
+            true,
+            "showing the first 1; there may be more matches. -L goes to 100\n",
+        ),
+        (
+            list_item(3),
+            false,
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+    ] {
+        let page = list_page(
+            "/repos/o/r/issues?state=open&page=1&per_page=100",
+            json!([list_item(1), list_item(1), last]),
+            next,
+        );
+        let (status, stderr, stdout) = filtered(
+            &["issue", "list", "-R", "o/r", "-L", "1", "--json", "number"],
+            vec![page],
+            None,
+        )
+        .await;
+        assert_eq!((status, stderr.as_str()), (0, note));
+        assert_eq!(stdout, b"[{\"number\":1}]\n");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!([{"number":1}])
+        );
+    }
+    let page = list_page(
+        "/repos/o/r/issues?state=open&labels=bug&page=2&per_page=20",
+        json!([list_item(1)]),
+        true,
+    );
+    let (status, stderr, stdout) = invoke(
+        "gh.issue.list",
+        json!({"owner":"o","repo":"r","page":2,"label":["bug"]}),
+        vec![page],
+    )
+    .await;
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    let direct: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(direct["page"], 2);
+    assert_eq!(direct["hasMore"], true);
+    assert_eq!(direct["issues"][0]["number"], 1);
+    assert_eq!(
+        direct["note"],
+        "showing 1 on page 2; there may be more matches"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_identify_their_scope_and_discard_all_rows_on_a_second_page_refusal() {
+    let repo = json!({"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"default_branch":"main","private":false,"fork":false,"updated_at":"2026-01-02T00:00:00Z"});
+    for (id, path, item, field, output, note) in [
+        (
+            "gh.pull-request.list",
+            "/repos/o/r/pulls?state=open",
+            list_item(1),
+            "number",
+            "[{\"number\":1}]\n",
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+        (
+            "gh.issue.list",
+            "/repos/o/r/issues?state=open",
+            list_item(1),
+            "number",
+            "[{\"number\":1}]\n",
+            "showing the first 1; there may be more matches. -L goes to 100\n",
+        ),
+        (
+            "gh.repo.list",
+            "/users/o/repos?type=owner",
+            repo,
+            "name",
+            "[{\"name\":\"r\"}]\n",
+            "public repositories only\nshowing the first 1; there are more. -L goes to 100\n",
+        ),
+        (
+            "gh.search.prs",
+            "/search/issues?q=repo%3Ao%2Fr%20is%3Apr",
+            list_item(1),
+            "number",
+            "[{\"number\":1}]\n",
+            "showing 1 of 412; -L goes to 100\n",
+        ),
+    ] {
+        let mut input = json!({"owner":"o","_cliLimit":1,"_cliOutput":field});
+        if id != "gh.repo.list" {
+            input["repo"] = json!("r");
+        }
+        let search = id == "gh.search.prs";
+        let page = |n, limit, empty| {
+            let size = if id == "gh.issue.list" { 100 } else { limit };
+            let items = if empty { json!([]) } else { json!([item]) };
+            let body = if search {
+                json!({"total_count":if empty {0} else {412},"incomplete_results":false,"items":items})
+            } else {
+                items
+            };
+            list_page(&format!("{path}&page={n}&per_page={size}"), body, !empty)
+        };
+        if id == "gh.repo.list" {
+            let mut last = page(1, 30, false);
+            last["response"]["headers"] = json!({});
+            let (status, stderr, stdout) = invoke(id, json!({"owner":"o"}), vec![last]).await;
+            assert_eq!((status, stderr.as_str()), (0, ""));
+            let direct: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(direct["note"], "public repositories only");
+            assert_eq!(direct["repositories"][0]["name"], "r");
+        }
+        let (status, stderr, stdout) = invoke(id, input.clone(), vec![page(1, 1, false)]).await;
+        assert_eq!(
+            (status, stderr.as_str(), stdout.as_slice()),
+            (0, note, output.as_bytes()),
+            "{id}"
+        );
+        let (status, stderr, stdout) = invoke(id, input.clone(), vec![page(1, 1, true)]).await;
+        let empty = match id {
+            "gh.search.prs" => "no results among repositories this login can see\n",
+            "gh.repo.list" => "public repositories only\nno matches for o\n",
+            _ => "no matches in o/r\n",
+        };
+        assert_eq!(
+            (status, stderr.as_str(), stdout.as_slice()),
+            (0, empty, b"[]\n".as_slice()),
+            "{id}"
+        );
+        input["_cliLimit"] = json!(2);
+        let mut failure = page(2, 2, true);
+        failure["response"]["status"] = json!(502);
+        let (status, stderr, stdout) = invoke(id, input, vec![page(1, 2, false), failure]).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (
+                3,
+                "HTTP 502: GitHub failed, not your request; running it again may work\n"
+            ),
+            "{id}"
+        );
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_lists_keep_matches_and_point_to_a_scoped_search() {
+    for (id, path, hint) in [
+        (
+            "gh.issue.list",
+            "/repos/o/r/issues?state=open",
+            "issues -R o/r",
+        ),
+        (
+            "gh.pull-request.list",
+            "/repos/o/r/pulls?state=open",
+            "prs -R o/r",
+        ),
+        (
+            "gh.repo.list",
+            "/users/o/repos?type=owner",
+            "repos --owner o",
+        ),
+    ] {
+        let repo = id == "gh.repo.list";
+        let mut input = if repo {
+            json!({"owner":"o","language":"Rust","_cliOutput":"name"})
+        } else {
+            json!({"owner":"o","repo":"r","_cliOutput":"number"})
+        };
+        if id == "gh.pull-request.list" {
+            input["author"] = json!("dev");
+        }
+        let steps = (1..=10)
+            .map(|page| {
+                let items = if repo {
+                    json!([{
+                        "id": page, "name": "r", "full_name": "o/r", "owner": {"login":"o"},
+                        "language": if page == 1 { "Rust" } else { "Go" },
+                        "default_branch":"main", "private":false, "fork":false,
+                        "updated_at":"2026-01-02T00:00:00Z"
+                    }])
+                } else if id == "gh.issue.list" {
+                    json!(vec![list_item(1); 100])
+                } else {
+                    json!([list_item(1)])
+                };
+                list_page(&format!("{path}&page={page}&per_page=100"), items, true)
+            })
+            .collect();
+        let (status, stderr, stdout) = invoke(id, input, steps).await;
+        let count = if id == "gh.issue.list" { "1,000" } else { "10" };
+        let scope = if repo {
+            "public repositories only\n"
+        } else {
+            ""
+        };
+        assert_eq!(status, 3, "{stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "{scope}stopped after {count} items; there may be more matches. gh search {hint} filters on GitHub's side\n"
+            )
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            if repo {
+                json!([{"name":"r"}])
+            } else {
+                json!([{"number":1}])
+            }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_searches_count_received_hits_before_deduplication() {
+    let page = list_page(
+        "/search/issues?q=repo%3Ao%2Fr%20is%3Apr&page=1&per_page=30",
+        json!({"total_count":40,"incomplete_results":false,"items":[list_item(7),list_item(7)]}),
+        false,
+    );
+    let (status, stderr, stdout) = filtered(
+        &["search", "prs", "-R", "o/r", "--json", "number"],
+        vec![page],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (3, "GitHub counted 40 matches and sent 2\n")
+    );
+    assert_eq!(stdout, b"[{\"number\":7}]\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_files_and_cut_text_keep_their_payloads_free_of_notices() {
+    let body = json!({"sha":"a".repeat(40),"files":vec![json!({"filename":"demo.rs"});300]});
+    let path = "repos/o/r/commits/main";
+    let (status, stderr, stdout) = filtered(
+        &["api", path],
+        vec![list_page(&format!("/{path}"), body.clone(), true)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (0, "showing the first 300 files; there are more\n")
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), body);
+    let text = "a".repeat(196607) + "é";
+    for selected in [true, false] {
+        let mut args = vec!["repo", "read-file", "big", "-R", "o/r"];
+        if selected {
+            args.extend(["--json", "content"]);
+        }
+        let body = json!({"type":"file","path":"big","sha":"abc","encoding":"base64","content":base64::engine::general_purpose::STANDARD.encode(&text)});
+        let (status, stderr, stdout) = filtered(
+            &args,
+            vec![list_page("/repos/o/r/contents/big", body, false)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (
+                0,
+                "showing 196607 of 196609 bytes; a git clone has the whole file\n"
+            )
+        );
+        if selected {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&stdout).unwrap(),
+                json!({"content":"a".repeat(196607)})
+            );
+        } else {
+            assert_eq!(stdout, vec![b'a'; 196607]);
         }
     }
 }

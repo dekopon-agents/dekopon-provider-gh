@@ -165,25 +165,18 @@ macro_rules! capability {
                         input["_cli"] = Value::String(fields.clone());
                     }
                 }
-                let result = $handler(input, base, send $(, $operation, out)?)?;
+                let report: crate::Report = $handler(input, base, send $(, $operation, out)?)?.into();
+                let result = &report.value;
                 if $id == crate::ids::PR_STATUS {
-                    crate::output::require_checks(&result)?;
+                    crate::output::require_checks(result)?;
                 }
-                if let Some(Value::String(selection)) = selection {
-                    let rendered = crate::output::render($id, &render_input, &result, &selection)?;
-                    out.write_all(rendered.as_bytes()).map_err(|_| crate::invalid_response())?;
-                    if $id == crate::ids::PR_STATUS && selection.is_empty() {
-                        return crate::output::checks_verdict(&result);
-                    }
-                    return Ok(());
-                }
-                serde_json::to_writer(&mut *out, &result).map_err(|_| {
-                    ProviderError::new("invalid-response", "could not write output")
-                })?;
-                out.write_all(b"\n").map_err(|_| {
-                    ProviderError::new("invalid-response", "could not write output")
-                })?;
-                Ok(())
+                let rendered = selection.as_ref().and_then(Value::as_str)
+                    .map(|fields| crate::output::render($id, &render_input, result, fields)).transpose()?;
+                let verdict = if $id == crate::ids::PR_STATUS && selection.as_ref().and_then(Value::as_str) == Some("") {
+                    crate::output::checks_verdict(result)
+                } else { Ok(()) };
+                report.write($id, out, rendered.as_deref())?;
+                verdict
             }
         }
         impl Capability for $name {
@@ -473,7 +466,7 @@ capability!(
     RepoListInput,
     crate::ids::REPO_LIST,
     "repo.list",
-    "Lists repositories belonging to a named owner",
+    "Lists public repositories belonging to a named owner",
     crate::repos::list,
     EffectKind::ReadOnly,
     RiskLevel::Low

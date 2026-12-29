@@ -194,7 +194,7 @@ pub(crate) fn list(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let mut input = input;
     crate::qualifiers::remove_nulls("issue list", &mut input);
     if crate::qualifiers::has_values("issue list", &input) {
@@ -229,7 +229,12 @@ pub(crate) fn list(
                 cli_issue(&issue, &raw, fields).map(Some)
             },
         )?;
-        return Ok(json!({"issues": items}));
+        return Ok(items.repository(
+            crate::RepositoryList::Issues,
+            &input.owner,
+            &input.repo,
+            None,
+        ));
     }
     if input.cli_limit.is_some() {
         return Err(invalid_input());
@@ -272,11 +277,16 @@ pub(crate) fn list(
         })
         .collect::<Result<Vec<_>, ProviderError>>()?;
 
-    Ok(json!({
-        "issues": items,
-        "page": page,
-        "hasMore": has_more,
-    }))
+    Ok(crate::Pages {
+        rows: items,
+        more: crate::Projection::KeepsEveryRow.remaining(false, has_more, None),
+    }
+    .repository(
+        crate::RepositoryList::Issues,
+        &input.owner,
+        &input.repo,
+        Some((page, has_more)),
+    ))
 }
 
 pub(crate) fn comment(

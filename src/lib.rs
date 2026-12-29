@@ -24,6 +24,7 @@
 //! component bindings contain `unsafe` by construction. No hand-written code here is unsafe.
 
 use crate::error::ProviderError;
+use crate::report::{More, Pages, Report, RepositoryList};
 use dekopon_provider_sdk::CapabilityId;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{Header, HttpError, HttpErrorCode, Request, Response, method};
@@ -57,6 +58,7 @@ mod pr_view;
 mod proposals;
 mod pulls;
 mod qualifiers;
+mod report;
 mod repos;
 mod reviews;
 mod search;
@@ -278,28 +280,27 @@ where
 {
     let send: &mut dyn FnMut(Request) -> Result<Response, HttpError> = &mut send;
     let base = &GITHUB_API;
-    let complete = |(output, error): (Value, Option<ProviderError>)| error.map_or(Ok(output), Err);
     match capability.as_str() {
         id @ (ids::CACHE_DELETE | ids::CACHE_LIST) => {
-            caches::run(id, input, base, send).and_then(complete)
+            caches::run(id, input, base, send).and_then(Report::complete)
         }
         id @ (ids::WORKFLOW_DISABLE
         | ids::WORKFLOW_ENABLE
         | ids::WORKFLOW_RUN
         | ids::WORKFLOW_READ
-        | ids::WORKFLOW_LIST) => workflows::run(id, input, base, send).and_then(complete),
+        | ids::WORKFLOW_LIST) => workflows::run(id, input, base, send).and_then(Report::complete),
         ids::RUN_DELETE => action_writes::run(ids::RUN_DELETE, input, base, send),
         ids::RUN_RERUN => action_writes::run(ids::RUN_RERUN, input, base, send),
         ids::RUN_FORCE_CANCEL => action_writes::run(ids::RUN_FORCE_CANCEL, input, base, send),
         ids::RUN_CANCEL => action_writes::run(ids::RUN_CANCEL, input, base, send),
-        ids::RUN_LIST => actions::list(input, base, send),
+        ids::RUN_LIST => actions::list(input, base, send).and_then(Report::complete),
         ids::RUN_READ => actions::read(input, base, send),
-        ids::CONTENT_READ => content::read(input, base, send),
+        ids::CONTENT_READ => content::read(input, base, send).and_then(Report::complete),
         ids::BRANCH_CREATE => proposals::branch(input, base, send),
         ids::COMMIT_CREATE => proposals::commit(input, base, send),
         ids::PR_CREATE => proposals::pull(input, base, send),
         ids::CONTENT_WRITE => content_write::write(input, base, send),
-        ids::PR_LIST => pulls::list(input, base, send),
+        ids::PR_LIST => pulls::list(input, base, send).and_then(Report::complete),
         ids::PR_LINKED => pulls::read_linked(input, base, send),
         ids::PR_READ => pulls::read(input, base, send),
         ids::PR_DIFF => pulls::diff(input, base, send),
@@ -309,19 +310,21 @@ where
         ids::PR_REQUEST_CHANGES => reviews::request_changes(input, base, send),
         ids::PR_MERGE => reviews::merge(input, base, send),
         ids::REPO_READ => repos::repo(input, base, send),
-        ids::REPO_LIST => repos::list(input, base, send),
+        ids::REPO_LIST => repos::list(input, base, send).and_then(Report::complete),
         ids::SEARCH_PRS
         | ids::SEARCH_ISSUES
         | ids::SEARCH_REPOS
         | ids::SEARCH_CODE
-        | ids::SEARCH_COMMITS => search::run(capability.as_str(), input, base, send),
+        | ids::SEARCH_COMMITS => {
+            search::run(capability.as_str(), input, base, send).and_then(Report::complete)
+        }
         ids::BRANCH_READ => repos::branch(input, base, send),
-        ids::COMMIT_READ => repos::commit(input, base, send),
+        ids::COMMIT_READ => repos::commit(input, base, send).and_then(Report::complete),
         ids::USER_READ => repos::user(input, base, send),
         ids::USER_SELF_READ => repos::self_user(input, base, send),
         ids::AUTH_STATUS => auth::status(input, base, send),
         ids::ISSUE_READ => issues::read(input, base, send),
-        ids::ISSUE_LIST => issues::list(input, base, send),
+        ids::ISSUE_LIST => issues::list(input, base, send).and_then(Report::complete),
         ids::ISSUE_COMMENT_EDIT => issue_comments::edit(input, base, send),
         ids::ISSUE_COMMENT_DELETE => issue_comments::delete(input, base, send),
         ids::ISSUE_COMMENT_EDIT_OR_CREATE => issue_comments::edit_or_create(input, base, send),
@@ -1315,6 +1318,7 @@ impl Projection {
 
 #[derive(Clone, Copy)]
 struct Listing {
+    max_pages: usize,
     limit: usize,
     projection: Projection,
     accept: &'static str,
@@ -1329,8 +1333,37 @@ impl Listing {
     }
 }
 
-/// Collects complete REST pages under one capability; no row is returned until every needed
-/// request, projection and cursor has succeeded.
+struct Page {
+    items: Vec<Value>,
+    total: Option<u64>,
+    incomplete: bool,
+}
+
+impl Page {
+    fn plain(items: Vec<Value>) -> Self {
+        Self {
+            items,
+            total: None,
+            incomplete: false,
+        }
+    }
+
+    fn search(body: &[u8]) -> Result<Self, ProviderError> {
+        #[derive(serde::Deserialize)]
+        struct Search {
+            items: Vec<Value>,
+            total_count: u64,
+            incomplete_results: bool,
+        }
+        let page: Search = decode(body)?;
+        Ok(Self {
+            items: page.items,
+            total: Some(page.total_count),
+            incomplete: page.incomplete_results,
+        })
+    }
+}
+
 fn collect_pages(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
@@ -1338,7 +1371,7 @@ fn collect_pages(
     limit: usize,
     projection: Projection,
     project: impl FnMut(Value) -> Result<Option<Value>, ProviderError>,
-) -> Result<Vec<Value>, ProviderError> {
+) -> Result<Pages, ProviderError> {
     if !(1..=MAX_CLI_LIMIT).contains(&limit) {
         return Err(invalid_input());
     }
@@ -1347,11 +1380,12 @@ fn collect_pages(
         base,
         path,
         Listing {
+            max_pages: MAX_LIST_REQUESTS,
             limit,
             projection,
             accept: ACCEPT_JSON,
         },
-        decode::<Vec<Value>>,
+        |body| decode(body).map(Page::plain),
         list_key,
         project,
     )
@@ -1362,10 +1396,10 @@ fn collect_pages_with(
     base: &Base,
     path: &str,
     listing: Listing,
-    mut extract: impl FnMut(&[u8]) -> Result<Vec<Value>, ProviderError>,
+    mut extract: impl FnMut(&[u8]) -> Result<Page, ProviderError>,
     mut identity: impl FnMut(&Value) -> Option<String>,
     mut project: impl FnMut(Value) -> Result<Option<Value>, ProviderError>,
-) -> Result<Vec<Value>, ProviderError> {
+) -> Result<Pages, ProviderError> {
     let limit = listing.limit;
     if !(1..=MAX_CLI_LIMIT * MAX_LIST_REQUESTS).contains(&limit) {
         return Err(invalid_input());
@@ -1373,32 +1407,48 @@ fn collect_pages_with(
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let per_page = listing.per_page();
-    for page in 1..=MAX_LIST_REQUESTS {
+    let mut received = 0;
+    for page in 1..=listing.max_pages {
         let uri = url(base, &format!("{path}&page={page}&per_page={per_page}"))?;
         let response = send_get(send, uri, listing.accept)?;
-        let items = extract(&response.body)?;
+        let Page {
+            items,
+            total,
+            incomplete,
+        } = extract(&response.body)?;
         if items.len() > per_page {
             return Err(invalid_response());
         }
+        received += items.len();
+        let mut extra = false;
         for item in items {
             let key = identity(&item).ok_or_else(invalid_response)?;
             if seen.insert(key)
                 && let Some(row) = project(item)?
             {
-                rows.push(row);
                 if rows.len() == limit {
-                    return Ok(rows);
+                    extra = true;
+                    break;
                 }
+                rows.push(row);
             }
         }
-        if !has_next_link(&response) {
-            return Ok(rows);
-        }
+        let next = has_next_link(&response);
+        let more = if incomplete {
+            More::Early
+        } else if rows.len() == limit {
+            listing.projection.remaining(extra, next, total)
+        } else if next && listing.max_pages > 1 {
+            continue;
+        } else {
+            More::exhausted(total, received)
+        };
+        return Ok(Pages { rows, more });
     }
-    Err(ProviderError::new(
-        "request-ceiling",
-        "list exceeded ten requests",
-    ))
+    Ok(Pages {
+        rows,
+        more: More::Bound(received),
+    })
 }
 
 fn list_key(item: &Value) -> Option<String> {
@@ -1714,7 +1764,7 @@ mod tests {
     };
 
     #[test]
-    fn native_lists_stage_sparse_matches_and_refuse_bad_cursors_and_ceilings() {
+    fn native_lists_keep_sparse_matches_and_count_items_at_the_page_bound() {
         use super::testutil::{json_response, response_with_headers};
         let prefix = "https://api.github.com/repos/octo/hello/pulls?state=open";
         let pull = |number: u64, login: &str| {
@@ -1741,10 +1791,13 @@ mod tests {
             input.clone(),
             scripted(vec![
                 step(
-                    |_| {},
+                    move |req| assert_eq!(req.uri, format!("{prefix}&page=1&per_page=100")),
                     response_with_headers(200, &[("link", &next)], &json!([pull(2, "dev")])),
                 ),
-                step(|_| {}, json_response(502, &json!({}))),
+                step(
+                    move |req| assert_eq!(req.uri, format!("{prefix}&page=2&per_page=100")),
+                    json_response(502, &json!({})),
+                ),
             ]),
         )
         .expect_err("no partial array after upstream failure");
@@ -1759,9 +1812,15 @@ mod tests {
                 response_with_headers(200, &[("link", &next)], &json!([pull(page, "other")])),
             ));
         }
-        let error = invoke_with(&capability("gh.pull-request.list"), input, scripted(steps))
-            .expect_err("ceiling fails without rows");
+        let report =
+            super::pulls::list(input, &GITHUB_API, &mut scripted(steps)).expect("collected rows");
+        assert_eq!(report.value["pullRequests"], json!([]));
+        let error = report.failure.expect("list stopped");
         assert_eq!(error.code(), "request-ceiling");
+        assert_eq!(
+            error.message(),
+            "stopped after 10 items; there may be more matches. gh search prs -R octo/hello filters on GitHub's side"
+        );
     }
 
     #[test]
@@ -2050,13 +2109,36 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let output = invoke_with(&capability("gh.pull-request.list"),
-            json!({"owner":"octo","repo":"hello","_cli":"number","_cliLimit":100}),
-            scripted(vec![step(|request| assert_eq!(request.uri,
-                "https://api.github.com/repos/octo/hello/pulls?state=open&page=1&per_page=100"),
-                super::testutil::response_with_headers(200, &[("link", "<bad>; rel=\"next\"")], &json!(rows)))]))
+        let mut stdout = Vec::new();
+        let input = serde_json::from_value(
+            json!({"owner":"octo","repo":"hello","_cliOutput":"number","_cliLimit":100}),
+        )
+        .unwrap();
+        super::report::STDERR.with_borrow_mut(String::clear);
+        let page = super::testutil::response_with_headers(
+            200,
+            &[("link", "<bad>; rel=\"next\"")],
+            &json!(rows),
+        );
+        let settings =
+            serde_json::from_value(json!({"baseUrl":"https://example.test/gh"})).unwrap();
+        let mut send = scripted(vec![step(
+            |request| {
+                assert_eq!(
+                    request.uri,
+                    "https://example.test/gh/repos/octo/hello/pulls?state=open&page=1&per_page=100"
+                )
+            },
+            page,
+        )]);
+        crate::typed::PrList::run_with(input, &settings, &mut send, &mut stdout)
             .expect("limit stops before another request");
-        assert_eq!(output["pullRequests"].as_array().expect("rows").len(), 100);
+        assert_eq!(
+            serde_json::from_slice::<Vec<Value>>(&stdout).unwrap().len(),
+            100
+        );
+        super::report::STDERR
+            .with_borrow(|note| assert_eq!(note, "showing the first 100; there are more\n"));
     }
 
     #[test]

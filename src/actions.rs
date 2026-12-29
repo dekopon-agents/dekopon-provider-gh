@@ -292,13 +292,28 @@ pub(crate) struct Coverage {
     total: Option<u64>,
     reasons: Vec<&'static str>,
     notes: Vec<&'static str>,
-    pub(crate) page_error: Option<ProviderError>,
+    page_error: Option<ProviderError>,
+    more: crate::More,
 }
 impl Coverage {
     fn mark(&mut self, reason: &'static str) {
         if !self.reasons.contains(&reason) {
             self.reasons.push(reason);
         }
+    }
+    pub(crate) fn report(self, value: Value, owner: &str, repo: &str) -> crate::Report {
+        let mut report = crate::Report::from(value);
+        if self.reasons.is_empty() {
+            self.more.describe(
+                self.returned,
+                1,
+                &format!("no matches in {owner}/{repo}"),
+                "",
+                &mut report,
+            );
+        }
+        report.failure = self.page_error;
+        report
     }
     pub(crate) fn json(&self) -> Value {
         let page_error = self
@@ -315,7 +330,7 @@ pub(crate) fn pages(
     bound: usize,
     limit: usize,
 ) -> Result<(Vec<Value>, Coverage), ProviderError> {
-    pages_with(reads, path, field, bound, limit, false, |value| {
+    pages_with(reads, path, field, bound, limit, None, |value| {
         Ok(Some(value.clone()))
     })
 }
@@ -325,7 +340,7 @@ pub(crate) fn pages_with(
     field: &str,
     bound: usize,
     limit: usize,
-    limit_note: bool,
+    listing: Option<crate::Projection>,
     mut project: impl FnMut(&Value) -> Result<Option<Value>, ProviderError>,
 ) -> Result<(Vec<Value>, Coverage), ProviderError> {
     let mut result = Vec::new();
@@ -337,7 +352,7 @@ pub(crate) fn pages_with(
             if path.ends_with('?') { "" } else { "&" }
         )) {
             Ok(response) => response,
-            Err(error) if limit_note && coverage.total.is_some() => {
+            Err(error) if listing.is_some() && coverage.total.is_some() => {
                 coverage.mark("page-failed");
                 coverage.page_error = Some(error);
                 break;
@@ -357,32 +372,34 @@ pub(crate) fn pages_with(
         {
             coverage.mark("count-changed");
         }
+        let mut extra = false;
         for item in items {
             let id = positive(item, "id")?;
             if !seen.insert(id) {
                 coverage.mark("duplicate-id");
                 continue;
             }
-            if result.len() < limit {
-                if let Some(row) = project(item)? {
+            if let Some(row) = project(item)? {
+                if result.len() < limit {
                     result.push(row);
+                } else {
+                    extra = true;
                 }
-            } else if !limit_note {
-                coverage.mark("limit");
             }
         }
         let next = crate::has_next_link(&response);
-        if limit_note
+        if listing.is_some()
             && ((!next && total != seen.len() as u64) || (next && total <= seen.len() as u64))
         {
             coverage.mark("count-mismatch");
         }
         if result.len() >= limit {
-            if limit_note {
-                if next || total > result.len() as u64 || seen.len() > result.len() {
+            if let Some(projection) = listing {
+                coverage.more = projection.remaining(extra, next, Some(total));
+                if next || extra || total > seen.len() as u64 {
                     coverage.notes.push("limit");
                 }
-            } else if next || total > result.len() as u64 {
+            } else if next || extra || total > result.len() as u64 {
                 coverage.mark("limit");
             }
             break;
@@ -417,16 +434,7 @@ pub(crate) fn list(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
-    let (output, error) = list_with_coverage(input, base, send)?;
-    error.map_or(Ok(output), Err)
-}
-
-fn list_with_coverage(
-    input: Value,
-    base: &Base,
-    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<(Value, Option<ProviderError>), ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input: ListInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     input.validate()?;
     let mut reads = Reads {
@@ -470,9 +478,8 @@ fn list_with_coverage(
     let target = match (&input.workflow, selected) {
         (Some(_), Some(id)) => format!("{root}/actions/workflows/{id}/runs?"),
         (Some(_), None) if !workflow_coverage.reasons.is_empty() => {
-            return Ok((
+            return Ok(crate::Report::from(
                 json!({"runs":[],"coverage":{"returnedCount":0,"total_count":null,"incomplete":true,"reasons":["workflow-unresolved"]},"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used}),
-                None,
             ));
         }
         (Some(_), None) => return Err(ActionError::NotFoundOrNotAccessible.into()),
@@ -495,22 +502,29 @@ fn list_with_coverage(
             ));
         }
     }
+    let mut disabled = HashSet::new();
+    let filter = !input.all && input.workflow.is_none();
     let (output, mut coverage) = pages_with(
         &mut reads,
         &path,
         "workflow_runs",
         ListInput::MAX_RUN_PAGES,
         input.limit,
-        true,
+        Some(crate::Projection::drops_rows_when(filter)),
         |run| {
             let mut row = run_row(run, None, None)?;
             selected_fields(&mut row, run, input.output.as_deref())?;
             let workflow = positive(run, "workflow_id")?;
-            let eligible = if input.all || input.workflow.is_some() {
+            let eligible = if !filter {
                 true
             } else {
                 match states.get(&workflow) {
-                    Some(state) => *state == "active",
+                    Some(state) => {
+                        if state.starts_with("disabled_") {
+                            disabled.insert(workflow);
+                        }
+                        *state == "active"
+                    }
                     None => {
                         coverage_reasons.push("workflow-unresolved");
                         false
@@ -524,10 +538,16 @@ fn list_with_coverage(
     for reason in coverage_reasons {
         coverage.mark(reason);
     }
-    Ok((
-        json!({"runs":output,"coverage":coverage.json(),"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used}),
-        coverage.page_error,
-    ))
+    let value = json!({"runs":output,"coverage":coverage.json(),"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used});
+    let mut report = coverage.report(value, &input.owner, &input.repo);
+    let count = disabled.len();
+    if count > 0 {
+        let noun = if count == 1 { "workflow" } else { "workflows" };
+        report.add(&format!(
+            "runs of {count} disabled {noun} left out; use --all"
+        ));
+    }
+    Ok(report)
 }
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, ProviderError> {
@@ -941,7 +961,7 @@ pub(crate) fn log_metadata(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| LogMetadataError::InvalidResponse)?;
     Ok(
-        json!({"runId":input.run_id.0,"attempt":attempt,"headSha":run["headSha"],"jobs":jobs,"coverage":coverage.json(),"metadataRequests":reads.used}),
+        json!({"runId":input.run_id.0,"attempt":attempt,"headSha":run["headSha"],"conclusion":run["conclusion"],"jobs":jobs,"coverage":coverage.json(),"metadataRequests":reads.used}),
     )
 }
 
@@ -1028,16 +1048,6 @@ fn annotations(
     Ok((result, coverage))
 }
 
-pub(crate) fn write_output(
-    out: &mut dyn Write,
-    text: &str,
-    page_error: Option<ProviderError>,
-) -> Result<(), ProviderError> {
-    out.write_all(text.as_bytes())
-        .map_err(|_| invalid_response())?;
-    page_error.map_or(Ok(()), Err)
-}
-
 pub(crate) fn execute(
     id: &str,
     input: Value,
@@ -1051,31 +1061,30 @@ pub(crate) fn execute(
         .map(str::to_owned);
     let verbose = input["verbose"] == true;
     let exit = input["exitStatus"] == true;
-    let (value, page_error) = if id == crate::ids::RUN_LIST {
-        list_with_coverage(input, base, send)?
+    let report = if id == crate::ids::RUN_LIST {
+        list(input, base, send)?
     } else {
-        (read(input, base, send)?, None)
+        read(input, base, send)?.into()
     };
+    let value = &report.value;
     let rendered = match selection.as_deref() {
-        Some("") => render(&value, id == crate::ids::RUN_LIST, verbose)?,
-        Some(fields) => {
-            serde_json::to_string(&selected(&value, fields, id == crate::ids::RUN_LIST)?)
+        Some("") => Some(render(value, id == crate::ids::RUN_LIST, verbose)?),
+        Some(fields) => Some(
+            serde_json::to_string(&selected(value, fields, id == crate::ids::RUN_LIST)?)
                 .map_err(|_| invalid_response())?
-                + "\n"
-        }
-        None => serde_json::to_string(&value).map_err(|_| invalid_response())? + "\n",
+                + "\n",
+        ),
+        None => None,
     };
-    write_output(out, &rendered, page_error)?;
-    let reasons = value["coverage"]["reasons"]
-        .as_array()
-        .ok_or_else(invalid_response)?;
-    if !reasons.is_empty() {
+    let incomplete = value["coverage"]["incomplete"] == true;
+    let failed = exit
+        && value["status"] == "completed"
+        && ![json!("success"), json!("neutral"), json!("skipped")].contains(&value["conclusion"]);
+    report.write(id, out, rendered.as_deref())?;
+    if incomplete {
         return Err(ActionError::Incomplete.into());
     }
-    if exit
-        && value["status"] == "completed"
-        && ![json!("success"), json!("neutral"), json!("skipped")].contains(&value["conclusion"])
-    {
+    if failed {
         return Err(ActionError::RunFailed.into());
     }
     Ok(())

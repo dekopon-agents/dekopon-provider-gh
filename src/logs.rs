@@ -593,9 +593,22 @@ pub(crate) fn execute(
     let error = printed.err().or(result.err());
     let limit = STDERR_LIMIT.saturating_sub(error.as_ref().map_or(0, |e| e.message().len() + 1));
     let hints = hints(&input, attempt, sha, &jobs, limit)?;
-    if !hints.is_empty() {
-        #[cfg(target_arch = "wasm32")]
-        dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(&hints);
+    crate::report::stderr(&hints);
+    if error.is_none() && input.mode == Mode::Failed && jobs.is_empty() {
+        let note = if let Some(job) = input.job {
+            let conclusion = metadata["jobs"][0]["conclusion"]
+                .as_str()
+                .ok_or_else(crate::invalid_response)?;
+            format!("job {job} did not fail (conclusion: {conclusion})")
+        } else if let Some(conclusion) = metadata["conclusion"].as_str() {
+            format!(
+                "no failed jobs in run {} (conclusion: {conclusion})",
+                input.run_id
+            )
+        } else {
+            format!("no failed jobs yet in run {}", input.run_id)
+        };
+        crate::report::stderr(&format!("{note}\n"));
     }
     error.map_or(Ok(()), Err)
 }

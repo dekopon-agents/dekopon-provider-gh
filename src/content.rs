@@ -92,7 +92,7 @@ pub(crate) fn read(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input = serde_json::from_value::<Input>(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
@@ -130,9 +130,11 @@ pub(crate) fn read(
         .map_err(|_| invalid(&endpoint, Fault::NotJson))?;
     if let Value::Array(entries) = value {
         return project_directory(&input.path, &entries, input.cli)
+            .map(crate::Report::from)
             .map_err(|fault| invalid(&endpoint, fault));
     }
-    let mut projected = project_content(&input.path, &value, input.cli, &endpoint)?;
+    let mut report = project_content(&input.path, &value, input.cli, &endpoint)?;
+    let projected = &mut report.value;
     if input.cli && projected["type"] == "file" {
         let name = input.path.rsplit('/').next().unwrap_or_default();
         projected["name"] = json!(name);
@@ -142,7 +144,7 @@ pub(crate) fn read(
         projected["gitUrl"] = value["git_url"].clone();
         projected["downloadUrl"] = value["download_url"].clone();
     }
-    Ok(projected)
+    Ok(report)
 }
 
 fn lookup(
@@ -280,7 +282,7 @@ fn project_content(
     value: &Value,
     cli: bool,
     endpoint: &str,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let bad = |fault| invalid(endpoint, fault);
     let kind = text(value, "", "type").map_err(bad)?;
     let path = text(value, "", "path").map_err(bad)?;
@@ -307,7 +309,8 @@ fn project_content(
                 "type": kind,
                 "path": path,
                 "target": target,
-            }))
+            })
+            .into())
         }
         _ => Err(bad(Fault::Rejected(
             "type".to_owned(),
@@ -333,7 +336,7 @@ fn project_file(
     size: Option<u64>,
     cli: bool,
     endpoint: &str,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let bad = |fault| invalid(endpoint, fault);
     match optional_text(value, "", "encoding").map_err(bad)? {
         Some("base64") => {}
@@ -362,7 +365,7 @@ fn project_file(
         ))
     })?;
 
-    let (encoding, mut text, kept) = match core::str::from_utf8(&bytes) {
+    let (encoding, text, kept) = match core::str::from_utf8(&bytes) {
         Ok(text) => {
             let (bounded, _) = truncate_text(text, MAX_CONTENT_OUT_BYTES);
             let kept = bounded.len();
@@ -383,11 +386,7 @@ fn project_file(
         }
     };
     let truncated = kept < bytes.len();
-    if cli && encoding == "utf-8" && truncated {
-        text.push_str(&crate::truncation_marker(kept, bytes.len()));
-    }
-
-    Ok(json!({
+    let mut report = crate::Report::from(json!({
         "type": "file",
         "path": path,
         "sha": sha,
@@ -395,7 +394,14 @@ fn project_file(
         "encoding": encoding,
         "content": text,
         "contentTruncated": truncated,
-    }))
+    }));
+    if truncated {
+        report.add(&format!(
+            "showing {kept} of {} bytes; a git clone has the whole file",
+            bytes.len()
+        ));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -489,14 +495,22 @@ mod tests {
     }
 
     #[test]
-    fn oversize_text_truncates_on_the_exact_boundary() {
+    fn native_oversize_text_reports_the_exact_byte_boundary() {
         let text = "a".repeat(crate::MAX_CONTENT_OUT_BYTES + 1);
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &text);
         let output = invoke_with(
             &capability("gh.content.read"),
             json!({"owner": "octo", "repo": "hello", "path": "big.txt"}),
             scripted(vec![step(
-                |_| {},
+                |req| {
+                    assert_eq!(
+                        req.uri,
+                        format!(
+                            "{}/repos/octo/hello/contents/big.txt",
+                            crate::GITHUB_API.as_str()
+                        )
+                    )
+                },
                 json_response(
                     200,
                     &json!({
@@ -513,6 +527,10 @@ mod tests {
         .expect("oversize read succeeds");
 
         assert_eq!(output["contentTruncated"], true);
+        assert_eq!(
+            output["note"],
+            "showing 196608 of 196609 bytes; a git clone has the whole file"
+        );
         assert_eq!(
             output["content"].as_str().expect("string").len(),
             crate::MAX_CONTENT_OUT_BYTES
@@ -586,13 +604,10 @@ mod tests {
         assert_eq!(text_cli["encoding"], "utf-8");
         assert_eq!(text_cli["contentTruncated"], true);
         let rendered = text_cli["content"].as_str().expect("UTF-8 string");
+        assert_eq!(rendered, "é".repeat(bound / 2));
         assert_eq!(
-            rendered,
-            format!(
-                "{}\n[dekopon: truncated to {bound} bytes of {}]",
-                "é".repeat(bound / 2),
-                text.len()
-            )
+            text_cli["note"],
+            "showing 196608 of 196610 bytes; a git clone has the whole file"
         );
         let selection_input = json!({"_cliKind":"read-file"});
         let plain = crate::output::render("gh.content.read", &selection_input, &text_cli, "")
