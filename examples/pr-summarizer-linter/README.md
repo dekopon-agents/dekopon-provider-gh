@@ -235,6 +235,10 @@ If the log changed, start over without `--log-cursor`. If the download link expi
 authorization, repeat the command to get a new link. Both cases exit 75.
 Signed storage is covered by scripted signed-download component tests and has no cassette.
 
+To compare runs on main, use `gh run list -R octo/hello --branch main --workflow .github/workflows/ci.yml`.
+The same workflow id, filename or path works with `gh workflow view`, `run`, `enable` and `disable`
+when granted.
+
 Caller-chosen run-list limits, including the default 20, stop collection once that many
 eligible runs are available. Check stderr for a limit notice and the number of disabled
 workflows whose runs were omitted. Use `--all` to include them. A cut list retains its

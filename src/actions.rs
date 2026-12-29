@@ -84,28 +84,64 @@ impl std::fmt::Display for JobId {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum Workflow {
     Id(u64),
-    File(String),
+    File(#[serde(deserialize_with = "Workflow::deserialize_file")] String),
 }
 impl Workflow {
-    pub(crate) fn validate(&self) -> Result<(), ProviderError> {
-        match self {
-            Self::Id(id) if *id > 0 => Ok(()),
-            Self::File(file)
-                if file.len() <= 255
-                    && (file.ends_with(".yml") || file.ends_with(".yaml"))
-                    && file
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    && !file.starts_with('.') =>
-            {
-                Ok(())
-            }
-            _ => Err(invalid_input()),
+    pub(crate) const DIRECTORY: &str = ".github/workflows/";
+    const MAX_FILENAME: usize = 255;
+    const FORMS: &str = "a positive workflow id or file (ci.yml or .github/workflows/ci.yml)";
+
+    fn deserialize_file<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<String, D::Error> {
+        Ok(Self::filename(&String::deserialize(deserializer)?).to_owned())
+    }
+
+    fn filename(value: &str) -> &str {
+        value.strip_prefix(Self::DIRECTORY).unwrap_or(value)
+    }
+
+    pub(crate) fn cli(value: &str, argument: &str) -> Result<Value, ProviderError> {
+        let workflow = match value.parse::<u64>() {
+            Ok(id) => Self::Id(id),
+            Err(_) => Self::File(Self::filename(value).to_owned()),
+        };
+        workflow.validate(argument)?;
+        Ok(json!(workflow))
+    }
+
+    pub(crate) fn schema() -> Value {
+        json!({"anyOf": [
+            {"type": "integer", "minimum": 1},
+            {"type": "string", "maxLength": Self::DIRECTORY.len() + Self::MAX_FILENAME}
+        ]})
+    }
+
+    pub(crate) fn valid_file(file: &str) -> bool {
+        file.len() <= Self::MAX_FILENAME
+            && (file.ends_with(".yml") || file.ends_with(".yaml"))
+            && file
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !file.starts_with('.')
+    }
+
+    pub(crate) fn validate(&self, argument: &str) -> Result<(), ProviderError> {
+        let valid = match self {
+            Self::Id(id) => *id > 0,
+            Self::File(file) => Self::valid_file(file),
+        };
+        if !valid {
+            return Err(ProviderError::new(
+                "invalid-input",
+                format!("{argument} takes {}", Self::FORMS),
+            ));
         }
+        Ok(())
     }
     fn matches(&self, row: &Value) -> bool {
         match self {
@@ -149,7 +185,7 @@ impl ListInput {
             return Err(invalid_input());
         }
         if let Some(w) = &self.workflow {
-            w.validate()?;
+            w.validate("--workflow")?;
         }
         if let Some(b) = &self.branch {
             crate::validate_ref(b)?;
@@ -1263,8 +1299,7 @@ pub(crate) fn schema(read: bool) -> Value {
         }
     } else {
         properties["limit"] = json!({"type":"integer","minimum":1,"maximum":100});
-        properties["workflow"] =
-            json!({"anyOf":[{"type":"integer","minimum":1},{"type":"string","maxLength":255}]});
+        properties["workflow"] = Workflow::schema();
         for flag in ["branch", "user", "event", "created", "commit"] {
             properties[flag] = json!({"type":"string"});
         }
@@ -1296,9 +1331,18 @@ pub(crate) fn list_args(command: Command) -> Command {
                 .help("At most 100; 20 if omitted"),
         )
         .arg(boolean("all", Some('a')))
-        .after_help(crate::commands::LIST_JQ_HELP);
+        .arg(
+            Arg::new("workflow")
+                .long("workflow")
+                .short('w')
+                .help(format!("Select {}", Workflow::FORMS)),
+        )
+        .after_help(format!(
+            "Try gh run list -R octo/hello -w .github/workflows/ci.yml (up to {} GETs).\n{}",
+            ListInput::MAX_REQUESTS,
+            crate::commands::LIST_JQ_HELP
+        ));
     for (name, short) in [
-        ("workflow", Some('w')),
         ("branch", Some('b')),
         ("user", Some('u')),
         ("event", Some('e')),
@@ -1364,10 +1408,7 @@ pub(crate) fn dispatch(
             }
         }
         if let Some(s) = matches.get_one::<String>("workflow") {
-            input.insert(
-                "workflow".into(),
-                s.parse::<u64>().map_or_else(|_| json!(s), |n| json!(n)),
-            );
+            input.insert("workflow".into(), Workflow::cli(s, "--workflow")?);
         }
         if matches.get_flag("all") {
             input.insert("all".into(), json!(true));

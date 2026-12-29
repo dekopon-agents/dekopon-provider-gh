@@ -3018,6 +3018,174 @@ async fn b4b_proposal(argv: &[&str], stdin: bool) -> (String, Value) {
         other => panic!("expected proposal: {argv:?}: {other:?}"),
     }
 }
+
+const WORKFLOW_COMMANDS: &[(&[&str], &str)] = &[
+    (&["run", "list", "--workflow"], "gh.run.list"),
+    (&["workflow", "view"], "gh.workflow.read"),
+    (&["workflow", "run"], "gh.workflow.run"),
+    (&["workflow", "enable"], "gh.workflow.enable"),
+    (&["workflow", "disable"], "gh.workflow.disable"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_paths_and_filenames_produce_identical_proposals_requests_and_output() {
+    let path = ".github/workflows/ci.yml";
+    let runs = json!({"total_count":1,"workflow_runs":[run_body(2)]});
+    for &(command, id) in WORKFLOW_COMMANDS {
+        let args = |selector| [command, &[selector, "-R", "octo/hello"]].concat();
+        let proposal = b4b_proposal(&args("ci.yml"), false).await;
+        assert_eq!(proposal.0, id);
+        assert_eq!(proposal.1["workflow"], "ci.yml");
+        assert_eq!(b4b_proposal(&args(path), false).await, proposal);
+
+        let state = if id == "gh.workflow.enable" {
+            "disabled_manually"
+        } else {
+            "active"
+        };
+        let metadata = get(
+            &format!("{ROOT}/actions/workflows/ci.yml"),
+            b4b_workflow(state),
+        );
+        let target = format!("{ROOT}/actions/workflows/9");
+        let (lookup, action) = match id {
+            "gh.run.list" => (
+                workflows(),
+                get(&format!("{target}/runs?page=1&per_page=100"), runs.clone()),
+            ),
+            "gh.workflow.read" => (
+                metadata,
+                get(&format!("{target}/runs?per_page=3&page=1"), runs.clone()),
+            ),
+            "gh.workflow.run" => (
+                metadata,
+                b4b_write(
+                    &format!("{target}/dispatches"),
+                    "POST",
+                    json!({"ref":"main","inputs":{}}),
+                    204,
+                ),
+            ),
+            _ => (
+                metadata,
+                b4b_write(&format!("{target}/{}", command[1]), "PUT", Value::Null, 204),
+            ),
+        };
+        let steps = vec![
+            get(ROOT, json!({"id":42,"default_branch":"main"})),
+            lookup,
+            action,
+        ];
+        let mut input = proposal.1;
+        let output = invoke(id, input.clone(), steps.clone()).await;
+        assert_eq!(output.0, 0, "{}", output.1);
+        assert!(!output.2.is_empty());
+        input["workflow"] = json!(path);
+        assert_eq!(invoke(id, input, steps).await, output);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_workflow_selectors_explain_both_spellings_before_any_request() {
+    let too_long = format!(".github/workflows/{}.yml", "a".repeat(252));
+    for &(command, id) in WORKFLOW_COMMANDS {
+        let argument = if id == "gh.run.list" {
+            "--workflow"
+        } else {
+            "WORKFLOW"
+        };
+        let message = format!(
+            "{argument} takes a positive workflow id or file (ci.yml or .github/workflows/ci.yml)"
+        );
+        for selector in [
+            "../ci.yml",
+            ".github/ci.yml",
+            ".github/workflows/",
+            ".github/workflows/a/ci.yml",
+            ".github/workflows/.github/workflows/ci.yml",
+            "ci.txt",
+            ".github/workflows/.ci.yml",
+            ".github/workflows/9",
+            &too_long,
+            "0",
+        ] {
+            let args = [command, &[selector, "-R", "octo/hello"]]
+                .concat()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let CommandRunOutcome::Failed { error } = registry()
+                .await
+                .run_command("gh", &args, false)
+                .await
+                .unwrap()
+            else {
+                panic!("expected usage error for {args:?}")
+            };
+            assert_eq!(error.code, "usage");
+            assert_eq!(error.message, message);
+            let workflow = if selector == "0" {
+                json!(0)
+            } else {
+                json!(selector)
+            };
+            let input = json!({"owner":"octo","repo":"hello","workflow":workflow});
+            assert_eq!(
+                invoke(id, input, vec![]).await,
+                (2, format!("{message}\n"), vec![])
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_workflow_directory_does_not_count_against_the_filename_limit() {
+    let file = format!("{}.yaml", "a".repeat(250));
+    let path = format!(".github/workflows/{file}");
+    let manifest = dekopon_provider_sdk::provider::manifest::<Gh>().unwrap();
+    for &(command, id) in WORKFLOW_COMMANDS {
+        let capability = manifest
+            .capabilities
+            .iter()
+            .find(|c| c.id.as_str() == id)
+            .unwrap();
+        let schema = &capability.input_schema["properties"]["workflow"];
+        assert!(
+            schema["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|form| form["type"] == "string" && form["maxLength"] == path.len()),
+            "{id}: {schema}"
+        );
+        let args = [command, &[&path, "-R", "octo/hello"]].concat();
+        assert_eq!(b4b_proposal(&args, false).await.1["workflow"], file);
+    }
+    let short = ["run", "list", "-R", "octo/hello", "-w", &path];
+    assert_eq!(b4b_proposal(&short, false).await.1["workflow"], file);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_list_help_shows_both_workflow_file_spellings() {
+    let args = ["run", "list", "--help"].map(str::to_owned);
+    let CommandRunOutcome::Rendered { stdout, status, .. } = registry()
+        .await
+        .run_command("gh", &args, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected run list help")
+    };
+    assert_eq!(status, 0);
+    let help = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        "-w, --workflow <workflow> Select a positive workflow id or file (ci.yml or .github/workflows/ci.yml)",
+        "gh run list -R octo/hello -w .github/workflows/ci.yml (up to 21 GETs)",
+    ] {
+        assert!(help.contains(text), "{stdout}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn b4b_run_flags_propose_their_own_effect_and_read_the_workflow_file_before_exactly_one_write()
  {

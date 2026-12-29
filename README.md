@@ -599,7 +599,8 @@ MIT or Apache-2.0, at your option.
 ## Actions history and inspection
 
 `gh run list -R owner/repo` reads up to 20 runs by default (`--limit/-L` 1–100).
-Filters are `--workflow/-w` (positive workflow id or single `.yml`/`.yaml` filename),
+Filters are `--workflow/-w` (positive workflow id or a `.yml`/`.yaml` file such as
+`ci.yml` or `.github/workflows/ci.yml`),
 `--branch/-b`, `--user/-u`, `--event/-e`, `--created`, `--commit/-c` (full SHA),
 `--status/-s` and `--all/-a` (include disabled workflows). Created accepts calendar dates,
 comparisons (`>`, `>=`, `<`, `<=`) and ordered `DATE..DATE`, `DATE..*`, `*..DATE` ranges.
@@ -815,8 +816,9 @@ only the fixed `.github/workflows/FILE` content, optionally at `--ref/-r REF`.
 `--ref` requires `--yaml`. Dynamic workflows have no repository YAML and return a
 conflict after metadata reads. Contents requests accept only validated workflow file paths.
 YAML is untrusted text, bounded to 64 KiB with the standard truncation marker.
-Workflow selectors are positive numeric ids or single `.yml`/`.yaml` filenames;
-display-name lookup and interactive selection are unavailable. `--web` remains refused.
+Workflow selectors are positive numeric ids or single `.yml`/`.yaml` filenames, optionally
+prefixed with `.github/workflows/`. Display-name lookup and interactive selection are
+unavailable. `--web` remains refused.
 
 `gh workflow run WORKFLOW -R OWNER/REPO` pre-reads repository and workflow state,
 then dispatches once, using `--ref/-r` or the repository default branch (three requests).
