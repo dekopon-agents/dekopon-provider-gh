@@ -4455,3 +4455,88 @@ async fn surplus_actions_rows_need_only_identity_and_filter_fields() {
         assert_eq!(stdout, if kind == "workflow" { b"9\n" } else { b"7\n" });
     }
 }
+
+fn refused_view_steps(index: usize) -> Vec<Value> {
+    let mut steps = view_steps(2, false, true);
+    steps.truncate(index + 1);
+    steps[index]["response"]["status"] = json!(403);
+    steps[index]["response"]["body"]["json"] = json!({"message":"Checks access denied"});
+    steps
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_annotation_counts_and_pages_keep_the_run_and_jobs_with_the_reason() {
+    let note = "annotations for job 11 could not be read: HTTP 403: GitHub refused this call. GitHub says: Checks access denied";
+    for index in [3, 4] {
+        for output in [None, Some(""), Some("jobs")] {
+            let mut steps = refused_view_steps(index);
+            let mut other = job_body(2, true);
+            other["id"] = json!(12);
+            steps[2]["response"]["body"]["json"] =
+                json!({"total_count":2,"jobs":[job_body(2,true),other]});
+            let mut input = json!({"owner":"octo","repo":"hello","runId":7});
+            if let Some(fields) = output {
+                input["_cliOutput"] = json!(fields);
+            }
+            let (exit, stderr, stdout) = invoke("gh.run.read", input, steps).await;
+            assert_eq!((exit, stderr), (3, format!("{note}\n")));
+            if output == Some("") {
+                let text = String::from_utf8(stdout).unwrap();
+                for line in [
+                    "7\tattempt 2\t",
+                    "Job 11\trun 7",
+                    "Job 12\trun 7",
+                    "annotations-incomplete",
+                ] {
+                    assert!(text.contains(line), "{text}");
+                }
+            } else {
+                let run: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(run["databaseId"], 7);
+                assert_eq!(run["jobs"][1]["databaseId"], 12);
+                assert_eq!(
+                    run["jobs"][1]["annotationCoverage"]["reasons"],
+                    json!(["skipped-after-refusal"])
+                );
+                assert_eq!(
+                    run["coverage"]["reasons"],
+                    json!(["annotations-incomplete"])
+                );
+                let coverage = &run["jobs"][0]["annotationCoverage"];
+                assert_eq!(coverage["incomplete"], true);
+                assert_eq!(coverage["pageError"], "forbidden");
+                assert_eq!(
+                    coverage["total_count"],
+                    if index == 3 { Value::Null } else { json!(1) }
+                );
+                if output.is_none() {
+                    assert_eq!(run["note"], note);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_or_job_refusals_and_throttled_or_malformed_annotations_still_fail_without_output() {
+    let refused = "HTTP 403: GitHub refused this call. GitHub says: Checks access denied\n";
+    let mut limited = refused_view_steps(4);
+    limited[4]["response"]["headers"]["x-ratelimit-remaining"] = json!("0");
+    let mut malformed = refused_view_steps(3);
+    malformed[3]["response"]["status"] = json!(200);
+    for (steps, status, message) in [
+        (refused_view_steps(1), 3, refused),
+        (refused_view_steps(2), 3, refused),
+        (limited, 75, THROTTLED_403),
+        (malformed, 3, "endpoint returned an invalid resource\n"),
+    ] {
+        let (exit, stderr, stdout) = invoke(
+            "gh.run.read",
+            json!({"owner":"octo","repo":"hello","runId":7,"_cliOutput":"jobs"}),
+            steps,
+        )
+        .await;
+        assert_eq!((exit, stderr.as_str()), (status, message));
+        assert!(stdout.is_empty());
+    }
+}

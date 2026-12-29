@@ -69,6 +69,13 @@ time also prints as null with a notice on stderr. If a closed hit lacks the fiel
 `--json state` also warns because the reply cannot distinguish a merge from a close.
 `gh search prs` and `gh search issues --include-prs` use lowercase `open`, `closed` and `merged`.
 
+`pr view --comments` and `issue view --comments` read up to 100 comments in two GETs.
+A next link adds a notice on stderr. Issue detail and CLI issue and PR lists show up to
+20 labels and 50 assignees when requested. A cut field reports the counts on stderr.
+Direct reads carry these notices in `note`. Direct PR reads with comments and
+PR lists filtered on the pulls endpoint keep all returned labels and assignees.
+Search-backed direct lists use the issue limits.
+
 `pr diff --patch` selects the patch Accept header; `--name-only` extracts names from the same
 diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
 file sections, matching a full path or basename. The typed command prints the diff as text, byte for
@@ -135,6 +142,9 @@ uses the grant's per-response byte limit; a failed page emits no partial JSON.
 Next links must retain the origin, base prefix, pull number and `per_page=100`;
 paths may use the requested owner/repository or `/repositories/ID` with the ID from
 the metadata response’s `base.repo.id`. Only the consecutive `page` changes. JSON reviews, comments, linked closing issues, project items and check contexts follow GitHub cursors up to 30 pages per connection and the grant’s request budget. An incomplete read fails before JSON output.
+The `commits` and `latestReviews` selections each keep the first 100 and report a
+successor on stderr. PR detail can return up to 100 labels. If the same PR has a new
+head between the metadata GET and a GraphQL read, the command exits 75. Run it again.
 All 46 fields of upstream gh v2.107.0 are accepted for numbered `pr view --json`.
 Counts, merge state and single pending user or team requests use the pull-detail GET.
 When there are multiple requests, one GraphQL read preserves GitHub’s reviewer order.
@@ -219,8 +229,11 @@ and optional `variablesJson` containing a serialized JSON object. Each request i
 each successful page separately and conflicts with `--slurp` and `--silent`. A filter failure
 after a mutation does not undo it. Do not send the mutation again.
 
-For a paginated query, declare `$endCursor`, request `pageInfo { hasNextPage endCursor }` on
+For a paginated query, declare `$endCursor: String`, pass `after: $endCursor`, request `pageInfo { hasNextPage endCursor }` on
 one connection and use `--paginate`. This repeats the supplied operation once per page.
+If the reply has no `pageInfo`, for example when a connection is null, the provider
+prints the reply and stops. A `pageInfo` missing `hasNextPage` or a missing cursor
+on a page with more results prompts the provider to show the required selection.
 `--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. If any error on a page
 has type `RATE_LIMIT` or `RATE_LIMITED`, the provider suppresses the entire page, including
 partial data that can identify the account. It reports the wait on stderr and exits 75.
@@ -288,7 +301,10 @@ The provider never waits or retries.
 `gh.pull-request.status` backs numbered `gh pr checks` with real check runs (including third-party
 integrations), legacy commit statuses, and Actions workflow names at the pull's head SHA. The
 credential must be able to read all three endpoints; a refusal is an error, not a passing check.
-The read grant needs up to ten GET requests for bounded pagination. Text checks exit 8 while
+The read grant needs up to ten GET requests for bounded pagination. More than 100
+commit statuses fails with the total. Check links and descriptions longer than 1,024
+bytes carry a truncation mark. A changed check count between pages exits 75.
+Text checks exit 8 while
 pending, 1 for failed or empty checks, 75 for a rate limit or server retry delay, and 3 for
 other upstream, broker HTTP or ceiling failures. Successful reads with `--json` checks exit 0 and expose the verdict in `bucket`.
 A cancelled check prints `cancelled` in text, keeps the JSON bucket `cancel` and by itself exits 0.
@@ -612,6 +628,9 @@ before the limit, count drift, and unread annotation successors are incomplete a
 `incomplete-results` (exit 3) after bounded rows. A failed later run page preserves rows and
 reports `page-failed` plus the original code in `coverage.pageError`. Stderr ends with
 the page failure and the command returns its exit status, including 75 for a rate limit.
+If GitHub refuses an annotation count or page with a permission error, `run view`
+prints the run and jobs, marks the job’s `annotationCoverage`, and exits 3 with
+GitHub’s reason. Later jobs that need annotations show `skipped-after-refusal`.
 A deliberately selected job names `selected-job` scope in coverage and may exit 0 when that
 selected read is complete, while job-duration coverage explicitly remains partial. `--exit-status` returns `run-failed` (exit 1) for a completed unsuccessful attempt;
 incomplete results take precedence. Success, neutral and skipped are not failed conclusions.

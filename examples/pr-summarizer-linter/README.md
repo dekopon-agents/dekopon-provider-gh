@@ -336,9 +336,9 @@ A byte or request refusal fails the whole read without partial output.
 
 Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two requests.
 Text `pr view` shows the title, state, author and URL before the body in one GET.
-`pr view --comments` uses the second GET for one page of issue comments. Its stderr
-points to `--json reviews`, which uses a GraphQL POST after the metadata GET.
-Only one page of reviews fits this grant.
+`pr view --comments` uses the second GET for the first 100 issue comments. Stderr reports
+when there are more and points to `--json reviews`, which uses a GraphQL POST after the metadata GET.
+Only one page of reviews fits this grant. The agent's normal metadata selection still makes one request.
 Diff name-only, patch and exclusions
 share the diff's grant of three requests: the diff, the base commit and one POST that looks up the guides.
 The COMMENT grant still allows one pre-read and one POST, with a 16384-byte request ceiling.
@@ -387,7 +387,9 @@ workflows whose runs were omitted. Use `--all` to include them. A cut list retai
 coverage note and exits 0 when otherwise complete. The 21-GET grant is
 a worst-case ceiling; a one-page workflow catalog and sufficient first-page runs use three
 GETs. Count mismatches, unread annotation successors, and a page bound reached before the
-requested count remain incomplete (exit 3). Unknown start times, and an end before its start,
+requested count remain incomplete (exit 3). If Checks access is refused during
+`run view`, the run and jobs still print. Check `annotationCoverage` and the reason on
+stderr before drawing conclusions from missing annotations. Unknown start times, and an end before its start,
 retain the read with null durations and explicit partial duration coverage.
 
 Received run pages are checked in full for identity/count consistency before returning at a

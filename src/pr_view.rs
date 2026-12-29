@@ -150,20 +150,24 @@ pub(super) fn expand(
                     .unwrap_or(target.owner);
                 reviewers(raw, owner, report)?
             }
-            "labels" => Value::Array(
-                rows(&raw["labels"])?
-                    .iter()
-                    .take(100)
-                    .map(|label| {
-                        json!({
-                            "id": label["node_id"],
-                            "name": label["name"],
-                            "description": text(&label["description"]),
-                            "color": label["color"]
+            "labels" => {
+                let labels = rows(&raw["labels"])?;
+                report.shown("labels", crate::MAX_REST_PAGE, labels.len());
+                Value::Array(
+                    labels
+                        .iter()
+                        .take(crate::MAX_REST_PAGE)
+                        .map(|label| {
+                            json!({
+                                "id": label["node_id"],
+                                "name": label["name"],
+                                "description": text(&label["description"]),
+                                "color": label["color"]
+                            })
                         })
-                    })
-                    .collect(),
-            ),
+                        .collect(),
+                )
+            }
             "body" if raw["body"].is_null() => json!(""),
             "projectCards" if !target.classic => Value::Null,
             "headRepositoryOwner" if head["owner"]["type"] == "Organization" => {
@@ -200,6 +204,25 @@ pub(super) fn expand(
         let mut next_page;
         let mut cursors = std::collections::HashSet::new();
         let mut value = export(field, page, report)?;
+        if matches!(field, "commits" | "latestReviews") {
+            let count = rows(&value)?.len();
+            if count > 100 {
+                return Err(invalid_response());
+            }
+            if page["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .ok_or_else(invalid_response)?
+            {
+                report.first_page(
+                    if field == "commits" {
+                        "commits"
+                    } else {
+                        "latest reviews"
+                    },
+                    count,
+                );
+            }
+        }
         while let Some(cursor) = next_cursor(field, page)? {
             if cursors.len() >= 29 || !cursors.insert(cursor.to_owned()) {
                 return Err(ProviderError::new(
@@ -242,7 +265,7 @@ fn fragment(field: &str) -> Option<&'static str> {
             "closingIssuesReferences(first:100,after:$cursor){nodes{id number url repository{id name owner{id login}}} pageInfo{endCursor hasNextPage}}"
         }
         "commits" => {
-            "commits(first:100){nodes{commit{oid messageBody messageHeadline committedDate authoredDate authors(first:100){nodes{name email user{id login}}}}}}"
+            "commits(first:100){nodes{commit{oid messageBody messageHeadline committedDate authoredDate authors(first:100){nodes{name email user{id login}}}}} pageInfo{hasNextPage}}"
         }
         "comments" => {
             "comments(first:100,after:$cursor){nodes{id author{login} authorAssociation body createdAt includesCreatedEdit isMinimized minimizedReason reactionGroups{content users{totalCount}} url viewerDidAuthor} pageInfo{endCursor hasNextPage}}"
@@ -251,7 +274,7 @@ fn fragment(field: &str) -> Option<&'static str> {
             "reviews(first:100,after:$cursor){nodes{id author{login} authorAssociation submittedAt body state commit{oid} reactionGroups{content users{totalCount}}} pageInfo{endCursor hasNextPage}}"
         }
         "latestReviews" => {
-            "latestReviews(first:100){nodes{author{login} authorAssociation submittedAt body state}}"
+            "latestReviews(first:100){nodes{author{login} authorAssociation submittedAt body state} pageInfo{hasNextPage}}"
         }
         "statusCheckRollup" => {
             "statusCheckRollup:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100,after:$cursor){nodes{__typename ... on StatusContext{context state targetUrl startedAt:createdAt} ... on CheckRun{name checkSuite{workflowRun{workflow{name}}} status conclusion startedAt completedAt detailsUrl}} pageInfo{endCursor hasNextPage}}}}}}"
@@ -333,11 +356,16 @@ fn fetch(
 }
 
 fn validate_target(pr: &Value, target: &Target<'_>, raw: &Value) -> Result<(), ProviderError> {
-    if pr["number"] != target.number
-        || (!raw["node_id"].is_null() && pr["id"] != raw["node_id"])
-        || pr["headRefOid"] != raw["head"]["sha"]
-    {
+    if pr["number"] != target.number || (!raw["node_id"].is_null() && pr["id"] != raw["node_id"]) {
         return Err(invalid_response());
+    }
+    if pr["headRefOid"] != raw["head"]["sha"] {
+        if !pr["headRefOid"].as_str().is_some_and(crate::is_sha) {
+            return Err(invalid_response());
+        }
+        return Err(ProviderError::read_changed(
+            "the pull request got a new commit while it was being read; run it again",
+        ));
     }
     Ok(())
 }
@@ -502,8 +530,12 @@ mod tests {
             "../tests/cassettes/gh/0001-GET-repos-dekopon-agents-dekopon-provider-gh-pulls-14.json"
         ))
         .unwrap();
-        let fixture: Value =
+        let mut fixture: Value =
             serde_json::from_str(include_str!("../tests/cassettes/pr-view-14.json")).unwrap();
+        for field in ["commits", "latestReviews"] {
+            fixture["graph"]["data"]["repository"]["pullRequest"][field]["pageInfo"] =
+                json!({"hasNextPage":false});
+        }
         let expected = fixture["expected"].as_object().unwrap();
         assert_eq!(expected.len(), 46);
         let fields = expected

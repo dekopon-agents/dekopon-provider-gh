@@ -147,20 +147,18 @@ fn read_view(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     linked: bool,
 ) -> Result<crate::Report, ProviderError> {
-    let mut input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
-    if input.comments && input.cli.is_none() {
-        input.cli = Some(String::new());
-    }
+    let input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
+    let fields = input.cli.as_deref().unwrap_or("");
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     validate_number(input.number)?;
-    if crate::pr_view::needs_linked(input.cli.as_deref().unwrap_or("")) != linked {
+    if crate::pr_view::needs_linked(fields) != linked {
         return Err(invalid_input());
     }
     let (pull, raw, classic) =
         fetch_pull_with_raw(send, base, &input.owner, &input.repo, input.number)?;
-    if let Some(fields) = input.cli.as_deref() {
-        let mut report = crate::Report::from(cli_pull(&pull, &raw, "")?);
+    if input.comments || input.cli.is_some() {
+        let mut report = crate::Report::from(cli_pull(&pull, &raw)?);
         let path = format!(
             "/repos/{}/{}/",
             percent_encode(&input.owner),
@@ -200,8 +198,12 @@ fn read_view(
             )?;
         }
         if input.comments && fields.is_empty() {
-            report.value["comments"] = json!(crate::view_items(send, base, &format!("{path}issues/{}/comments?per_page=100", input.number), &["created_at"])?
-                .into_iter().map(|comment| json!({"author": comment["user"]["login"].as_str().map(|login| json!({"login": login})), "body": comment["body"], "createdAt": comment["created_at"]})).collect::<Vec<_>>());
+            crate::view_comments(
+                send,
+                base,
+                &format!("{path}issues/{}/comments?per_page=100", input.number),
+                &mut report,
+            )?;
         }
         if input.comments
             && report.value.get("comments").is_some()
@@ -339,7 +341,7 @@ fn next_file_page(
     Ok(next)
 }
 
-pub(crate) fn cli_pull(pull: &RawPull, raw: &Value, fields: &str) -> Result<Value, ProviderError> {
+pub(crate) fn cli_pull(pull: &RawPull, raw: &Value) -> Result<Value, ProviderError> {
     let title = marked_text(&pull.title, MAX_TITLE_OUT_BYTES);
     let body = marked_optional(pull.body.as_deref(), MAX_PR_BODY_OUT_BYTES);
     let state = if pull.merged.unwrap_or(false) || !raw["merged_at"].is_null() {
@@ -349,17 +351,6 @@ pub(crate) fn cli_pull(pull: &RawPull, raw: &Value, fields: &str) -> Result<Valu
     } else {
         "OPEN"
     };
-    if (fields.split(',').any(|field| field == "assignees")
-        && raw["assignees"]
-            .as_array()
-            .is_some_and(|items| items.len() > MAX_LIST_ITEMS))
-        || (fields.split(',').any(|field| field == "labels")
-            && raw["labels"]
-                .as_array()
-                .is_some_and(|items| items.len() > crate::MAX_LABELS))
-    {
-        return Err(invalid_response());
-    }
     let users = |key: &str| {
         raw[key]
             .as_array()
@@ -441,7 +432,7 @@ pub(crate) fn list(
     if let Some(author) = input.author.as_deref() {
         validate_login(author)?;
     }
-    if input.cli.is_some() {
+    if let Some(fields) = input.cli.as_deref() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
@@ -452,7 +443,6 @@ pub(crate) fn list(
             percent_encode(&input.repo),
             state.as_str()
         );
-        let fields = input.cli.as_deref().unwrap_or_default();
         let merged = match state {
             StateFilter::Merged => true,
             StateFilter::Open | StateFilter::Closed | StateFilter::All => false,
@@ -478,14 +468,14 @@ pub(crate) fn list(
                 if !is_sha(&pull.head.sha) || !is_sha(&pull.base.sha) {
                     return Err(invalid_response());
                 }
-                cli_pull(&pull, &raw, fields)
+                cli_pull(&pull, &raw)
             },
         )?;
         return Ok(items.repository(
             crate::RepositoryList::PullRequests,
             &input.owner,
             &input.repo,
-            None,
+            crate::RepositoryOutput::Cli(fields),
         ));
     }
     if input.cli_limit.is_some() {
@@ -528,9 +518,6 @@ pub(crate) fn list(
             if !is_sha(&pull.head.sha) {
                 return Err(invalid_response());
             }
-            if let Some(fields) = input.cli.as_deref() {
-                return cli_pull(&pull, &raw, fields);
-            }
             let (title, _) = truncate_text(&pull.title, MAX_TITLE_OUT_BYTES);
             Ok(json!({
                 "number": pull.number,
@@ -558,7 +545,10 @@ pub(crate) fn list(
         crate::RepositoryList::PullRequests,
         &input.owner,
         &input.repo,
-        Some((page, has_more)),
+        crate::RepositoryOutput::Direct {
+            page,
+            next: has_more,
+        },
     ))
 }
 
@@ -808,7 +798,10 @@ fn diff_output(
     if response.status != 200 {
         return Err(crate::status_error(&response, crate::Access::Read, None));
     }
-    let text = core::str::from_utf8(&response.body).map_err(|_| invalid_response())?;
+    let text = core::str::from_utf8(&response.body).map_err(|_| ProviderError::new(
+        "invalid-request",
+        "this diff has bytes that aren't UTF-8; read the files one at a time or use a git clone",
+    ))?;
     let sections = crate::diff::sections(text, input.name_only, &patterns)?;
     let guides = crate::guides::find(
         sections
@@ -864,6 +857,10 @@ fn check_text(value: Option<&str>) -> Result<&str, ProviderError> {
     Ok(value)
 }
 
+fn check_detail(value: &Value) -> String {
+    marked_text(value.as_str().unwrap_or(""), MAX_DESCRIPTION_OUT_BYTES)
+}
+
 fn check_state(state: &str) -> Result<(String, &'static str), ProviderError> {
     if state.is_empty()
         || state.len() > 64
@@ -916,18 +913,22 @@ fn checks_page(
     let value = decode::<Value>(body)?;
     let rows = value[field].as_array().ok_or_else(invalid_response)?;
     let total = value["total_count"].as_u64().ok_or_else(invalid_response)?;
-    if total < rows.len() as u64 || total > (crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS) as u64
-    {
-        return Err(ProviderError::new(
-            "request-ceiling",
-            "checks exceed bounded collection",
-        ));
+    if total < rows.len() as u64 || rows.len() > crate::MAX_REST_PAGE {
+        return Err(invalid_response());
     }
     if expected
         .replace(total)
         .is_some_and(|previous| previous != total)
     {
-        return Err(invalid_response());
+        return Err(ProviderError::read_changed(
+            "the checks changed while they were being read; run it again",
+        ));
+    }
+    if total > (crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS) as u64 {
+        return Err(ProviderError::new(
+            "request-ceiling",
+            "checks exceed bounded collection",
+        ));
     }
     Ok(rows.clone())
 }
@@ -998,9 +999,6 @@ pub(crate) fn status(
             url(base, &format!("{path}/status?page=1&per_page=100"))?,
             ACCEPT_JSON,
         )?;
-        if has_next_link(&statuses_response) {
-            return Err(invalid_response());
-        }
         let statuses = decode::<Value>(&statuses_response.body)?;
         if statuses["sha"] != pull.head.sha {
             return Err(invalid_response());
@@ -1011,13 +1009,19 @@ pub(crate) fn status(
         let status_count = statuses["total_count"]
             .as_u64()
             .ok_or_else(invalid_response)?;
-        if status_count > 100 {
+        let limit = crate::MAX_REST_PAGE;
+        if status_rows.len() > limit {
+            return Err(invalid_response());
+        }
+        if status_count > limit as u64 {
             return Err(ProviderError::new(
                 "request-ceiling",
-                "checks exceed bounded collection",
+                format!(
+                    "this commit has {status_count} statuses; gh pr checks reads at most {limit}"
+                ),
             ));
         }
-        if status_count != status_rows.len() as u64 {
+        if has_next_link(&statuses_response) || status_count != status_rows.len() as u64 {
             return Err(invalid_response());
         }
         let mut action_total = None;
@@ -1077,7 +1081,7 @@ pub(crate) fn status(
             let started = check_time(run["started_at"].as_str())?;
             let completed = check_time(run["completed_at"].as_str())?;
             let row = json!({"name":name,"state":state,"bucket":bucket,"description":"",
-            "workflow":workflow_name,"event":event,"link":check_text(run["details_url"].as_str())?,
+            "workflow":workflow_name,"event":event,"link":check_detail(&run["details_url"]),
             "startedAt":started,"completedAt":completed});
             let key = format!("run:{name}:{workflow_name}:{event}");
             keep_latest(&mut unique, key, row);
@@ -1091,8 +1095,8 @@ pub(crate) fn status(
                 check_state(status["state"].as_str().ok_or_else(invalid_response)?)?;
             let created = check_time(status["created_at"].as_str())?;
             let row = json!({"name":name,"state":state,"bucket":bucket,
-            "description":check_text(status["description"].as_str())?,
-            "workflow":"","event":"","link":check_text(status["target_url"].as_str())?,
+            "description":check_detail(&status["description"]),
+            "workflow":"","event":"","link":check_detail(&status["target_url"]),
             "startedAt":ZERO_TIME,"completedAt":ZERO_TIME,"_sortAt":created});
             keep_latest(&mut unique, format!("status:{name}"), row);
         }
@@ -1170,7 +1174,7 @@ mod tests {
                 "https://api.github.com/graphql".to_string(),
                 json_response(
                     200,
-                    &json!({"data":{"repository":{"pullRequest":{"number":7,"headRefOid":"a".repeat(40),"comments":{"nodes":[{"author":{"login":"reviewer"}}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED"},{"state":"COMMENTED"}],"pageInfo":{"hasNextPage":false}},"latestReviews":{"nodes":[{"state":"COMMENTED"}]}}}}}),
+                    &json!({"data":{"repository":{"pullRequest":{"number":7,"headRefOid":"a".repeat(40),"comments":{"nodes":[{"author":{"login":"reviewer"}}],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[{"state":"APPROVED"},{"state":"COMMENTED"}],"pageInfo":{"hasNextPage":false}},"latestReviews":{"nodes":[{"state":"COMMENTED"}],"pageInfo":{"hasNextPage":false}}}}}}),
                 ),
             ),
         ];
@@ -1872,6 +1876,31 @@ mod tests {
         assert_eq!(calls.get(), 5);
     }
 
+    fn check_output(
+        steps: Vec<crate::testutil::Step>,
+        calls: usize,
+        fields: &str,
+    ) -> (u8, String, String) {
+        use dekopon_provider_sdk::provider::Failure;
+
+        let mut input = checks_input();
+        input["_cliOutput"] = json!(fields);
+        let mut stdout = Vec::new();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = crate::typed::PrStatus::run_with(
+            serde_json::from_value(input).unwrap(),
+            &serde_json::from_value(json!({})).unwrap(),
+            &mut counted_script(steps, seen.clone()),
+            &mut stdout,
+        );
+        assert_eq!(seen.get(), calls);
+        let (exit, message) = match result {
+            Ok(()) => (0, String::new()),
+            Err(error) => (Failure::code(&error).status().get(), error.to_string()),
+        };
+        (exit, message, String::from_utf8(stdout).unwrap())
+    }
+
     #[test]
     fn native_checks_refuse_a_total_that_changes_between_pages() {
         let head = "a".repeat(40);
@@ -1899,15 +1928,13 @@ mod tests {
                 json_response(200, &second),
             ),
         );
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let error = invoke_with(
-            &capability("gh.pull-request.status"),
-            checks_input(),
-            counted_script(steps, std::rc::Rc::clone(&calls)),
-        )
-        .expect_err("changing upstream total is invalid");
-        assert_eq!(error.code(), "invalid-response");
-        assert_eq!(calls.get(), 3);
+        let (exit, message, stdout) = check_output(steps, 3, "");
+        assert_eq!(exit, 75);
+        assert_eq!(
+            message,
+            "the checks changed while they were being read; run it again"
+        );
+        assert!(stdout.is_empty());
     }
 
     #[test]
@@ -1991,17 +2018,60 @@ mod tests {
 
     #[test]
     fn native_checks_reject_an_upstream_head_mismatch_without_partial_rows() {
-        let error = invoke_with(
-            &capability("gh.pull-request.status"),
-            checks_input(),
-            scripted(checks_steps(
+        let steps = checks_steps(
+            json!({"total_count":0,"check_runs":[]}),
+            json!({"sha":"c".repeat(40),"total_count":0,"statuses":[]}),
+            json!({"total_count":0,"workflow_runs":[]}),
+        );
+        let (exit, message, stdout) = check_output(steps, 3, "name");
+        assert_eq!(exit, 3);
+        assert_eq!(message, "endpoint returned an invalid resource");
+        assert!(stdout.is_empty());
+    }
+
+    #[test]
+    fn native_checks_name_the_status_count_with_or_without_a_next_link() {
+        for next in [false, true] {
+            let statuses = json!({"sha":"a".repeat(40),"total_count":140,
+                "statuses":vec![json!({"state":"success","context":"ci"});100]});
+            let mut steps = checks_steps(
                 json!({"total_count":0,"check_runs":[]}),
-                json!({"sha":"c".repeat(40),"total_count":0,"statuses":[]}),
-                json!({"total_count":0,"workflow_runs":[]}),
-            )),
-        )
-        .expect_err("wrong status head");
-        assert_eq!(error.code(), "invalid-response");
+                statuses.clone(),
+                Value::Null,
+            );
+            if next {
+                steps[2].reply =
+                    response_with_headers(200, &[("link", "<next>; rel=\"next\"")], &statuses);
+            }
+            let (exit, message, stdout) = check_output(steps, 3, "");
+            assert_eq!(exit, 3);
+            assert_eq!(
+                message,
+                "this commit has 140 statuses; gh pr checks reads at most 100"
+            );
+            assert!(stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_checks_mark_long_links_and_descriptions_at_a_character_boundary() {
+        let prefix = "x".repeat(1023);
+        let long = format!("{prefix}é");
+        let cut = format!("{prefix}\n[dekopon: truncated to 1023 bytes of 1025]");
+        let steps = checks_steps(
+            json!({"total_count":1,"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"success","details_url":long}]}),
+            json!({"sha":"a".repeat(40),"total_count":1,"statuses":[{"state":"success","context":"ci","target_url":long,"description":long}]}),
+            json!({"total_count":0,"workflow_runs":[]}),
+        );
+        let (exit, message, stdout) = check_output(steps, 4, "name,description,link");
+        assert_eq!((exit, message.as_str()), (0, ""));
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+            json!([
+                {"name":"build","description":"","link":cut},
+                {"name":"ci","description":cut,"link":cut}
+            ])
+        );
     }
 
     fn section(path: &str, lines: usize) -> String {

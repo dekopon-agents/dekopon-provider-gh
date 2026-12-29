@@ -241,15 +241,22 @@ pub(crate) fn run(
     let show_time = input.cli.is_none() || fields.split(',').any(|field| field == "mergedAt");
     let show_state = fields.split(',').any(|field| field == "state");
     let mut missing_merge_time = false;
+    let kind = if pr && search {
+        crate::RepositoryList::PullRequestSearch
+    } else if pr {
+        crate::RepositoryList::PullRequests
+    } else {
+        crate::RepositoryList::Issues
+    };
     let project = |raw: Value| {
-        if pr && !search {
+        if let crate::RepositoryList::PullRequests = kind {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
-            return crate::pulls::cli_pull(&pull, &raw, fields);
+            return crate::pulls::cli_pull(&pull, &raw);
         }
         let issue = serde_json::from_value::<crate::issues::RawIssue>(raw.clone())
             .map_err(|_| invalid_response())?;
-        let mut row = crate::issues::cli_issue(&issue, &raw, fields)?;
+        let mut row = crate::issues::cli_issue(&issue, &raw)?;
         if pr {
             row["isDraft"] = raw["draft"].clone();
             let merged_at = raw["pull_request"].get("merged_at");
@@ -266,12 +273,7 @@ pub(crate) fn run(
             crate::decode(body).map(crate::Page::plain)
         }
     };
-    let kind = if pr {
-        crate::RepositoryList::PullRequests
-    } else {
-        crate::RepositoryList::Issues
-    };
-    let mut report = if input.cli.is_some() {
+    let mut report = if let Some(fields) = input.cli.as_deref() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
@@ -290,7 +292,12 @@ pub(crate) fn run(
             |row| row["id"].as_u64().map(|id| id.to_string()),
             project,
         )?;
-        pages.repository(kind, &input.owner, &input.repo, None)
+        pages.repository(
+            kind,
+            &input.owner,
+            &input.repo,
+            crate::RepositoryOutput::Cli(fields),
+        )
     } else {
         let (page, per_page) = crate::validate_page(input.page, input.per_page)?;
         let per_page = per_page.unwrap_or(20);
@@ -313,7 +320,12 @@ pub(crate) fn run(
             .filter(eligible)
             .map(project)
             .collect::<Result<Vec<_>, _>>()?;
-        crate::Pages { rows, more }.repository(kind, &input.owner, &input.repo, Some((page, next)))
+        crate::Pages { rows, more }.repository(
+            kind,
+            &input.owner,
+            &input.repo,
+            crate::RepositoryOutput::Direct { page, next },
+        )
     };
     if pr && search {
         if fields.is_empty() && report.value["pullRequests"].get(0).is_some() {

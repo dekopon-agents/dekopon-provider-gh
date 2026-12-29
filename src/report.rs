@@ -41,6 +41,40 @@ impl Report {
         self.note.push_str(line);
     }
 
+    pub fn first_page(&mut self, field: &str, count: usize) {
+        self.add(&format!(
+            "showing the first {count} {field}; there are more"
+        ));
+    }
+
+    pub fn shown(&mut self, field: &str, count: usize, total: usize) {
+        if count < total {
+            self.add(&format!("showing {count} of {total} {field}"));
+        }
+    }
+
+    pub fn bounded_row(mut row: Value, fields: Option<&str>) -> Self {
+        let mut report = Self::from(Value::Null);
+        report.limit_members(&mut row, fields);
+        report.value = row;
+        report
+    }
+
+    fn limit_members(&mut self, row: &mut Value, fields: Option<&str>) {
+        for (field, limit) in [
+            ("labels", crate::MAX_LABELS),
+            ("assignees", crate::MAX_LIST_ITEMS),
+        ] {
+            if let Some(items) = row.get_mut(field).and_then(Value::as_array_mut) {
+                let total = items.len();
+                items.truncate(limit);
+                if fields.is_none_or(|names| names.split(',').any(|name| name == field)) {
+                    self.shown(field, items.len(), total);
+                }
+            }
+        }
+    }
+
     fn annotate(&mut self) {
         if let Some(error) = &self.failure {
             let message = error.message().to_owned();
@@ -177,7 +211,13 @@ impl More {
 
 pub(crate) enum RepositoryList {
     PullRequests,
+    PullRequestSearch,
     Issues,
+}
+
+pub(crate) enum RepositoryOutput<'a> {
+    Cli(&'a str),
+    Direct { page: u32, next: bool },
 }
 
 pub(crate) struct Pages {
@@ -199,26 +239,42 @@ impl Pages {
     }
 
     pub fn repository(
-        self,
+        mut self,
         kind: RepositoryList,
         owner: &str,
         repo: &str,
-        direct: Option<(u32, bool)>,
+        output: RepositoryOutput<'_>,
     ) -> Report {
         let slug = format!("{owner}/{repo}");
         let (field, command) = match kind {
-            RepositoryList::PullRequests => ("pullRequests", "prs"),
+            RepositoryList::PullRequests | RepositoryList::PullRequestSearch => {
+                ("pullRequests", "prs")
+            }
             RepositoryList::Issues => ("issues", "issues"),
         };
         let count = self.rows.len();
-        let mut report = Report::from(json!({(field): self.rows}));
-        let page = if let Some((page, next)) = direct {
-            report.value["page"] = json!(page);
-            report.value["hasMore"] = json!(next);
-            page
-        } else {
-            1
+        let mut report = Report::from(json!({}));
+        let (page, fields) = match output {
+            RepositoryOutput::Direct { page, next } => {
+                report.value["page"] = json!(page);
+                report.value["hasMore"] = json!(next);
+                (page, None)
+            }
+            RepositoryOutput::Cli("") if matches!(kind, RepositoryList::Issues) => {
+                (1, Some("labels"))
+            }
+            RepositoryOutput::Cli(fields) => (1, Some(fields)),
         };
+        let limit_members = match kind {
+            RepositoryList::PullRequests => fields.is_some(),
+            RepositoryList::Issues | RepositoryList::PullRequestSearch => true,
+        };
+        if limit_members {
+            for row in &mut self.rows {
+                report.limit_members(row, fields);
+            }
+        }
+        report.value[field] = Value::Array(self.rows);
         let empty = if page > 1 {
             format!("no matches on page {page} in {slug}")
         } else {

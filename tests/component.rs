@@ -1288,35 +1288,52 @@ fn native_failed_view_expansion_cannot_emit_partial_json() {
 }
 
 #[test]
-fn component_content_kind_mismatch_never_renders_success() -> Result<(), Box<dyn std::error::Error>>
-{
-    let mut results = Vec::new();
-    for (words, body) in [
+fn component_content_kind_mismatches_name_the_path_and_the_matching_command()
+-> Result<(), Box<dyn std::error::Error>> {
+    let file = |path| json!({"type":"file","path":path,"sha":"abc","size":3,"encoding":"base64","content":"eWVz"});
+    for (verb, path, fields, body, exit, message, stdout) in [
         (
-            &[
-                "repo",
-                "read-dir",
-                "README.md",
-                "-R",
-                "octo/hello",
-                "--json",
-                "name",
-            ][..],
-            json!({"type":"file","path":"README.md","sha":"abc","size":3,"encoding":"base64","content":"eWVz"}),
+            "read-dir",
+            "README.md",
+            "name",
+            file("README.md"),
+            3,
+            "README.md is a file; use gh repo read-file\n",
+            "",
         ),
         (
-            &[
-                "repo",
-                "read-file",
-                "README.md",
-                "-R",
-                "octo/hello",
-                "--json",
-                "content",
-            ][..],
+            "read-file",
+            "src",
+            "content",
             json!([{"name":"entry","type":"file","sha":"abc","size":3}]),
+            3,
+            "src is a folder; use gh repo read-dir\n",
+            "",
         ),
+        (
+            "read-file",
+            "vendor/x",
+            "",
+            json!({"path":"vendor/x","sha":"abc","type":"submodule"}),
+            3,
+            "vendor/x is a submodule, not a file\n",
+            "",
+        ),
+        (
+            "read-file",
+            "docs",
+            "",
+            json!({"path":"docs","sha":"abc","type":"symlink","target":"book"}),
+            3,
+            "docs is a symlink, not a file\n",
+            "",
+        ),
+        ("read-file", "docs", "", file("docs"), 0, "", "yes"),
     ] {
+        let mut words = vec!["repo", verb, path, "-R", "octo/hello"];
+        if !fields.is_empty() {
+            words.extend(["--json", fields]);
+        }
         let CommandRunOutcome::Proposed {
             capability, input, ..
         } = provider::command::<Gh>(
@@ -1338,18 +1355,33 @@ fn component_content_kind_mismatch_never_renders_success() -> Result<(), Box<dyn
             },
             capability.as_str(),
             input,
-            "/repos/octo/hello/contents/README.md",
+            &format!("/repos/octo/hello/contents/{path}"),
         )?;
-        results.push((words[1], output.status, output.stdout));
+        assert_eq!((output.status, output.stderr.as_str()), (exit, message));
+        assert_eq!(output.stdout, stdout.as_bytes());
     }
+    Ok(())
+}
+
+#[test]
+fn a_non_utf8_diff_points_to_individual_files_or_a_clone() -> Result<(), Box<dyn std::error::Error>>
+{
+    let output = scripted_component_get(
+        Response {
+            status: 200,
+            headers: vec![],
+            body: vec![0xff],
+        },
+        "gh.pull-request.diff",
+        json!({"owner":"octo","repo":"hello","number":7,"_cliOutput":""}),
+        "/repos/octo/hello/pulls/7",
+    )?;
+    assert_eq!(output.status, 3);
     assert_eq!(
-        results
-            .iter()
-            .map(|(_, status, stdout)| *status != 0 && stdout.is_empty())
-            .collect::<Vec<_>>(),
-        vec![true, true],
-        "read-dir on file and read-file on directory must both fail: {results:?}"
+        output.stderr,
+        "this diff has bytes that aren't UTF-8; read the files one at a time or use a git clone\n"
     );
+    assert!(output.stdout.is_empty());
     Ok(())
 }
 
