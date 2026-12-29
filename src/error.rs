@@ -33,6 +33,7 @@ impl WriteOutcome {
 enum ErrorCode {
     Existing(&'static str),
     Write(WriteOutcome),
+    Jq,
 }
 
 #[cfg(test)]
@@ -41,6 +42,7 @@ impl ErrorCode {
         match self {
             Self::Existing(code) => code,
             Self::Write(outcome) => outcome.label(),
+            Self::Jq => "jq-failed",
         }
     }
 }
@@ -56,6 +58,18 @@ impl ProviderError {
         Self {
             code: ErrorCode::Existing(code),
             message: message.into(),
+        }
+    }
+    pub(crate) fn jq(reason: impl fmt::Display, mutation: bool) -> Self {
+        let mut message = format!(
+            "GitHub answered and the request worked; only the --jq filter failed: {reason}"
+        );
+        if mutation {
+            message.push_str("\nThe mutation was sent before the filter ran; sending it again would do it twice.");
+        }
+        Self {
+            code: ErrorCode::Jq,
+            message,
         }
     }
     pub(crate) fn with_context(mut self, context: String) -> Self {
@@ -104,6 +118,7 @@ impl Failure for ProviderError {
         let code = match self.code {
             ErrorCode::Existing(code) => code,
             ErrorCode::Write(outcome) => return outcome.code(),
+            ErrorCode::Jq => return Code::new("jq-failed").exiting(3),
         };
         match code {
             "invalid-input" => Code::INVALID_INPUT,

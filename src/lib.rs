@@ -48,6 +48,7 @@ mod graphql_api;
 mod guides;
 mod issue_comments;
 mod issues;
+mod jq;
 mod labels;
 mod list_filters;
 mod logs;
