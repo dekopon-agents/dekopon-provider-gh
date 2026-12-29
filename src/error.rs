@@ -33,6 +33,7 @@ impl WriteOutcome {
 enum ErrorCode {
     Existing(&'static str),
     RetryAfter,
+    ReadChanged,
     Write(WriteOutcome),
     Jq,
 }
@@ -42,6 +43,7 @@ impl ErrorCode {
     fn label(&self) -> &str {
         match self {
             Self::Existing(code) => code,
+            Self::ReadChanged => "read-changed",
             Self::RetryAfter => "unexpected-status",
             Self::Write(outcome) => outcome.label(),
             Self::Jq => "jq-failed",
@@ -68,6 +70,7 @@ impl crate::Access {
                     ProviderError::unconfirmed(error)
                 }
                 ErrorCode::Existing(_)
+                | ErrorCode::ReadChanged
                 | ErrorCode::RetryAfter
                 | ErrorCode::Write(_)
                 | ErrorCode::Jq => error,
@@ -84,6 +87,7 @@ impl ProviderError {
                 WriteOutcome::Conflict | WriteOutcome::BranchExists | WriteOutcome::BranchMoved,
             )
             | ErrorCode::Existing(_)
+            | ErrorCode::ReadChanged
             | ErrorCode::RetryAfter
             | ErrorCode::Jq => false,
         }
@@ -106,6 +110,12 @@ impl ProviderError {
         }
         self
     }
+    pub(crate) fn read_changed(message: &'static str) -> Self {
+        Self {
+            code: ErrorCode::ReadChanged,
+            message: message.to_owned(),
+        }
+    }
     pub(crate) fn retry_after(seconds: u64) -> Self {
         Self {
             code: ErrorCode::RetryAfter,
@@ -116,6 +126,9 @@ impl ProviderError {
     }
     pub(crate) fn redirected(code: &'static str) -> Self {
         Self::new(code, "GitHub redirected this request")
+    }
+    pub(crate) fn forbidden(&self) -> bool {
+        matches!(self.code, ErrorCode::Existing("forbidden"))
     }
     pub(crate) fn for_code_search(mut self) -> Self {
         if let ErrorCode::Existing("rate-limited") = self.code {
@@ -174,6 +187,7 @@ impl Failure for ProviderError {
     fn code(&self) -> Code {
         let code = match self.code {
             ErrorCode::Existing(code) => code,
+            ErrorCode::ReadChanged => return Code::new("read-changed").exiting(75),
             ErrorCode::RetryAfter => return Code::new("unexpected-status").exiting(75),
             ErrorCode::Write(outcome) => return outcome.code(),
             ErrorCode::Jq => return Code::new("jq-failed").exiting(3),

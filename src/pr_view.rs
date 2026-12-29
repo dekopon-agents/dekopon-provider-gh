@@ -65,7 +65,7 @@ pub(super) struct Target<'a> {
 }
 
 pub(super) fn expand(
-    out: &mut Value,
+    report: &mut crate::Report,
     fields: &str,
     raw: &Value,
     target: Target<'_>,
@@ -76,7 +76,7 @@ pub(super) fn expand(
     let merged = raw["merged"] == true;
     let mut remote = Vec::new();
     for field in fields.split(',') {
-        out[field] = match field {
+        report.value[field] = match field {
             "additions" | "deletions" => json!(raw[field].as_u64().ok_or_else(invalid_response)?),
             "changedFiles" => json!(raw["changed_files"].as_u64().ok_or_else(invalid_response)?),
             "fullDatabaseId" => json!(raw["id"].as_u64().ok_or_else(invalid_response)?.to_string()),
@@ -137,20 +137,24 @@ pub(super) fn expand(
                     .unwrap_or(target.owner);
                 reviewers(raw, owner)?
             }
-            "labels" => Value::Array(
-                rows(&raw["labels"])?
-                    .iter()
-                    .take(100)
-                    .map(|label| {
-                        json!({
-                            "id": label["node_id"],
-                            "name": label["name"],
-                            "description": text(&label["description"]),
-                            "color": label["color"]
+            "labels" => {
+                let labels = rows(&raw["labels"])?;
+                report.shown("labels", crate::MAX_REST_PAGE, labels.len());
+                Value::Array(
+                    labels
+                        .iter()
+                        .take(crate::MAX_REST_PAGE)
+                        .map(|label| {
+                            json!({
+                                "id": label["node_id"],
+                                "name": label["name"],
+                                "description": text(&label["description"]),
+                                "color": label["color"]
+                            })
                         })
-                    })
-                    .collect(),
-            ),
+                        .collect(),
+                )
+            }
             "body" if raw["body"].is_null() => json!(""),
             "projectCards" if !target.classic => Value::Null,
             "headRepositoryOwner" if head["owner"]["type"] == "Organization" => {
@@ -186,6 +190,25 @@ pub(super) fn expand(
         let mut next_page;
         let mut cursors = std::collections::HashSet::new();
         let mut value = export(field, page)?;
+        if matches!(field, "commits" | "latestReviews") {
+            let count = rows(&value)?.len();
+            if count > 100 {
+                return Err(invalid_response());
+            }
+            if page["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .ok_or_else(invalid_response)?
+            {
+                report.first_page(
+                    if field == "commits" {
+                        "commits"
+                    } else {
+                        "latest reviews"
+                    },
+                    count,
+                );
+            }
+        }
         while let Some(cursor) = next_cursor(field, page)? {
             if cursors.len() >= 29 || !cursors.insert(cursor.to_owned()) {
                 return Err(ProviderError::new(
@@ -200,7 +223,7 @@ pub(super) fn expand(
                 .ok_or_else(invalid_response)?
                 .extend(rows(&export(field, page)?)?.iter().cloned());
         }
-        out[field] = value;
+        report.value[field] = value;
     }
     Ok(())
 }
@@ -228,7 +251,7 @@ fn fragment(field: &str) -> Option<&'static str> {
             "closingIssuesReferences(first:100,after:$cursor){nodes{id number url repository{id name owner{id login}}} pageInfo{endCursor hasNextPage}}"
         }
         "commits" => {
-            "commits(first:100){nodes{commit{oid messageBody messageHeadline committedDate authoredDate authors(first:100){nodes{name email user{id login}}}}}}"
+            "commits(first:100){nodes{commit{oid messageBody messageHeadline committedDate authoredDate authors(first:100){nodes{name email user{id login}}}}} pageInfo{hasNextPage}}"
         }
         "comments" => {
             "comments(first:100,after:$cursor){nodes{id author{login} authorAssociation body createdAt includesCreatedEdit isMinimized minimizedReason reactionGroups{content users{totalCount}} url viewerDidAuthor} pageInfo{endCursor hasNextPage}}"
@@ -237,7 +260,7 @@ fn fragment(field: &str) -> Option<&'static str> {
             "reviews(first:100,after:$cursor){nodes{id author{login} authorAssociation submittedAt body state commit{oid} reactionGroups{content users{totalCount}}} pageInfo{endCursor hasNextPage}}"
         }
         "latestReviews" => {
-            "latestReviews(first:100){nodes{author{login} authorAssociation submittedAt body state}}"
+            "latestReviews(first:100){nodes{author{login} authorAssociation submittedAt body state} pageInfo{hasNextPage}}"
         }
         "statusCheckRollup" => {
             "statusCheckRollup:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100,after:$cursor){nodes{__typename ... on StatusContext{context state targetUrl startedAt:createdAt} ... on CheckRun{name checkSuite{workflowRun{workflow{name}}} status conclusion startedAt completedAt detailsUrl}} pageInfo{endCursor hasNextPage}}}}}}"
@@ -308,11 +331,16 @@ fn fetch(
 }
 
 fn validate_target(pr: &Value, target: &Target<'_>, raw: &Value) -> Result<(), ProviderError> {
-    if pr["number"] != target.number
-        || (!raw["node_id"].is_null() && pr["id"] != raw["node_id"])
-        || pr["headRefOid"] != raw["head"]["sha"]
-    {
+    if pr["number"] != target.number || (!raw["node_id"].is_null() && pr["id"] != raw["node_id"]) {
         return Err(invalid_response());
+    }
+    if pr["headRefOid"] != raw["head"]["sha"] {
+        if !pr["headRefOid"].as_str().is_some_and(crate::is_sha) {
+            return Err(invalid_response());
+        }
+        return Err(ProviderError::read_changed(
+            "the pull request got a new commit while it was being read; run it again",
+        ));
     }
     Ok(())
 }
@@ -471,8 +499,12 @@ mod tests {
             "../tests/cassettes/gh/0001-GET-repos-dekopon-agents-dekopon-provider-gh-pulls-14.json"
         ))
         .unwrap();
-        let fixture: Value =
+        let mut fixture: Value =
             serde_json::from_str(include_str!("../tests/cassettes/pr-view-14.json")).unwrap();
+        for field in ["commits", "latestReviews"] {
+            fixture["graph"]["data"]["repository"]["pullRequest"][field]["pageInfo"] =
+                json!({"hasNextPage":false});
+        }
         let expected = fixture["expected"].as_object().unwrap();
         assert_eq!(expected.len(), 46);
         let fields = expected
@@ -529,7 +561,7 @@ mod tests {
             (false, "open", None),
         ] {
             let raw = json!({"state":state,"merged":merged,"merge_commit_sha":sha,"requested_reviewers":[],"requested_teams":[{"name":"Reviewers","slug":"reviewers"}]});
-            let mut result = json!({});
+            let mut result = crate::Report::from(json!({}));
             expand(
                 &mut result,
                 "reviewRequests,closed,mergeCommit,potentialMergeCommit",
@@ -540,13 +572,13 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                result["reviewRequests"],
+                result.value["reviewRequests"],
                 json!([{"__typename":"Team","slug":"octo/reviewers","name":"Reviewers"}])
             );
-            assert_eq!(result["closed"], state == "closed");
+            assert_eq!(result.value["closed"], state == "closed");
             for (key, wanted) in [("mergeCommit", merged), ("potentialMergeCommit", !merged)] {
                 assert_eq!(
-                    result[key],
+                    result.value[key],
                     if wanted {
                         sha.map(|oid| json!({"oid":oid})).unwrap_or_default()
                     } else {
@@ -566,7 +598,7 @@ mod tests {
             number: 7,
             classic: false,
         };
-        let mut result = json!({});
+        let mut result = crate::Report::from(json!({}));
         let mut calls = 0;
         expand(&mut result,"reviewRequests,headRepository,isCrossRepository",&raw,target,&GITHUB_API,&mut |req|{
             calls+=1;
@@ -578,7 +610,7 @@ mod tests {
         }).unwrap();
         assert_eq!(calls, 1);
         assert_eq!(
-            result,
+            result.value,
             json!({"reviewRequests":[{"__typename":"Team","name":"Reviewers","slug":"octo/reviewers"},{"__typename":"User","login":"alice"}],"headRepository":null,"isCrossRepository":true})
         );
     }
@@ -623,7 +655,7 @@ mod tests {
                 number: 7,
                 classic: false,
             };
-            let mut result = json!({});
+            let mut result = crate::Report::from(json!({}));
             let mut count = 0;
             let read = expand(
                 &mut result,
@@ -657,7 +689,7 @@ mod tests {
             assert_eq!(count, 2);
             if end_head == "abc" {
                 read.unwrap();
-                assert_eq!(result["reviews"][1]["id"], "R2");
+                assert_eq!(result.value["reviews"][1]["id"], "R2");
             } else {
                 assert!(read.is_err())
             }

@@ -57,7 +57,7 @@ repos/O/R/branches/BRANCH, under the same grant, has the branch's last commit wi
 
 Only graphql takes -f, -F, --input, --paginate, --slurp and --silent; other routes refuse them as not available in this environment.
 graphql: a request is at most 64 KiB. -F reads no @file except query=@- (the piped document) and fills in no {owner} or {repo}.
---paginate: the query declares $endCursor and selects pageInfo{hasNextPage endCursor}. Only the outermost list pages; a longer list inside each row is cut, and only its totalCount shows it.
+--paginate: the query declares $endCursor and selects pageInfo{hasNextPage endCursor}. Pass after:$endCursor to the connection. Each page costs one POST. Only the outermost list pages; a longer list inside each row is cut, and only its totalCount shows it.
 
 Open pull requests and their reviews:
   gh api graphql --paginate -F owner=OWNER -F name=REPO -f query='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){pullRequests(first:50,states:OPEN,after:$endCursor){nodes{number isDraft reviewDecision reviewRequests(first:100){totalCount nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug}}}} reviews(first:100){totalCount nodes{state author{__typename login}}}} pageInfo{hasNextPage endCursor}}}}'
@@ -70,7 +70,8 @@ Examples:
   gh pr diff 12 -R o/r | rg '^\+.*TODO'
   gh pr diff 12 -R o/r --name-only | wc -l";
 
-const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:
+const READ_ERRORS: &str = "Try gh repo read-dir src -R o/r or gh repo read-file README.md -R o/r. Each costs one GET.
+A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:
   \"HTTP 404: OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.
   \"HTTP 404: this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.
   \"HTTP 404: not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.
@@ -821,7 +822,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(repo_arg(true))
                 .args(json_args())
                 .after_help(format!(
-                    "{}\n--json reviewRequests leaves out a team this credential can't see, as the real gh does.",
+                    "{}\n--json reviewRequests leaves out a team this credential can't see, as the real gh does.\nTry gh pr view 7 -R o/r --comments. Two GETs read up to 100 comments.\n--json commits,latestReviews reads up to 100 of each in one POST after the metadata GET. Check stderr for more.",
                     crate::pr_view::linked_help()
                 ))
         },
@@ -877,6 +878,7 @@ const PULL_REQUESTS: &[Leaf] = &[
             command
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
+                .after_help("Try gh pr checks 7 -R o/r. Up to ten GETs, at most 100 commit statuses. Run it again if the checks changed during the read.")
                 .args(json_args())
                 .arg(
                     Arg::new("required")
@@ -982,6 +984,7 @@ const ISSUES: &[Leaf] = &[
                 )
                 .arg(number_arg("Issue number"))
                 .arg(repo_arg(true))
+                .after_help("Try gh issue view 7 -R o/r --comments. Two GETs read up to 100 comments. Check stderr for more.")
                 .args(json_args())
         },
     },

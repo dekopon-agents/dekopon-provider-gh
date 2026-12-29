@@ -147,7 +147,6 @@ pub(crate) fn run(
             || input.assignee.is_some()
             || input.label.is_some()
     });
-    let fields = input.cli.as_deref().unwrap_or("");
     let eligible = |raw: &Value| {
         if !pr && !raw["pull_request"].is_null() {
             return false;
@@ -206,15 +205,22 @@ pub(crate) fn run(
         }
         true
     };
+    let kind = if pr && search {
+        crate::RepositoryList::PullRequestSearch
+    } else if pr {
+        crate::RepositoryList::PullRequests
+    } else {
+        crate::RepositoryList::Issues
+    };
     let project = |raw: Value| {
-        if pr && !search {
+        if let crate::RepositoryList::PullRequests = kind {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
-            return crate::pulls::cli_pull(&pull, &raw, fields);
+            return crate::pulls::cli_pull(&pull, &raw);
         }
         let issue = serde_json::from_value::<crate::issues::RawIssue>(raw.clone())
             .map_err(|_| invalid_response())?;
-        let mut row = crate::issues::cli_issue(&issue, &raw, fields)?;
+        let mut row = crate::issues::cli_issue(&issue, &raw)?;
         if pr {
             row["isDraft"] = raw["draft"].clone();
             row["state"] = json!(if !raw["pull_request"]["merged_at"].is_null() {
@@ -234,12 +240,7 @@ pub(crate) fn run(
             crate::decode(body).map(crate::Page::plain)
         }
     };
-    let kind = if pr {
-        crate::RepositoryList::PullRequests
-    } else {
-        crate::RepositoryList::Issues
-    };
-    if input.cli.is_some() {
+    if let Some(fields) = input.cli.as_deref() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
@@ -258,7 +259,12 @@ pub(crate) fn run(
             |row| row["id"].as_u64().map(|id| id.to_string()),
             project,
         )?;
-        Ok(pages.repository(kind, &input.owner, &input.repo, None))
+        Ok(pages.repository(
+            kind,
+            &input.owner,
+            &input.repo,
+            crate::RepositoryOutput::Cli(fields),
+        ))
     } else {
         let (page, per_page) = crate::validate_page(input.page, input.per_page)?;
         let per_page = per_page.unwrap_or(20);
@@ -285,7 +291,7 @@ pub(crate) fn run(
             kind,
             &input.owner,
             &input.repo,
-            Some((page, next)),
+            crate::RepositoryOutput::Direct { page, next },
         ))
     }
 }

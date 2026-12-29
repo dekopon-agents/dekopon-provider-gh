@@ -24,7 +24,7 @@
 //! component bindings contain `unsafe` by construction. No hand-written code here is unsafe.
 
 use crate::error::ProviderError;
-use crate::report::{More, Pages, Report, RepositoryList};
+use crate::report::{More, Pages, Report, RepositoryList, RepositoryOutput};
 use dekopon_provider_sdk::CapabilityId;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{Header, HttpError, HttpErrorCode, Request, Response, method};
@@ -294,15 +294,15 @@ where
         ids::RUN_FORCE_CANCEL => action_writes::run(ids::RUN_FORCE_CANCEL, input, base, send),
         ids::RUN_CANCEL => action_writes::run(ids::RUN_CANCEL, input, base, send),
         ids::RUN_LIST => actions::list(input, base, send).and_then(Report::complete),
-        ids::RUN_READ => actions::read(input, base, send),
+        ids::RUN_READ => actions::read(input, base, send).and_then(Report::complete),
         ids::CONTENT_READ => content::read(input, base, send).and_then(Report::complete),
         ids::BRANCH_CREATE => proposals::branch(input, base, send),
         ids::COMMIT_CREATE => proposals::commit(input, base, send),
         ids::PR_CREATE => proposals::pull(input, base, send),
         ids::CONTENT_WRITE => content_write::write(input, base, send),
         ids::PR_LIST => pulls::list(input, base, send).and_then(Report::complete),
-        ids::PR_LINKED => pulls::read_linked(input, base, send),
-        ids::PR_READ => pulls::read(input, base, send),
+        ids::PR_LINKED => pulls::read_linked(input, base, send).and_then(Report::complete),
+        ids::PR_READ => pulls::read(input, base, send).and_then(Report::complete),
         ids::PR_DIFF => pulls::diff(input, base, send),
         ids::PR_STATUS => pulls::status(input, base, send),
         ids::PR_APPROVE => reviews::approve(input, base, send),
@@ -323,7 +323,7 @@ where
         ids::USER_READ => repos::user(input, base, send),
         ids::USER_SELF_READ => repos::self_user(input, base, send),
         ids::AUTH_STATUS => auth::status(input, base, send),
-        ids::ISSUE_READ => issues::read(input, base, send),
+        ids::ISSUE_READ => issues::read(input, base, send).and_then(Report::complete),
         ids::ISSUE_LIST => issues::list(input, base, send).and_then(Report::complete),
         ids::ISSUE_COMMENT_EDIT => issue_comments::edit(input, base, send),
         ids::ISSUE_COMMENT_DELETE => issue_comments::delete(input, base, send),
@@ -1087,25 +1087,25 @@ fn send_get(
     Ok(response)
 }
 
-fn view_items(
+fn view_comments(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
     path: &str,
-    required: &[&str],
-) -> Result<Vec<Value>, ProviderError> {
+    report: &mut Report,
+) -> Result<(), ProviderError> {
     let response = send_get(send, url(base, path)?, ACCEPT_JSON)?;
-    if header_values(&response, "link").next().is_some() {
-        return Err(invalid_response());
-    }
     let items = decode::<Vec<Value>>(&response.body)?;
-    if items.len() > 100
-        || items
-            .iter()
-            .any(|item| required.iter().any(|key| item[*key].is_null()))
-    {
+    if items.len() > MAX_REST_PAGE || items.iter().any(|item| item["created_at"].is_null()) {
         return Err(invalid_response());
     }
-    Ok(items)
+    if has_next_link(&response) {
+        report.first_page("comments", items.len());
+    }
+    report.value["comments"] = Value::Array(items.into_iter().map(|comment| json!({
+        "author": comment["user"]["login"].as_str().map(|login| json!({"login": login})),
+        "body": comment["body"], "createdAt": comment["created_at"]
+    })).collect());
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

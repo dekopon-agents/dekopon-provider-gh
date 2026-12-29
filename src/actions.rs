@@ -707,7 +707,7 @@ pub(crate) fn read(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input: ReadInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     input.validate()?;
     let max = if input.job.is_some() {
@@ -787,6 +787,7 @@ pub(crate) fn read(
     let mut sum = 0i64;
     let mut completed = 0usize;
     let mut annotation_requests = 0;
+    let mut refusal = None;
     for raw in raw_jobs {
         let mut job = job_row(&raw, &run)?;
         if let Some(seconds) = job["durationSeconds"].as_i64() {
@@ -797,13 +798,27 @@ pub(crate) fn read(
             || job["conclusion"] == "timed_out"
             || job["conclusion"] == "startup_failure"
         {
-            let (annotations, ac) =
-                annotations(&mut reads, &root, &raw, &run, &mut annotation_requests)?;
+            let (annotations, ac) = if refusal.is_some() {
+                let mut skipped = Coverage::default();
+                skipped.mark("skipped-after-refusal");
+                (Vec::new(), skipped)
+            } else {
+                annotations(&mut reads, &root, &raw, &run, &mut annotation_requests)?
+            };
             if !ac.reasons.is_empty() {
                 coverage.mark("annotations-incomplete");
             }
             job["annotations"] = json!(annotations);
             job["annotationCoverage"] = ac.json();
+            if let Some(error) = ac.page_error {
+                refusal = Some(ProviderError::new(
+                    "forbidden",
+                    format!(
+                        "annotations for job {} could not be read: {error}",
+                        job["databaseId"]
+                    ),
+                ));
+            }
         }
         jobs.push(job);
     }
@@ -820,7 +835,9 @@ pub(crate) fn read(
         "attempt-jobs"
     });
     run["requestsUsed"] = json!(reads.used);
-    Ok(run)
+    let mut report = crate::Report::from(run);
+    report.failure = refusal;
+    Ok(report)
 }
 #[derive(Debug)]
 pub(crate) enum LogMetadataError {
@@ -1019,7 +1036,19 @@ fn annotations(
     }
     let id = check_id(raw, root)?;
     *used += 1;
-    let check = reads.value(&format!("{root}/check-runs/{id}"))?;
+    let mut request = |path: &str, coverage: &mut Coverage| match reads.get(path) {
+        Ok(response) => Ok(Some(response)),
+        Err(error) if error.forbidden() => {
+            coverage.mark("page-failed");
+            coverage.page_error = Some(error);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    };
+    let Some(response) = request(&format!("{root}/check-runs/{id}"), &mut coverage)? else {
+        return Ok((result, coverage));
+    };
+    let check: Value = crate::decode(&response.body)?;
     if positive(&check, "id")? != id || check["head_sha"] != run["headSha"] {
         return Err(invalid_response());
     }
@@ -1034,9 +1063,14 @@ fn annotations(
             break;
         }
         *used += 1;
-        let response = reads.get(&format!(
-            "{root}/check-runs/{id}/annotations?per_page=100&page={page}"
-        ))?;
+        let Some(response) = request(
+            &format!("{root}/check-runs/{id}/annotations?per_page=100&page={page}"),
+            &mut coverage,
+        )?
+        else {
+            coverage.returned = result.len();
+            return Ok((result, coverage));
+        };
         let rows: Vec<Value> = crate::decode(&response.body)?;
         if rows.len() > 100 {
             return Err(invalid_response());
@@ -1085,7 +1119,7 @@ pub(crate) fn execute(
     let report = if id == crate::ids::RUN_LIST {
         list(input, base, send)?
     } else {
-        read(input, base, send)?.into()
+        read(input, base, send)?
     };
     let value = &report.value;
     let rendered = match selection.as_deref() {
@@ -1301,7 +1335,7 @@ pub(crate) fn view_args(command: Command) -> Command {
                 .short('j')
                 .value_parser(clap::value_parser!(u64).range(1..)),
         )
-        .after_help("Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\nLogs share 32 requests. Check stderr for earlier lines and unread jobs.")
+        .after_help("Try gh run view 7 -R o/r. Up to 29 GETs. If Checks access is refused, inspect the jobs and annotationCoverage on exit 3.\nSearch failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\nLogs share 32 requests. Check stderr for earlier lines and unread jobs.")
         .arg(boolean("log", None).help("Print job names and plain log lines, starting with the last 64 KiB per job").conflicts_with_all([
             "log-failed",
             "json",
