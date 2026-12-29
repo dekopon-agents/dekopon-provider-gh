@@ -1121,16 +1121,22 @@ async fn a_direct_pr_diff_has_the_same_guides_in_json_and_is_unchanged_without_a
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guide_lookup_github_refuses_leaves_the_diff_at_status_zero_and_says_why() {
     let (body, folders, guides) = guided_change();
-    for refused in [1, 2] {
+    let no = "guides: lookup failed, HTTP 403: GitHub refused this call. GitHub says: no";
+    let forbidden = json!({"status":403,"headers":{},"body":{"json":{"message":"no"}}});
+    for (refused, reply, notice) in [
+        (1, forbidden.clone(), no),
+        (2, forbidden, no),
+        (
+            2,
+            json!({"status":200,"headers":{"retry-after":"9"},"body":{"json":{"errors":[{"type":"RATE_LIMITED","message":"sample-login"}]}}}),
+            "guides: lookup failed, HTTP 200: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it.",
+        ),
+    ] {
         let mut steps = diff_steps("diff", &body, &folders, &guides);
         steps.truncate(refused + 1);
-        steps[refused]["response"] =
-            json!({"status":403,"headers":{},"body":{"json":{"message":"no"}}});
+        steps[refused]["response"] = reply;
         let output = diff(typed_diff_input(&[]), steps.clone(), true).await;
-        assert_eq!(
-            output,
-            (0, "guides: lookup failed, 403\n".to_owned(), body.clone())
-        );
+        assert_eq!(output, (0, format!("{notice}\n"), body.clone()));
         let (status, _, stdout) = diff(
             json!({"owner":"octo","repo":"hello","number":7}),
             steps,
@@ -1140,7 +1146,7 @@ async fn a_guide_lookup_github_refuses_leaves_the_diff_at_status_zero_and_says_w
         assert_eq!(status, 0);
         assert_eq!(
             serde_json::from_str::<Value>(&stdout).expect("JSON"),
-            json!({"guidesNotice":"guides: lookup failed, 403","diff":body,"diffTruncated":false,"number":7})
+            json!({"guidesNotice":notice,"diff":body,"diffTruncated":false,"number":7})
         );
     }
 }
@@ -1837,7 +1843,7 @@ async fn graphql_rejects_invalid_transport_inputs_and_surfaces_github_errors() {
         vec![exchange("/graphql", "POST", body, bad_response.clone())],
     )
     .await;
-    assert_ne!(status, 0);
+    assert_eq!(status, 3);
     assert_eq!(stderr, "GitHub GraphQL: denied\n");
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
@@ -2248,7 +2254,10 @@ async fn a_branch_list_refuses_bad_input_before_http_and_prints_no_rows_from_a_b
     .await;
     assert_eq!(
         (status, stderr.as_str()),
-        (3, "not found, or not visible to this credential\n")
+        (
+            3,
+            "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n"
+        )
     );
     assert!(stdout.is_empty());
 }
@@ -2384,11 +2393,15 @@ async fn label_edits_stop_at_an_issue_failed_read_or_wrong_pull_number() {
     use labels::*;
     for id in [ADD, REMOVE] {
         for (status, number, message) in [
-            (404, 7, "not found, or not visible to this credential\n"),
+            (
+                404,
+                7,
+                "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n",
+            ),
             (
                 401,
                 7,
-                "credential rejected: expired, revoked or malformed\n",
+                "HTTP 401: credential rejected: expired, revoked or malformed; GitHub gave no reason.\n",
             ),
             (200, 8, "endpoint returned an invalid resource\n"),
         ] {
@@ -2415,7 +2428,10 @@ async fn a_404_on_the_first_label_delete_reports_skips_once_and_stops_before_the
     )
     .await;
     assert_eq!(status, 3);
-    assert_eq!(stderr, "not found, or not visible to this credential\n");
+    assert_eq!(
+        stderr,
+        "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n"
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
         json!({"done":[],"alreadyAbsent":["missing"],"failed":"a"})
@@ -2441,7 +2457,10 @@ async fn label_removal_needs_evidence_to_skip_and_a_delete_404_stops_the_batch()
         )
         .await;
         assert_eq!(status, 3);
-        assert_eq!(stderr, "not found, or not visible to this credential\n");
+        assert_eq!(
+            stderr,
+            "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n"
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&stdout).unwrap(),
             json!({"done":["first"],"failed":"second","alreadyAbsent":[]})

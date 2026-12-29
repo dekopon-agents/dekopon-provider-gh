@@ -573,22 +573,32 @@ async fn incomplete_jobs_keep_rows_and_name_partial_time_instead_of_claiming_a_t
     assert_eq!(value["coverage"]["total_count"], 8);
     assert_eq!(value["jobDurationCoverage"]["completedJobs"], 1);
 }
+const THROTTLED_429: &str = "HTTP 429: GitHub is throttling this login. It asks for at least one minute before the next request. Every agent on this login shares it.\n";
+const THROTTLED_403: &str = "HTTP 403: GitHub is throttling this login. It asks for at least one minute before the next request. Every agent on this login shares it.\n";
+
 #[test]
 fn http_script_distinguishes_permission_ambiguous_not_found_and_rate_limit() {
-    for (status, headers, message) in [
+    for (status, headers, exit, message) in [
         (
             403,
             vec![],
-            "credential is not permitted to read Actions or Checks\n",
+            3,
+            "HTTP 403: GitHub refused this call. GitHub gave no reason.\n",
         ),
-        (404, vec![], "not found or not accessible\n"),
-        (429, vec![], "endpoint rate limit is exhausted\n"),
+        (
+            404,
+            vec![],
+            3,
+            "HTTP 404: not found or not accessible; GitHub gave no reason.\n",
+        ),
+        (429, vec![], 75, THROTTLED_429),
         (
             403,
             vec![
                 dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "0").unwrap(),
             ],
-            "endpoint rate limit is exhausted\n",
+            75,
+            THROTTLED_403,
         ),
     ] {
         let h = Harness::<Gh>::get(component()).http(HttpScript::new(
@@ -608,7 +618,7 @@ fn http_script_distinguishes_permission_ambiguous_not_found_and_rate_limit() {
                 json!({"owner":"octo","repo":"hello","runId":7}),
             )
             .unwrap();
-        assert_eq!(output.status, 3);
+        assert_eq!(output.status, exit);
         assert_eq!(output.stderr, message);
         assert_eq!(output.http_calls.len(), 1);
         let req = output.http_request.unwrap();
@@ -1051,7 +1061,10 @@ async fn later_run_attempt_and_job_404s_use_the_same_ambiguous_outcome() {
         )
         .await;
         assert_eq!(status, 3);
-        assert_eq!(error, "not found or not accessible\n");
+        assert_eq!(
+            error,
+            "HTTP 404: not found or not accessible; GitHub gave no reason.\n"
+        );
         assert!(out.is_empty());
     }
 }
@@ -1224,7 +1237,25 @@ async fn an_explicitly_selected_disabled_workflow_lists_its_runs_without_all() {
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplete() {
-    for (failure, only_disabled) in [(false, false), (true, false), (true, true)] {
+    for (http, only_disabled, exit, code, line) in [
+        (200, false, 0, "", ""),
+        (
+            503,
+            true,
+            3,
+            "unexpected-status",
+            "HTTP 503: GitHub failed, not your request; running it again may work\n",
+        ),
+        (
+            502,
+            false,
+            75,
+            "unexpected-status",
+            "HTTP 502: GitHub failed, not your request. Wait 8 s before the next request.\n",
+        ),
+        (429, false, 75, "rate-limited", THROTTLED_429),
+    ] {
+        let failure = http != 200;
         let mut disabled = run_body(2);
         disabled["id"] = json!(8);
         disabled["workflow_id"] = json!(10);
@@ -1241,7 +1272,10 @@ async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplet
         );
         second["response"]["headers"]["link"] = json!("<https://ignored.test/next>; rel=\"next\"");
         if failure {
-            second["response"]["status"] = json!(503);
+            second["response"]["status"] = json!(http);
+            if http == 502 {
+                second["response"]["headers"]["Retry-After"] = json!("8");
+            }
         }
         let (status, error, out) = invoke(
             "gh.run.list",
@@ -1249,7 +1283,7 @@ async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplet
             vec![get(ROOT, json!({"id":42})), workflows(), first, second],
         )
         .await;
-        assert_eq!(status, if failure { 3 } else { 0 }, "{error}");
+        assert_eq!((status, error.as_str()), (exit, line));
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
             v["runs"].as_array().unwrap().len(),
@@ -1264,7 +1298,7 @@ async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplet
         assert_eq!(v["coverage"]["incomplete"], failure);
         if failure {
             assert_eq!(v["coverage"]["reasons"], json!(["page-failed"]));
-            assert_eq!(v["coverage"]["pageError"], "unexpected-status");
+            assert_eq!(v["coverage"]["pageError"], code);
         } else {
             assert_eq!(v["coverage"]["notes"], json!(["limit"]));
         }
@@ -2028,70 +2062,81 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
             api_then(api(410, &[], vec![])),
             any(),
             "expired-logs",
-            "expired-logs\n",
+            "HTTP 410: the job logs have expired; GitHub gave no reason.\n",
             0,
         ),
         (
             api_then(api(401, &[], vec![])),
             any(),
             "unauthorized",
-            "credential rejected: expired, revoked or malformed\n",
+            "HTTP 401: credential rejected: expired, revoked or malformed; GitHub gave no reason.\n",
             0,
         ),
         (
             api_then(api(500, &[], vec![])),
             any(),
             "unexpected-status",
-            "endpoint returned an unexpected status\n",
+            "HTTP 500: GitHub failed, not your request; running it again may work\n",
             0,
         ),
         (
             api_then(api(403, &[], vec![])),
             any(),
             "permission-denied",
-            "permission-denied\n",
+            "HTTP 403: GitHub refused this call. GitHub gave no reason.\n",
             0,
         ),
         (
             api_then(api(404, &[], vec![])),
             any(),
             "not-found-or-not-visible",
-            "not-found-or-not-visible\n",
+            "HTTP 404: job logs not found or not visible to this login; GitHub gave no reason.\n",
             0,
         ),
         (
             api_then(api(403, &[("x-ratelimit-remaining", "0")], vec![])),
             any(),
             "rate-limited",
-            "rate-limited\n",
+            THROTTLED_403,
+            0,
+        ),
+        (
+            api_then(api(
+                403,
+                &[("x-ratelimit-remaining", "3")],
+                br#"{"message":"You have exceeded a secondary rate limit"}"#.to_vec(),
+            )),
+            any(),
+            "rate-limited",
+            THROTTLED_403,
             0,
         ),
         (
             api_then(api(429, &[], vec![])),
             any(),
             "rate-limited",
-            "rate-limited\n",
+            THROTTLED_429,
             0,
         ),
         (
             api_then(api(301, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "redirect-refused\n",
+            "HTTP 301: GitHub redirected this request\n",
             0,
         ),
         (
             api_then(api(303, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "redirect-refused\n",
+            "HTTP 303: GitHub redirected this request\n",
             0,
         ),
         (
             api_then(api(307, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "redirect-refused\n",
+            "HTTP 307: GitHub redirected this request\n",
             0,
         ),
         (
@@ -2160,7 +2205,7 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
         assert_eq!(call.rejection, None, "{outcome}");
         assert_eq!(
             (call.status, call.stderr.as_str()),
-            (3, stderr),
+            (if outcome == "rate-limited" { 75 } else { 3 }, stderr),
             "{outcome}"
         );
         assert!(call.output.is_empty());
@@ -2481,7 +2526,7 @@ async fn a_later_log_error_preserves_the_tail_and_its_retry_command() {
     assert_eq!(call.output, labelled("build", &log[34_500..]));
     let command = call
         .stderr
-        .strip_suffix("\nexpired-logs\n")
+        .strip_suffix("\nHTTP 410: the job logs have expired; GitHub gave no reason.\n")
         .unwrap()
         .strip_prefix("build: 34500 bytes missing. ")
         .unwrap();
@@ -2629,7 +2674,9 @@ async fn a_failed_download_keeps_its_own_error_and_still_names_the_running_job()
     assert_eq!(call.output, "");
     assert_eq!(
         call.stderr,
-        unread("--log-failed", 1) + &unread("--log-failed", 0) + "expired-logs\n"
+        unread("--log-failed", 1)
+            + &unread("--log-failed", 0)
+            + "HTTP 410: the job logs have expired; GitHub gave no reason.\n"
     );
 }
 
@@ -3222,6 +3269,34 @@ async fn b4b_workflow_and_cache_list_flags_preserve_typed_filters_and_exact_quer
     }
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_delete_by_cache_key_may_have_taken_effect() {
+    let (exit, error, out) = invoke(
+        "gh.cache.delete",
+        json!({"owner":"octo","repo":"hello","key":"build-linux"}),
+        vec![
+            get(ROOT, json!({"id":42})),
+            get(
+                &format!("{ROOT}/actions/caches?key=build-linux&page=1&per_page=100"),
+                json!({"total_count":1,"actions_caches":[b4b_cache(5)]}),
+            ),
+            b4b_write(
+                &format!("{ROOT}/actions/caches?key=build-linux"),
+                "DELETE",
+                Value::Null,
+                502,
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(exit, 5);
+    assert_eq!(
+        error,
+        "write outcome is unknown, read state first (HTTP 502)\n"
+    );
+    assert!(out.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn b4b_cache_deletes_pre_read_ids_and_bound_all_before_the_first_write() {
     for flags in [
         vec!["5"],
@@ -3363,13 +3438,17 @@ async fn b4b_invalid_inputs_and_refused_workflow_web_never_send_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
     for id in ["gh.run.cancel", "gh.run.force-cancel"] {
-        let (status, _, out) = invoke(
+        let (status, error, out) = invoke(
             id,
             json!({"owner":"octo","repo":"hello","runId":7}),
             start(),
         )
         .await;
         assert_eq!(status, 3);
+        assert_eq!(
+            error,
+            "run 7 already completed (failure); nothing to cancel\n"
+        );
         assert!(out.is_empty());
     }
     let (status, error, out) = invoke(
@@ -3381,7 +3460,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
     assert_eq!(status, 1);
     assert_eq!(error, "run head differs from expected SHA\n");
     assert!(out.is_empty());
-    for (id, extra, run, job) in [
+    for (id, extra, run, job, expected) in [
         (
             "gh.run.rerun",
             json!({}),
@@ -3392,6 +3471,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
                 run
             },
             None,
+            "run 7 is in_progress; wait for completion before trying again\n",
         ),
         (
             "gh.run.delete",
@@ -3403,6 +3483,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
                 run
             },
             None,
+            "run 7 is queued; wait for completion before trying again\n",
         ),
         (
             "gh.run.rerun",
@@ -3413,12 +3494,25 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
                 run
             },
             None,
+            "run 7 succeeded; no failed jobs to rerun\n",
         ),
         (
             "gh.run.rerun",
             json!({"job":11}),
             run_body(2),
             Some(job_body(1, false)),
+            "endpoint returned an invalid resource\n",
+        ),
+        (
+            "gh.run.rerun",
+            json!({"job":11}),
+            run_body(2),
+            Some({
+                let mut job = job_body(2, false);
+                job["status"] = json!("queued");
+                job
+            }),
+            "job 11 is queued; wait for completion before rerunning\n",
         ),
     ] {
         let mut input = json!({"owner":"octo","repo":"hello","runId":7});
@@ -3430,12 +3524,9 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
             get(ROOT, json!({"id":42})),
             get(&format!("{ROOT}/actions/runs/7"), run),
         ];
-        let expected = if let Some(job) = job {
+        if let Some(job) = job {
             steps.push(get(&format!("{ROOT}/actions/jobs/11"), job));
-            "endpoint returned an invalid resource\n"
-        } else {
-            "operation does not apply to the observed target state\n"
-        };
+        }
         let (status, error, out) = invoke(id, input, steps).await;
         assert_eq!(status, 3, "{id}: {error}");
         assert_eq!(error, expected);
@@ -3446,7 +3537,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
         ("gh.workflow.disable", "disabled_manually"),
         ("gh.workflow.run", "disabled_manually"),
     ] {
-        let (status, _, out) = invoke(
+        let (status, error, out) = invoke(
             id,
             json!({"owner":"octo","repo":"hello","workflow":9}),
             vec![
@@ -3456,22 +3547,28 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
         )
         .await;
         assert_eq!(status, 3);
+        assert_eq!(
+            error,
+            format!("workflow 9 is already {state}; nothing was changed\n")
+        );
         assert!(out.is_empty());
     }
 }
 #[test]
 fn b4b_component_http_script_preserves_permission_rate_limit_and_redirect_refusals() {
-    for (status, expected) in [
+    for (status, exit, expected) in [
         (
             403,
-            "repository is invisible or Actions permission is insufficient\n",
+            3,
+            "HTTP 403: GitHub refused this call. GitHub gave no reason.\n",
         ),
         (
             404,
-            "repository is invisible or Actions permission is insufficient\n",
+            3,
+            "HTTP 404: repository not found or not visible to this login; GitHub gave no reason.\n",
         ),
-        (429, "Actions rate limit is exhausted\n"),
-        (302, "GitHub returned an unexpected HTTP status\n"),
+        (429, 75, THROTTLED_429),
+        (302, 3, "HTTP 302: GitHub redirected this request\n"),
     ] {
         let h = Harness::<Gh>::get(component()).http(HttpScript::new(
             "localhost",
@@ -3490,10 +3587,8 @@ fn b4b_component_http_script_preserves_permission_rate_limit_and_redirect_refusa
                 json!({"owner":"octo","repo":"hello","workflow":9}),
             )
             .unwrap();
-        assert_eq!(output.status, 3);
-        if status != 302 {
-            assert_eq!(output.stderr, expected);
-        }
+        assert_eq!(output.status, exit);
+        assert_eq!(output.stderr, expected);
         assert_eq!(output.http_calls.len(), 1);
         let req = output.http_request.unwrap();
         assert_eq!(req.uri, format!("{base}{ROOT}"));
@@ -3537,31 +3632,49 @@ async fn b4b_recorded_empty_scratch_reads_replay_without_claiming_a_workflow_exi
     )
     .await;
     assert_eq!(status, 3);
-    assert_eq!(error, "Actions target was not found\n");
+    assert_eq!(error, "HTTP 404: Actions target was not found\n");
     assert!(out.is_empty());
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write_or_echo_github_text() {
-    for (status, expected) in [
+async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write() {
+    for (status, expected_exit, expected) in [
         (
             403,
-            "repository is invisible or Actions permission is insufficient\n",
+            3,
+            "HTTP 403: GitHub refused this call. GitHub says: Invalid branch\n",
         ),
-        (404, "Actions target was not found\n"),
+        (
+            404,
+            3,
+            "HTTP 404: Actions target was not found; GitHub says: Invalid branch\n",
+        ),
         (
             409,
-            "operation does not apply to the observed target state\n",
+            3,
+            "HTTP 409: operation does not apply to the observed target state; GitHub gave no reason.\n",
         ),
-        (422, "GitHub rejected the workflow inputs\n"),
-        (429, "Actions rate limit is exhausted\n"),
+        (
+            422,
+            3,
+            "HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch\n",
+        ),
+        (429, 75, THROTTLED_429),
+        (
+            502,
+            5,
+            "write outcome is unknown, read state first (HTTP 502)\n",
+        ),
     ] {
-        let mut write = exchange(
+        let mut write = b4b_write(
             &format!("{ROOT}/actions/workflows/9/dispatches"),
             "POST",
             json!({"ref":"main","inputs":{}}),
-            json!({"message":"untrusted\u{1b}".repeat(10000)}),
+            status,
         );
-        write["response"]["status"] = json!(status);
+        if status != 409 {
+            write["response"]["body"] =
+                json!({"json":{"message":"Invalid\nbranch\u{1b}","private":"SENTINEL"}});
+        }
         let (exit, error, out) = invoke(
             "gh.workflow.run",
             json!({"owner":"octo","repo":"hello","workflow":9}),
@@ -3575,7 +3688,7 @@ async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write_or_echo_gi
             ],
         )
         .await;
-        assert_eq!(exit, 3);
+        assert_eq!(exit, expected_exit);
         assert_eq!(error, expected);
         assert!(out.is_empty());
     }
@@ -3588,7 +3701,10 @@ async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write_or_echo_gi
     )
     .await;
     assert_eq!(status, 3);
-    assert_eq!(error, "Actions target was not found\n");
+    assert_eq!(
+        error,
+        "HTTP 404: Actions target was not found; GitHub gave no reason.\n"
+    );
     assert!(out.is_empty());
 }
 #[tokio::test(flavor = "multi_thread")]

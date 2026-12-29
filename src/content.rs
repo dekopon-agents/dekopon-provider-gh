@@ -116,8 +116,14 @@ pub(crate) fn read(
     let response = send(request).map_err(|error| http_failed(error.code))?;
     match response.status {
         200 => {}
-        404 => return Err(not_found(&input, lookup(&input, base, send))),
-        _ => return Err(status_error(&response)),
+        404 => {
+            return Err(status_error(
+                &response,
+                crate::Access::Read,
+                Some(not_found(&input, lookup(&input, base, send))),
+            ));
+        }
+        _ => return Err(status_error(&response, crate::Access::Read, None)),
     }
 
     let value = serde_json::from_slice::<Value>(&response.body)
@@ -161,7 +167,7 @@ fn lookup(
     match response.status {
         200 => {}
         404 => return Lookup::Unseen,
-        _ => return Lookup::Failed(status_error(&response)),
+        _ => return Lookup::Failed(status_error(&response, crate::Access::Read, None)),
     }
     let endpoint = format!("GET {route}");
     match repository(&input.repo, &response.body) {
@@ -816,7 +822,7 @@ mod tests {
         assert_eq!(error.code(), "not-found");
         assert_eq!(
             error.message(),
-            "octo/hello is visible to this credential, but path src/gone.rs is not at ref feature/x (default branch main): check the path and the ref"
+            "HTTP 404: octo/hello is visible to this credential, but path src/gone.rs is not at ref feature/x (default branch main): check the path and the ref"
         );
 
         let error = counted(
@@ -832,7 +838,7 @@ mod tests {
         .expect_err("empty repository has no root");
         assert_eq!(
             error.message(),
-            "octo/hello is visible to this credential, but the repository root is not on the default branch main: check the path"
+            "HTTP 404: octo/hello is visible to this credential, but the repository root is not on the default branch main: check the path; GitHub says: This repository is empty."
         );
     }
 
@@ -849,13 +855,13 @@ mod tests {
         assert_eq!(error.code(), "not-found");
         assert_eq!(
             error.message(),
-            "this credential does not see repository octo/hello: check the owner and name, and the credential's repository access"
+            "HTTP 404: this credential does not see repository octo/hello: check the owner and name, and the credential's repository access"
         );
     }
 
     #[test]
     fn a_lookup_that_fails_another_way_keeps_the_ambiguous_answer_and_says_why() {
-        let ambiguous = "not found, or not visible to this credential; the repository lookup that would tell which failed: ";
+        let ambiguous = "HTTP 404: not found, or not visible to this credential; the repository lookup that would tell which failed: ";
         for (reply, cause) in [
             (
                 crate::testutil::response_with_headers(
@@ -863,11 +869,15 @@ mod tests {
                     &[("x-accepted-github-permissions", "metadata=read")],
                     &json!({}),
                 ),
-                "credential lacks a permission this call needs; GitHub accepts: metadata=read",
+                "HTTP 403: GitHub refused this call. This endpoint accepts: metadata=read. GitHub gave no reason.",
+            ),
+            (
+                json_response(429, &json!({})),
+                "HTTP 429: GitHub is throttling this login. It asks for at least one minute before the next request. Every agent on this login shares it.",
             ),
             (
                 json_response(500, &json!({})),
-                "endpoint returned an unexpected status",
+                "HTTP 500: GitHub failed, not your request; running it again may work",
             ),
             (
                 Err(dekopon_provider_sdk::provider::HttpError {
@@ -886,12 +896,18 @@ mod tests {
             ),
         ] {
             let error = counted(
-                vec![(READ, json_response(404, &json!({}))), (LOOKUP, reply)],
+                vec![(READ, json_response(404, &json!({"message":"Not Found"}))), (LOOKUP, reply)],
                 json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
             )
             .expect_err("missing path fails");
             assert_eq!(error.code(), "not-found");
             assert_eq!(error.message(), format!("{ambiguous}{cause}"));
+            assert_eq!(
+                dekopon_provider_sdk::provider::Failure::code(&error)
+                    .status()
+                    .get(),
+                3
+            );
         }
     }
 

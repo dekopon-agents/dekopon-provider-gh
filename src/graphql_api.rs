@@ -261,6 +261,8 @@ pub(crate) fn execute(
         }
         let response = crate::graphql::post(&payload.query, request, send)?;
         let envelope: Value = crate::decode(&response.body)?;
+        let reported = envelope["errors"].as_array().map_or(&[][..], Vec::as_slice);
+        crate::graphql::check_rate_limit(&response, reported)?;
         let errors = envelope
             .get("errors")
             .is_some_and(|e| !e.as_array().is_some_and(Vec::is_empty));
@@ -295,9 +297,7 @@ pub(crate) fn execute(
         }
         first = false;
         if errors {
-            return Err(crate::graphql::reported(
-                envelope["errors"].as_array().map_or(&[], Vec::as_slice),
-            ));
+            return Err(crate::graphql::reported(reported));
         }
         let Some(cursor) = cursor else { return Ok(()) };
         if !seen.insert(cursor.to_owned())

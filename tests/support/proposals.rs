@@ -411,12 +411,13 @@ async fn only_confirmed_ref_conflicts_report_exists_or_moved_and_no_write_retrie
     let commit = proposal(COMMIT, &commit_args(HEAD), true).await;
     let stdin = files(json!([{"path":"old","delete":true}]));
     let tree = json!([{"path":"old","type":"blob","mode":"100644","sha":null}]);
-    let invalid = "endpoint refused the request as invalid; GitHub says: Validation Failed\n";
+    let invalid =
+        "HTTP 422: endpoint refused the request as invalid; GitHub says: Validation Failed\n";
     for (message, status, stderr) in [
         (
             "Reference already exists",
             4,
-            "branch exists; choose a new name or read the existing branch\n",
+            "HTTP 422: branch exists; choose a new name or read the existing branch; GitHub says: Reference already exists\n",
         ),
         ("Validation Failed", 3, invalid),
     ] {
@@ -429,7 +430,7 @@ async fn only_confirmed_ref_conflicts_report_exists_or_moved_and_no_write_retrie
         (
             "Update is not a fast forward",
             4,
-            "branch moved; read it again\n",
+            "HTTP 422: branch moved; read it again; GitHub says: Update is not a fast forward\n",
         ),
         ("Validation Failed", 3, invalid),
     ] {
@@ -487,13 +488,14 @@ async fn a_refused_pull_request_says_githubs_reason_in_one_clean_bounded_line() 
         let mut step = pull_step("body", false);
         step["response"]["status"] = json!(422);
         step["response"]["body"] = body;
-        let stderr = format!("endpoint refused the request as invalid; GitHub says: {reason}\n");
+        let stderr =
+            format!("HTTP 422: endpoint refused the request as invalid; GitHub says: {reason}\n");
         refused(PULL, pull.clone(), None, vec![step], 3, &stderr).await;
     }
     let mut step = pull_step("body", false);
     step["response"]["status"] = json!(422);
     step["response"]["body"] = failed(json!([custom(&"x".repeat(10_000))]));
-    let words = "endpoint refused the request as invalid; GitHub says: ";
+    let words = "HTTP 422: endpoint refused the request as invalid; GitHub says: ";
     let stderr = format!("{words}{}…[truncated]", "x".repeat(1024 - words.len()));
     refused(PULL, pull.clone(), None, vec![step], 3, &stderr).await;
     for body in [
@@ -505,7 +507,7 @@ async fn a_refused_pull_request_says_githubs_reason_in_one_clean_bounded_line() 
         let mut step = pull_step("body", false);
         step["response"]["status"] = json!(422);
         step["response"]["body"] = body;
-        let stderr = "endpoint refused the request as invalid\n";
+        let stderr = "HTTP 422: endpoint refused the request as invalid; GitHub gave no reason.\n";
         refused(PULL, pull.clone(), None, vec![step], 3, stderr).await;
     }
 }
@@ -513,7 +515,8 @@ async fn a_refused_pull_request_says_githubs_reason_in_one_clean_bounded_line() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_branch_or_commit_says_githubs_reason_at_every_write() {
     let reply = json!({"message":"Validation Failed","errors":[{"code":"custom","message":"Refused by a rule"}]});
-    let stderr = "endpoint refused the request as invalid; GitHub says: Refused by a rule\n";
+    let stderr =
+        "HTTP 422: endpoint refused the request as invalid; GitHub says: Refused by a rule\n";
     let branch = proposal(
         BRANCH,
         &["repo", "create-branch", HEAD, "-R", REPO, "--from", SHA],

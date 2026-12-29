@@ -369,7 +369,14 @@ pub(crate) fn run(
         || (id == crate::ids::WORKFLOW_DISABLE && !active)
         || (id == crate::ids::WORKFLOW_RUN && !active)
     {
-        return Err(Outcome::Conflict.into());
+        let state = workflow["state"].as_str().ok_or_else(invalid_response)?;
+        return Err(ProviderError::new(
+            "actions-conflict",
+            format!(
+                "workflow {} is already {state}; nothing was changed",
+                workflow["id"]
+            ),
+        ));
     }
     let (method, suffix, body) = match id {
         crate::ids::WORKFLOW_ENABLE => ("PUT", "enable", None),

@@ -55,19 +55,18 @@ from create to overwrite. Unrelated commits may advance the branch.
 Success returns owner, repo, path, branch, blobSha and commitSha, never submitted content.
 Failures leave stdout empty. Use exit status plus stderr, not a named broker detail code:
 
-- Exit 4: `file write refused: content conflict or repository rule violation` (HTTP 409,
-  internal name `content-conflict`). GitHub documents repository-rule violations as well as
-  basic conflicts under 409; this does not establish a SHA mismatch.
-- Exit 3: definitive API refusals, distinguished by stderr: `credential is not permitted to
-  make this call` (403 without permission headers), `not found, or not visible to this credential`
-  (404), or `endpoint refused the request as invalid` (422). Other exit-3 messages for 401,
-  rate limiting, or permission/scope diagnostics are also definitive API refusals.
-- Exit 5: `file write outcome is unknown; read state before deciding what to do next`
-  (transport failure or unconfirmed/unreadable HTTP reply, internal name `write-outcome-unknown`).
-  This includes HTTP 408/499, every 5xx response such as 500/502/503/504, and unexpected success
-  or redirect responses; none establishes the write's final effect. A confirmed 201 create or
-  200 update whose reply cannot be decoded or whose path/type/identifiers fail validation is also
-  unknown: the commit may have happened even though the provider cannot report it.
+- Exit 4 means `HTTP 409: GitHub refused the file write; nothing was written. GitHub gave no reason.`
+  A repository rule can also cause this conflict. Check the reason before assuming a SHA mismatch.
+- Exit 3 covers definitive refusals such as
+  `HTTP 403: GitHub refused this call. GitHub gave no reason.`,
+  `HTTP 404: not found, or not visible to this credential` or
+  `HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch`.
+  Check the reason and any accepted permissions or scopes GitHub lists.
+- Exit 75 reports a shared rate limit and how long to wait.
+- Exit 5 means the write may have happened. HTTP 408, 499, 5xx, redirects and unexpected
+  successes give a status such as `write outcome is unknown, read state first (HTTP 502)`.
+  Transport failure or an unreadable or inconsistent success gives
+  `file write outcome is unknown; read state before deciding what to do next`.
 
 A broker-side operation timeout is a broker failure without an exit status and must also be
 treated as unknown. Read state before deciding what to do next; never blindly retry an unknown

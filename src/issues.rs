@@ -303,7 +303,7 @@ pub(crate) fn comment(
     let response = send(github_json_request(method::POST, uri, &body)?)
         .map_err(|error| crate::write_failed(error.code))?;
     if response.status != 201 {
-        return Err(status_error(&response));
+        return Err(status_error(&response, crate::Access::Write, None));
     }
 
     let comment = decode::<RawComment>(&response.body)?;

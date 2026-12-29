@@ -32,6 +32,7 @@ impl WriteOutcome {
 #[derive(Debug)]
 enum ErrorCode {
     Existing(&'static str),
+    RetryAfter,
     Write(WriteOutcome),
 }
 
@@ -40,6 +41,7 @@ impl ErrorCode {
     fn label(&self) -> &str {
         match self {
             Self::Existing(code) => code,
+            Self::RetryAfter => "unexpected-status",
             Self::Write(outcome) => outcome.label(),
         }
     }
@@ -58,6 +60,36 @@ impl ProviderError {
             message: message.into(),
         }
     }
+    pub(crate) fn http(mut self, status: u16, detail: Option<&str>) -> Self {
+        self.message = format!("HTTP {status}: {}", self.message);
+        if let Some(detail) = detail {
+            self.message.push_str(if self.message.ends_with('.') {
+                " "
+            } else {
+                "; "
+            });
+            self.message.push_str(detail);
+        }
+        self
+    }
+    pub(crate) fn retry_after(seconds: u64) -> Self {
+        Self {
+            code: ErrorCode::RetryAfter,
+            message: format!(
+                "GitHub failed, not your request. Wait {seconds} s before the next request."
+            ),
+        }
+    }
+    pub(crate) fn redirected(code: &'static str) -> Self {
+        Self::new(code, "GitHub redirected this request")
+    }
+    pub(crate) fn for_code_search(mut self) -> Self {
+        if let ErrorCode::Existing("rate-limited") = self.code {
+            self.message
+                .push_str(" A git clone searched with rg uses none of it.");
+        }
+        self
+    }
     pub(crate) fn with_context(mut self, context: String) -> Self {
         self.message = format!("{} ({context})", self.message);
         self
@@ -70,9 +102,7 @@ impl ProviderError {
     }
     pub(crate) fn write(outcome: WriteOutcome) -> Self {
         let message = match outcome {
-            WriteOutcome::Conflict => {
-                "file write refused: content conflict or repository rule violation"
-            }
+            WriteOutcome::Conflict => "GitHub refused the file write; nothing was written.",
             WriteOutcome::BranchExists => {
                 "branch exists; choose a new name or read the existing branch"
             }
@@ -103,6 +133,7 @@ impl Failure for ProviderError {
     fn code(&self) -> Code {
         let code = match self.code {
             ErrorCode::Existing(code) => code,
+            ErrorCode::RetryAfter => return Code::new("unexpected-status").exiting(75),
             ErrorCode::Write(outcome) => return outcome.code(),
         };
         match code {
@@ -125,10 +156,12 @@ impl Failure for ProviderError {
             "not-found-or-not-accessible" => Code::new("not-found-or-not-accessible").exiting(3),
             "checks-failed" => Code::new("checks-failed").exiting(1),
             "checks-empty" => Code::new("checks-empty").exiting(1),
-            "unauthorized" | "forbidden" | "not-found" | "unprocessable" | "rate-limited"
-            | "unexpected-status" | "invalid-response" | "http-failed" | "invalid-request"
-            | "request-ceiling" | "incomplete-results" | "index-ceiling" | "graphql-error"
-            | "diff-too-large" => Code::new(code).exiting(3),
+            "rate-limited" => Code::new(code).exiting(75),
+            "unauthorized" | "forbidden" | "not-found" | "unprocessable" | "unexpected-status"
+            | "invalid-response" | "http-failed" | "invalid-request" | "request-ceiling"
+            | "incomplete-results" | "index-ceiling" | "graphql-error" | "diff-too-large" => {
+                Code::new(code).exiting(3)
+            }
             "unknown-capability" => Code::UNKNOWN_CAPABILITY,
             "actions-conflict" => Code::new("actions-conflict").exiting(3),
             "merge-conflict" => Code::new("merge-conflict"),

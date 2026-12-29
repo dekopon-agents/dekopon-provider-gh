@@ -44,7 +44,7 @@ async fn a_content_404_asks_github_for_the_repository_once_and_says_which_is_mis
     assert_eq!(status, 3);
     assert_eq!(
         stderr,
-        "octo/hello is visible to this credential, but path src/gone.rs is not at ref feature/x (default branch main): check the path and the ref\n"
+        "HTTP 404: octo/hello is visible to this credential, but path src/gone.rs is not at ref feature/x (default branch main): check the path and the ref\n"
     );
     assert!(stdout.is_empty());
 
@@ -66,7 +66,7 @@ async fn a_content_404_asks_github_for_the_repository_once_and_says_which_is_mis
     assert_eq!(status, 3);
     assert_eq!(
         stderr,
-        "this credential does not see repository octo/hello: check the owner and name, and the credential's repository access\n"
+        "HTTP 404: this credential does not see repository octo/hello: check the owner and name, and the credential's repository access\n"
     );
     assert!(stdout.is_empty());
 }

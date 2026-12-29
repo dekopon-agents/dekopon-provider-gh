@@ -71,9 +71,9 @@ Examples:
   gh pr diff 12 -R o/r --name-only | wc -l";
 
 const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:
-  \"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.
-  \"this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.
-  \"not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.
+  \"HTTP 404: OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.
+  \"HTTP 404: this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.
+  \"HTTP 404: not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.
 \"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.";
 
 const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
@@ -452,12 +452,17 @@ const AUTH: &[Leaf] = &[Leaf {
     name: "status",
     about: "Read quota, token expiration, and scopes",
     grammar: |command| {
-        command.arg(json_arg()).arg(
-            Arg::new("active")
-                .long("active")
-                .short('a')
-                .action(ArgAction::SetTrue),
-        )
+        command
+            .after_help(
+                "One GET reports the quotas shared by this login. Try gh auth status --json limits",
+            )
+            .arg(json_arg())
+            .arg(
+                Arg::new("active")
+                    .long("active")
+                    .short('a')
+                    .action(ArgAction::SetTrue),
+            )
     },
 }];
 

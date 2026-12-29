@@ -245,9 +245,7 @@ pub(crate) fn run(
         }
         let response = writes::send(&mut reads, "DELETE", &target, None)?;
         if response.status != 200 {
-            return Err(writes::status(&response, false)
-                .map(ProviderError::from)
-                .unwrap_or_else(|| crate::status_error(&response)));
+            return Err(writes::refused(&response, crate::Access::Write, false));
         }
         let response: Value = crate::decode(&response.body)?;
         let caches = response["actions_caches"]

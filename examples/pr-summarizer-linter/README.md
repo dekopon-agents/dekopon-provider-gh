@@ -142,7 +142,8 @@ fields and the authority of mixed selections.
 
 Classic PAT and GitHub App setup, plus the credential error messages, are
 covered in the [provider authentication guide](../../README.md#credentials-and-authentication-status).
-`gh auth status --json limit,remaining,reset` uses the separate read-only `gh.auth.status` capability. This reviewer
+Use `gh auth status --json limit,remaining,reset` for core quota or `gh auth status --json limits`
+for all supplied core, search, code search and GraphQL quotas. Each uses the separate read-only `gh.auth.status` capability. This reviewer
 does not grant it: to enable it, an owner must add it to the catalog and policy and give it its own
 Low-risk, read-only constraint set with the same credential and one GET request. A successful
 quota check does not establish access to a particular repository.
