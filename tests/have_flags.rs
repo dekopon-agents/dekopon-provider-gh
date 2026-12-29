@@ -292,18 +292,38 @@ async fn recorded_have_flags_replay_through_production_capabilities_with_exact_r
                 .replace("\"hello\"", "\"gh-parity-scratch\"");
             steps.extend(serde_json::from_str::<Vec<Value>>(&made_up).expect("lookup"));
         }
-        let (status, stderr, stdout) = invoke(
-            case["capability"].as_str().expect("id"),
-            case["input"].clone(),
-            steps,
-        )
-        .await;
+        let id = case["capability"].as_str().expect("id");
+        let comment = id.starts_with("gh.issue.comment-");
+        if comment {
+            for broken in [
+                json!({"text":"{"}),
+                json!({"json":{"data":{
+                    "updateIssueComment":{"issueComment":{"id":"wrong"}},
+                    "deleteIssueComment":null,
+                    "addComment":{"commentEdge":{"node":{"id":""}}}
+                }}}),
+            ] {
+                let mut failed = steps.clone();
+                failed[1]["response"]["body"] = broken;
+                assert_unknown(id, case["input"].clone(), failed).await;
+            }
+        }
+        let (status, stderr, stdout) = invoke(id, case["input"].clone(), steps).await;
         assert_eq!(
             status,
             case["status"].as_u64().unwrap_or(0) as u8,
             "{}: {stderr}",
             case["name"]
         );
+        if comment {
+            let receipt: Value = serde_json::from_slice(&stdout).expect("comment receipt");
+            let expected = match case["name"].as_str().expect("name") {
+                "create last comment" | "issue comment on merged PR" => Some(json!("created")),
+                "edit-or-create existing comment" => Some(json!("edited")),
+                _ => None,
+            };
+            assert_eq!(receipt.get("action"), expected.as_ref());
+        }
         if case["status"] == 3 {
             assert_eq!(
                 stderr,
@@ -454,26 +474,37 @@ async fn pr_review_approve_runs_two_graphql_posts_and_prints_the_pinned_review()
         panic!("approval must propose a capability")
     };
     assert_eq!(capability.as_str(), "gh.pull-request.approve");
-    let (status, stderr, stdout) = invoke(
-        capability.as_str(),
-        input,
-        vec![
-            approval_lookup_exchange("OPEN", false),
-            exchange(
-                "/graphql",
-                "POST",
-                json!({
-                    "query": "mutation ApprovePullRequest($pullRequestId: ID!, $commitOID: GitObjectID!, $body: String) { addPullRequestReview(input: {pullRequestId: $pullRequestId, commitOID: $commitOID, event: APPROVE, body: $body}) { pullRequestReview { fullDatabaseId state commit { oid } author { login } submittedAt } } }",
-                    "variables": {"pullRequestId":"PR_fixture","commitOID":"a".repeat(40)}
-                }),
-                json!({"data":{"addPullRequestReview":{"pullRequestReview":{
-                    "fullDatabaseId":"4242424242","state":"APPROVED","commit":{"oid":"a".repeat(40)},
-                    "author":{"login":"review-bot"},"submittedAt":"2026-08-16T00:00:00Z"
-                }}}}),
-            ),
-        ],
-    )
-    .await;
+    let mut broken_lookup = approval_lookup_exchange("OPEN", false);
+    broken_lookup["response"]["body"] = json!({"text":"{"});
+    let failure = invoke(capability.as_str(), input.clone(), vec![broken_lookup]).await;
+    assert_eq!(
+        failure,
+        (3, "endpoint returned an invalid resource\n".into(), vec![])
+    );
+    let steps = vec![
+        approval_lookup_exchange("OPEN", false),
+        exchange(
+            "/graphql",
+            "POST",
+            json!({
+                "query": "mutation ApprovePullRequest($pullRequestId: ID!, $commitOID: GitObjectID!, $body: String) { addPullRequestReview(input: {pullRequestId: $pullRequestId, commitOID: $commitOID, event: APPROVE, body: $body}) { pullRequestReview { fullDatabaseId state commit { oid } author { login } submittedAt } } }",
+                "variables": {"pullRequestId":"PR_fixture","commitOID":"a".repeat(40)}
+            }),
+            json!({"data":{"addPullRequestReview":{"pullRequestReview":{
+                "fullDatabaseId":"4242424242","state":"APPROVED","commit":{"oid":"a".repeat(40)},
+                "author":{"login":"review-bot"},"submittedAt":"2026-08-16T00:00:00Z"
+            }}}}),
+        ),
+    ];
+    for broken in [
+        json!({"text":"{"}),
+        json!({"json":{"data":{"addPullRequestReview":null}}}),
+    ] {
+        let mut failed = steps.clone();
+        failed[1]["response"]["body"] = broken;
+        assert_unknown(capability.as_str(), input.clone(), failed).await;
+    }
+    let (status, stderr, stdout) = invoke(capability.as_str(), input, steps).await;
     assert_eq!(status, 0, "{stderr}");
     assert!(stderr.is_empty());
     assert_eq!(
@@ -2166,6 +2197,104 @@ async fn a_comment_whose_connection_drops_after_sending_exits_five_and_says_to_r
         "write outcome is unknown, read state first (protocol)\n"
     );
     assert!(stdout.is_empty());
+}
+
+async fn assert_unknown(id: &str, input: Value, steps: Vec<Value>) {
+    let (status, stderr, stdout) = invoke(id, input, steps).await;
+    assert_eq!(status, 5, "{id}: {stderr}");
+    assert_eq!(
+        stderr,
+        "write outcome is unknown, read state first (endpoint returned an invalid resource)\n"
+    );
+    assert!(stdout.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_rest_write_receipts_are_unknown_but_an_explicit_merge_refusal_is_final() {
+    let lookup = exchange(
+        "/repos/octo/hello/pulls/7",
+        "GET",
+        Value::Null,
+        json!({"number":7,"title":"Review","state":"open","draft":false,"merged":false,
+        "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z",
+        "head":{"ref":"feature","sha":"a".repeat(40)},"base":{"ref":"main","sha":"c".repeat(40)}}),
+    );
+    let input = json!({"owner":"octo","repo":"hello","number":7,"body":"hi"});
+    let mut comment = exchange(
+        "/repos/octo/hello/issues/7/comments",
+        "POST",
+        json!({"body":"hi"}),
+        json!({"id":1,"created_at":""}),
+    );
+    comment["response"]["status"] = json!(201);
+    assert_unknown("gh.issue.comment", input.clone(), vec![comment.clone()]).await;
+    comment["response"]["body"] = json!({"text":"{"});
+    assert_unknown("gh.issue.comment", input.clone(), vec![comment]).await;
+
+    for (id, event) in [
+        ("gh.pull-request.comment", "COMMENT"),
+        ("gh.pull-request.request-changes", "REQUEST_CHANGES"),
+    ] {
+        let mut review = exchange(
+            "/repos/octo/hello/pulls/7/reviews",
+            "POST",
+            json!({"event":event,"commit_id":"a".repeat(40),"body":"hi"}),
+            json!({"id":1,"state":"APPROVED","commit_id":"a".repeat(40)}),
+        );
+        assert_unknown(id, input.clone(), vec![lookup.clone(), review.clone()]).await;
+        review["response"]["body"] = json!({"text":"{"});
+        assert_unknown(id, input.clone(), vec![lookup.clone(), review]).await;
+    }
+
+    let id = "gh.pull-request.merge";
+    let input = json!({"owner":"octo","repo":"hello","number":7,"mergeMethod":"merge"});
+    let mut merge = exchange(
+        "/repos/octo/hello/pulls/7/merge",
+        "PUT",
+        json!({"sha":"a".repeat(40),"merge_method":"merge"}),
+        json!({"merged":false,"message":"Checks\npend\u{7}ing"}),
+    );
+    let result = invoke(id, input.clone(), vec![lookup.clone(), merge.clone()]).await;
+    assert_eq!(
+        result,
+        (
+            1,
+            "GitHub did not merge it: Checks pending\n".into(),
+            vec![]
+        )
+    );
+    for broken in [
+        json!({"text":"{"}),
+        json!({"json":{"merged":true}}),
+        json!({"json":{"merged":true,"sha":"bad"}}),
+    ] {
+        merge["response"]["body"] = broken;
+        assert_unknown(id, input.clone(), vec![lookup.clone(), merge.clone()]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_mutations_report_unknown_outcomes_for_broken_graphql_replies() {
+    for query in ["query { viewer { login } }", "mutation { change }"] {
+        let input = json!({"query":query});
+        for body in [
+            json!({"text":"{"}),
+            json!({"json":{}}),
+            json!({"json":{"data":null}}),
+        ] {
+            let mut step = exchange("/graphql", "POST", input.clone(), Value::Null);
+            step["response"]["body"] = body;
+            if query.starts_with("mutation") {
+                assert_unknown("gh.graphql.execute", input.clone(), vec![step]).await;
+            } else {
+                let result = invoke("gh.graphql.execute", input.clone(), vec![step]).await;
+                assert_eq!(
+                    result,
+                    (3, "endpoint returned an invalid resource\n".into(), vec![])
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

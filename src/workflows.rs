@@ -225,7 +225,7 @@ pub(crate) fn execute(
     };
     actions::write_output(out, &text, page_error)?;
     if result["coverage"]["incomplete"] == true {
-        return Err(Outcome::Incomplete.into());
+        return Err(actions::ActionError::Incomplete.into());
     }
     Ok(())
 }

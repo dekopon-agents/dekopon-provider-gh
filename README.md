@@ -206,6 +206,8 @@ have taken effect even if the response reports an error. A document containing t
 | GitHub fails on a read | 3 | `HTTP 502: GitHub failed, not your request; running it again may work` |
 | GitHub gives a retry delay on a 5xx read | 75 | `HTTP 502: GitHub failed, not your request. Wait 18 s before the next request.` |
 | GitHub refuses a merge (405 or 409) | 1 | `HTTP 405: GitHub refused the merge; nothing was merged. GitHub says: Checks pending` |
+| A merge returns HTTP 200 with `merged: false` | 1 | `GitHub did not merge it: Checks pending` |
+| A write returns success with an unreadable or inconsistent receipt | 5 | `write outcome is unknown, read state first (endpoint returned an invalid resource)` |
 | A write gets 408, 499, a redirect or a 5xx | 5 | `write outcome is unknown, read state first (HTTP 502)` |
 | GitHub's GraphQL answer lists other errors | 3 | `GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)` |
 | A read ran out of time | 3 | `GitHub didn't answer within this call's time limit; ask for fewer items or fields` |
@@ -213,8 +215,11 @@ have taken effect even if the response reports an error. A document containing t
 | The connection failed (`dns`, `connect`, `tls` or, on a read, `protocol`) | 3 | `the connection to GitHub failed (connect)` |
 | A write was sent and no usable answer came back | 5 | `write outcome is unknown, read state first (timeout)` |
 
-After exit 5 the write may have gone through. Read the state before trying again. A write whose
-connection was never made reports the failed connection and exits 3. Only GitHub's reason from an HTTP error body is
+After exit 5 the write may have gone through. Read the state before trying again.
+For every write, including `gh repo write-file`, a failed connection (`dns`, `connect` or `tls`)
+or a broker refusal before sending exits 3. No write reached GitHub in those cases.
+
+Only GitHub's reason from an HTTP error body is
 shown, on one line with control characters removed and a marked cut at 1,024 bytes.
 The provider prefers a validation message or field/resource and code over a generic message.
 Without one, a 4xx refusal says `GitHub gave no reason.` A 404 saying only `Not Found`
@@ -270,6 +275,7 @@ An app filter and author filter are mutually exclusive on issue/PR lists and sea
 
 `issue comment --edit-last` edits the current user's latest comment; `--delete-last --yes`
 deletes it. `--edit-last --create-if-none` selects the distinct edit-or-create capability.
+Only this capability adds `"action":"edited"` or `"action":"created"` to its receipt.
 Lookup walks at most ten backward pages of 100 comments, followed by at most one mutation.
 All three new capabilities need POST to the fixed GraphQL endpoint, up to eleven requests;
 only edit and edit-or-create accept a body or piped body. Delete cannot include a body.
@@ -746,6 +752,7 @@ The default sort is last access descending. Closed `--json` fields are
 Both list capabilities make at most eleven GETs: repository plus ten 100-row pages.
 They reuse Actions coverage: caller-selected limits are notes; count drift, duplicates,
 failed successor pages and exhausted budgets are explicitly incomplete.
+Use `--json id` to see coverage when the results are incomplete.
 Like `gh run list`, both commands print eligible rows before reporting a failed later page.
 JSON coverage includes `page-failed` and the original code in `coverage.pageError`.
 The command keeps the page's error message and exit status, including 75 for a rate limit.
@@ -756,9 +763,14 @@ optionally with `--ref/-r` (at most twelve requests). Numeric argv selects an id
 direct typed input can explicitly select a numeric key. Key deletion requires complete
 discovery of at most twenty matching targets before its single write. `--all/-a` requires complete
 discovery of at most twenty targets before deleting each id once (at most 31 requests).
-Larger or inconsistent discovery returns incomplete before any deletion.
-`--succeed-on-no-caches` makes an empty match succeed without a write. A later failure
-can leave earlier deletions applied; there is no retry or rollback.
+If discovery is incomplete or more than twenty caches match, nothing is deleted. Narrow
+the selection with `--ref` or choose a single ID. `--succeed-on-no-caches` makes an empty
+match succeed without a write.
+
+If `--all` stops at a refusal, stdout shows the completed IDs and the ID that failed,
+for example `{"deletedIds":[11,12],"failed":13}`. If the last delete may have gone through,
+stdout shows `{"deletedIds":[11,12],"unknown":13}` and the command exits 5. Check
+`gh cache list` before trying again. There is no retry or rollback.
 
 If the observed state rules out a write, the command explains why, for example
 `run 7 already completed (success); nothing to cancel` or
@@ -880,7 +892,9 @@ or exactly-once guarantee. Callers distinguish failures by exit status plus stab
 | `unprocessable` (HTTP 422) | 3 | `HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch` |
 | `rate-limited` | 75 | GitHub's wait or quota refill time |
 | `write-outcome-unknown` (unexpected status) | 5 | `write outcome is unknown, read state first (HTTP 502)` |
-| `write-outcome-unknown` (transport failure or unreadable success) | 5 | `file write outcome is unknown; read state before deciding what to do next` |
+| `http-failed` (no connection or broker refused before sending) | 3 | `the connection to GitHub failed (connect)` or `request to GitHub failed (denied)` |
+| `write-outcome-unknown` (lost reply) | 5 | `write outcome is unknown, read state first (protocol)` |
+| `write-outcome-unknown` (unreadable or inconsistent success) | 5 | `write outcome is unknown, read state first (endpoint returned an invalid resource)` |
 
 HTTP 408/499, every 5xx response (including 500/502/503/504), and unexpected success or
 redirect responses are unknown: a received response does not establish whether the write

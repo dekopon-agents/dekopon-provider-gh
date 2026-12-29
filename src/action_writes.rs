@@ -6,12 +6,16 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(crate) const MAX_CACHE_DELETES: usize = 20;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     RepositoryNotVisible,
     NotFound,
     Conflict,
     Incomplete,
+    IncompleteCacheList,
+    TooManyCaches(usize),
 }
 impl From<Outcome> for ProviderError {
     fn from(value: Outcome) -> Self {
@@ -25,6 +29,18 @@ impl From<Outcome> for ProviderError {
                 "actions-conflict",
                 "operation does not apply to the observed target state",
             ),
+            Outcome::IncompleteCacheList => (
+                "incomplete-results",
+                "the cache list could not be read whole; nothing was deleted",
+            ),
+            Outcome::TooManyCaches(count) => {
+                return Self::new(
+                    "incomplete-results",
+                    format!(
+                        "{count} caches match; at most {MAX_CACHE_DELETES} per call. Nothing was deleted."
+                    ),
+                );
+            }
             Outcome::Incomplete => (
                 "incomplete-results",
                 "Actions discovery is incomplete; no further writes attempted",

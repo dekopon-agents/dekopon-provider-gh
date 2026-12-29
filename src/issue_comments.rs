@@ -146,7 +146,7 @@ fn run(
     };
     let mut cursors = std::collections::HashSet::new();
     for _ in 0..10 {
-        let data: Data = crate::graphql::execute(LOOKUP, &lookup, base, send)?;
+        let data: Data = crate::graphql::execute(LOOKUP, &lookup, base, send, Ok)?;
         if data.viewer.login.is_empty()
             || data.viewer.login.len() > 64
             || data.viewer.login.chars().any(char::is_control)
@@ -167,10 +167,21 @@ fn run(
         });
         if let Some(comment) = comment {
             node_id(&comment.id)?;
-            let result: Value = match action {
-                Action::Delete => {
-                    crate::graphql::execute(DELETE, &Delete { id: &comment.id }, base, send)?
-                }
+            return match action {
+                Action::Delete => crate::graphql::execute(
+                    DELETE,
+                    &Delete { id: &comment.id },
+                    base,
+                    send,
+                    |result: Value| {
+                        if !result["deleteIssueComment"].is_object() {
+                            return Err(invalid_response());
+                        }
+                        Ok(
+                            json!({"commentId":comment.id,"issueNumber":input.number,"deleted":true}),
+                        )
+                    },
+                ),
                 Action::Edit | Action::EditOrCreate => crate::graphql::execute(
                     EDIT,
                     &Edit {
@@ -179,22 +190,18 @@ fn run(
                     },
                     base,
                     send,
-                )?,
-            };
-            return match action {
-                Action::Delete => {
-                    if !result["deleteIssueComment"].is_object() {
-                        return Err(invalid_response());
-                    }
-                    Ok(json!({"commentId":comment.id,"issueNumber":input.number,"deleted":true}))
-                }
-                Action::Edit | Action::EditOrCreate => {
-                    let node = &result["updateIssueComment"]["issueComment"];
-                    if node["id"] != comment.id {
-                        return Err(invalid_response());
-                    }
-                    Ok(json!({"commentId":comment.id,"issueNumber":input.number,"url":node["url"]}))
-                }
+                    |result: Value| {
+                        let node = &result["updateIssueComment"]["issueComment"];
+                        if node["id"] != comment.id {
+                            return Err(invalid_response());
+                        }
+                        let mut receipt = json!({"commentId":comment.id,"issueNumber":input.number,"url":node["url"]});
+                        if let Action::EditOrCreate = action {
+                            receipt["action"] = json!("edited");
+                        }
+                        Ok(receipt)
+                    },
+                ),
             };
         }
         if !subject.comments.page_info.has_previous_page {
@@ -203,20 +210,22 @@ fn run(
                     "not-found",
                     "no comment by the current user was found",
                 )),
-                Action::EditOrCreate => {
-                    let result: Value = crate::graphql::execute(
-                        CREATE,
-                        &Edit {
-                            id: &subject.id,
-                            body: input.body.as_deref().ok_or_else(invalid_input)?,
-                        },
-                        base,
-                        send,
-                    )?;
-                    let node = &result["addComment"]["commentEdge"]["node"];
-                    node_id(node["id"].as_str().ok_or_else(invalid_response)?)?;
-                    Ok(json!({"commentId":node["id"],"issueNumber":input.number,"url":node["url"]}))
-                }
+                Action::EditOrCreate => crate::graphql::execute(
+                    CREATE,
+                    &Edit {
+                        id: &subject.id,
+                        body: input.body.as_deref().ok_or_else(invalid_input)?,
+                    },
+                    base,
+                    send,
+                    |result: Value| {
+                        let node = &result["addComment"]["commentEdge"]["node"];
+                        node_id(node["id"].as_str().ok_or_else(invalid_response)?)?;
+                        Ok(
+                            json!({"commentId":node["id"],"issueNumber":input.number,"url":node["url"],"action":"created"}),
+                        )
+                    },
+                ),
             };
         }
         let cursor = subject

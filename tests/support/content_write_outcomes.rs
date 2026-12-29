@@ -5,7 +5,7 @@ pub struct Case {
 }
 
 pub const UNKNOWN_STDERR: &str =
-    "file write outcome is unknown; read state before deciding what to do next\n";
+    "write outcome is unknown, read state first (endpoint returned an invalid resource)\n";
 
 pub const CASES: [Case; 13] = [
     Case {
@@ -71,7 +71,7 @@ pub const CASES: [Case; 13] = [
     Case {
         http_status: 0,
         exit_status: 5,
-        stderr: UNKNOWN_STDERR,
+        stderr: "write outcome is unknown, read state first (protocol)\n",
     },
 ];
 

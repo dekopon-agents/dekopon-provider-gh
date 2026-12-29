@@ -96,7 +96,7 @@ impl Write {
         }
         let response = send(request).map_err(|error| crate::write_failed(error.code))?;
         if response.status == status {
-            return decode(&response.body).map_err(ProviderError::unconfirmed);
+            return crate::Access::Write.reply(|| decode(&response.body));
         }
         let conflict = if response.status == 422 {
             match (

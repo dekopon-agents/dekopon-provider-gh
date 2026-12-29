@@ -42,6 +42,7 @@ pub fn repository_node(
         &variables,
         base,
         send,
+        Ok,
     )?;
     let node = data.repository;
     if node.id.is_empty() || node.id.len() > 256 || node.id.chars().any(char::is_control) {
@@ -50,25 +51,32 @@ pub fn repository_node(
     Ok(node)
 }
 
-pub(crate) fn execute<V: Serialize, T: serde::de::DeserializeOwned>(
+pub(crate) fn execute<V: Serialize, T: serde::de::DeserializeOwned, R>(
     document: &str,
     variables: &V,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<T, ProviderError> {
-    serde_json::from_value(request(document, variables, base, send)?.complete()?)
-        .map_err(|_| crate::invalid_response())
+    confirm: impl FnOnce(T) -> Result<R, ProviderError>,
+) -> Result<R, ProviderError> {
+    request(document, variables, base, send, |envelope| {
+        let data =
+            serde_json::from_value(envelope.complete()?).map_err(|_| crate::invalid_response())?;
+        confirm(data)
+    })
 }
 
-pub(crate) fn request<V: Serialize>(
+pub(crate) fn request<V: Serialize, T>(
     document: &str,
     variables: &V,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Envelope, ProviderError> {
+    read: impl FnOnce(Envelope) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
     let body = json!({"query":document,"variables":variables});
     let request = crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
-    Envelope::decode(&post(document, request, send)?)
+    post(document, request, send, |response| {
+        read(Envelope::decode(response)?)
+    })
 }
 
 pub(crate) fn api_base(base: &Base) -> Result<Base, ProviderError> {
@@ -80,11 +88,12 @@ pub(crate) fn api_base(base: &Base) -> Result<Base, ProviderError> {
     }
 }
 
-pub(crate) fn post(
+pub(crate) fn post<T>(
     document: &str,
     request: Request,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Response, ProviderError> {
+    read: impl FnOnce(&Response) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
     let access = if mentions_mutation(document) {
         crate::Access::Write
     } else {
@@ -100,7 +109,7 @@ pub(crate) fn post(
     if response.status != 200 {
         return Err(crate::status_error(&response, access, None));
     }
-    Ok(response)
+    access.reply(|| read(&response))
 }
 
 pub(crate) fn mentions_mutation(document: &str) -> bool {
