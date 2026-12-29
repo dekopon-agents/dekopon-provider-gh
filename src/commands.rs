@@ -576,7 +576,11 @@ const REPOSITORIES: &[Leaf] = &[
         about: "List one directory at a branch, tag or commit; no clone needed",
         grammar: |command| {
             command
-                .arg(Arg::new("path").value_name("PATH"))
+                .arg(
+                    Arg::new("path")
+                        .value_name("PATH")
+                        .help("Omit PATH or use . to list the repository root."),
+                )
                 .arg(repo_arg(true))
                 .arg(Arg::new("ref").long("ref").value_name("REF"))
                 .args(json_args())
@@ -1396,15 +1400,21 @@ fn dispatch(
         }
         ("repo", "read-file" | "read-dir") => {
             insert_repo(&mut input, matches)?;
-            let path = if verb == "read-file" {
+            let raw = if verb == "read-file" {
                 if matches.get_flag("allow-escape-sequences") {
                     input.insert("allowEscapeSequences".into(), json!(true));
                 }
-                required_text(matches, "path")?.as_str()
+                let path = required_text(matches, "path")?;
+                if path == "." || path.ends_with('/') {
+                    return Err(usage(format!(
+                        "gh: {path:?} is a folder. Use gh repo read-dir."
+                    )));
+                }
+                path.as_str()
             } else {
                 matches.get_one::<String>("path").map_or("", String::as_str)
             };
-            crate::validate_path(path).map_err(|_| usage("gh: invalid content path"))?;
+            let path = read_path(raw)?;
             input.insert("path".into(), json!(path));
             if let Some(reference) = matches.get_one::<String>("ref") {
                 crate::validate_ref(reference).map_err(|_| usage("gh: invalid ref"))?;
@@ -1603,6 +1613,35 @@ fn dispatch(
         }
     }
     Ok((capability, Value::Object(input)))
+}
+
+fn read_path(raw: &str) -> Result<&str, ProviderError> {
+    use crate::PathError;
+
+    let path = match raw {
+        "." => "",
+        _ => raw
+            .strip_prefix("./")
+            .or_else(|| raw.strip_prefix('/'))
+            .unwrap_or(raw),
+    };
+    let path = path
+        .strip_suffix('/')
+        .filter(|p| !p.is_empty())
+        .unwrap_or(path);
+    crate::validate_path(path).map_err(|error| {
+        usage(match error {
+            PathError::TooLong(bytes) => format!(
+                "gh: path is {bytes} bytes (limit {} bytes). Shorten {raw:?}.",
+                crate::MAX_PATH_BYTES
+            ),
+            PathError::EmptyPart => format!("gh: remove the empty path component from {raw:?}."),
+            PathError::Dot => format!("gh: remove the '.' component from {raw:?}."),
+            PathError::Parent => format!("gh: remove the '..' component from {raw:?}."),
+            PathError::Control => format!("gh: remove the control character from {raw:?}."),
+        })
+    })?;
+    Ok(path)
 }
 
 fn api_route(matches: &ArgMatches, piped: bool) -> Result<(&'static str, Value), ProviderError> {

@@ -981,6 +981,87 @@ fn component_repo_and_content_render_selected_json_and_default_text()
 }
 
 #[test]
+fn component_repo_reads_use_the_plain_path_for_policy_http_and_output()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listing = json!([{"name":"lib.rs","type":"file","sha":"abc","size":3}]);
+    let file = json!({"type":"file","path":"README.md","sha":"abc","size":3,"encoding":"base64","content":"eWVz"});
+    let root = &["", ".", "./", "/"][..];
+    let src = &["src", "./src", "/src", "src/", "./src/"];
+    let readme = &["README.md", "./README.md", "/README.md"];
+    let row = "lib.rs\tfile\t3\n";
+    for (verb, path, spellings, body, text, paths) in [
+        (
+            "read-dir",
+            "",
+            root,
+            &listing,
+            row,
+            r#"[{"path":"lib.rs"}]"#,
+        ),
+        (
+            "read-dir",
+            "src",
+            src,
+            &listing,
+            row,
+            r#"[{"path":"src/lib.rs"}]"#,
+        ),
+        (
+            "read-file",
+            "README.md",
+            readme,
+            &file,
+            "yes",
+            r#"{"path":"README.md"}"#,
+        ),
+    ] {
+        let json = format!("{paths}\n");
+        for &spelling in spellings {
+            let mut words = vec!["repo", verb, "-R", "octo/hello"];
+            if !spelling.is_empty() {
+                words.push(spelling);
+            }
+            for (flags, query, expected) in [
+                (&[][..], "", text),
+                (
+                    &["--json", "path", "--ref", "main"],
+                    "?ref=main",
+                    json.as_str(),
+                ),
+            ] {
+                let argv = words
+                    .iter()
+                    .chain(flags)
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>();
+                let CommandRunOutcome::Proposed {
+                    capability, input, ..
+                } = provider::command::<Gh>(&argv, false)
+                else {
+                    panic!("must propose {argv:?}")
+                };
+                assert_eq!(capability.as_str(), "gh.content.read");
+                assert_eq!(input["path"], path, "{argv:?}");
+                let output = scripted_component_get(
+                    Response {
+                        status: 200,
+                        headers: vec![],
+                        body: body.to_string().into_bytes(),
+                    },
+                    capability.as_str(),
+                    input,
+                    &format!("/repos/octo/hello/contents/{path}{query}"),
+                )?;
+                assert_eq!(output.status, 0, "{}", output.stderr);
+                assert!(output.stderr.is_empty());
+                assert_eq!(output.stdout, expected.as_bytes(), "{argv:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn component_small_binary_read_file_keeps_decodable_base64()
 -> Result<(), Box<dyn std::error::Error>> {
     let words = [
