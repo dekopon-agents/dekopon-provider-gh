@@ -120,6 +120,59 @@ async fn jq_prints_each_result_and_distinguishes_filter_failures_from_request_fa
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn jq_formats_pull_requests_as_escaped_tsv_rows() {
+    let args = [
+        "pr",
+        "list",
+        "-R",
+        "octo/hello",
+        "--json",
+        "number,title",
+        "--jq",
+        ".[] | [.number,.title] | @tsv",
+    ];
+    let pull = |number, title: &str| {
+        json!({
+            "number":number,"title":title,"state":"open","head":{"ref":"topic","sha":"a".repeat(40)},
+            "base":{"ref":"main","sha":"b".repeat(40)},"created_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-02T00:00:00Z"
+        })
+    };
+    let step = exchange(
+        "/repos/octo/hello/pulls?state=open&page=1&per_page=30",
+        "GET",
+        Value::Null,
+        json!([pull(7, "a\tb\r\nc\\d"), pull(8, "Ship")]),
+    );
+    let (status, stderr, stdout) = filtered(&args, vec![step], None).await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, b"7\ta\\tb\\r\\nc\\\\d\n8\tShip\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_formats_csv_inside_interpolation_and_rejects_nested_fields() {
+    let args = [
+        "api",
+        "user",
+        "-q",
+        r#""row: \([.login, .name, "", null, false, 4/2] | @csv)", ([{}] | @csv)"#,
+    ];
+    let step = exchange(
+        "/user",
+        "GET",
+        Value::Null,
+        json!({"login":"octo","name":"a,\"b\"\nc"}),
+    );
+    let (status, stderr, stdout) = filtered(&args, vec![step], None).await;
+    assert_eq!(stdout, b"row: \"octo\",\"a,\"\"b\"\"\nc\",\"\",,false,2\n");
+    assert_eq!(status, 3, "{stderr}");
+    assert_eq!(
+        stderr,
+        "GitHub answered and the request worked; only the --jq filter failed: cannot use {} as a CSV field\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn jq_does_not_print_a_partial_array_when_a_result_has_no_json_form() {
     let step = exchange("/user", "GET", Value::Null, json!({"login":"octo"}));
     let (status, stderr, stdout) =

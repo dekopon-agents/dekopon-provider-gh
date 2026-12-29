@@ -116,7 +116,10 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
         );
     }
     assert!(root.contains("no raw REST passthrough"));
-    assert!(root.contains("env and now are unavailable"));
+    assert!(root.contains("Use @tsv or @csv for rows."));
+    assert!(
+        root.contains("env, now, $ENV, input, inputs, IN, INDEX and tostream are unavailable.")
+    );
     for route in [
         "user",
         "users/LOGIN",

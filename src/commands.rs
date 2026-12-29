@@ -77,7 +77,8 @@ const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a 
 \"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.";
 
 const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough.
---jq filters JSON locally without extra requests. env and now are unavailable.
+--jq filters JSON locally without extra requests. Use @tsv or @csv for rows.
+env, now, $ENV, input, inputs, IN, INDEX and tostream are unavailable.
   gh pr view 7 -R octo/hello --json title --jq .title";
 
 /// Runs one `gh …` argv the way the upstream tool would.

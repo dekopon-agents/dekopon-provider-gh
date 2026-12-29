@@ -4,8 +4,9 @@ use jaq_core::{
     Compiler, Ctx, Vars,
     data::JustLut,
     load::{self, Arena, File, Loader},
+    native::{bome, run, v},
 };
-use jaq_json::{Num, Val};
+use jaq_json::{Error, Num, Val, ValR};
 use serde::{Serialize, Serializer, ser::Error as _};
 use serde_json::{Value, value::RawValue};
 
@@ -61,6 +62,59 @@ impl Serialize for Json<'_> {
     }
 }
 
+enum RowFormat {
+    Csv,
+    Tsv,
+}
+
+impl RowFormat {
+    fn format(&self, value: Val) -> ValR {
+        let Val::Arr(fields) = value else {
+            return Err(Error::typ(value, "an array"));
+        };
+        let (separator, field_type) = match self {
+            Self::Csv => (',', "a CSV field"),
+            Self::Tsv => ('\t', "a TSV field"),
+        };
+        let mut row = String::new();
+        for (index, field) in fields.iter().enumerate() {
+            if index != 0 {
+                row.push(separator);
+            }
+            match field {
+                Val::Null => {}
+                Val::Num(_) | Val::Bool(_) => {
+                    row.push_str(&serde_json::to_string(&Json(field, 0)).map_err(Error::str)?);
+                }
+                Val::TStr(bytes) => self.push_string(&mut row, &String::from_utf8_lossy(bytes)),
+                _ => return Err(Error::typ(field.clone(), field_type)),
+            }
+        }
+        Ok(row.into())
+    }
+
+    fn push_string(&self, row: &mut String, text: &str) {
+        match self {
+            Self::Csv => {
+                row.push('"');
+                row.push_str(&text.replace('"', "\"\""));
+                row.push('"');
+            }
+            Self::Tsv => {
+                for ch in text.chars() {
+                    match ch {
+                        '\\' => row.push_str("\\\\"),
+                        '\t' => row.push_str("\\t"),
+                        '\r' => row.push_str("\\r"),
+                        '\n' => row.push_str("\\n"),
+                        ch => row.push(ch),
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn syntax(code: &str, token: &str, reason: impl std::fmt::Display) -> ProviderError {
     let offset = load::span(code, token).start;
     ProviderError::new(
@@ -105,7 +159,11 @@ impl Filter {
             .map_err(load_error)?;
         let funs = jaq_core::funs()
             .chain(jaq_std::funs().filter(|(name, ..)| !matches!(*name, "env" | "now")))
-            .chain(jaq_json::funs());
+            .chain(jaq_json::funs())
+            .chain([
+                run(("@csv", v(0), |cv| bome(RowFormat::Csv.format(cv.1)))),
+                run(("@tsv", v(0), |cv| bome(RowFormat::Tsv.format(cv.1)))),
+            ]);
         Compiler::default()
             .with_funs(funs)
             .compile(modules)

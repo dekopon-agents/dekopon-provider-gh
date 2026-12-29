@@ -153,8 +153,10 @@ list `-s`, and PR-list `-A`, alongside `-R`, `-L`, and `-b`. The finite `gh api`
 return bounded upstream JSON. Direct typed invocation retains JSON output; failures
 write to stderr with a nonzero status. On `gh api` and commands with `--json FIELDS`, use
 `--jq EXPR` or `-q EXPR` to filter locally, for example
-`gh pr view 7 -R owner/repo --json title --jq .title`. The filter uses jaq without `env` or
-`now`. Each result prints on its own line, with raw strings, a blank line for null and compact
+`gh pr view 7 -R owner/repo --json title --jq .title`. Use `@tsv` or `@csv` to format rows,
+for example `gh pr list -R owner/repo --json number,title -q '.[] | [.number,.title] | @tsv'`.
+The filter uses jaq. `env`, `now`, `$ENV`, `input`, `inputs`, `IN`, `INDEX` and `tostream`
+are unavailable. Each result prints on its own line, with raw strings, a blank line for null and compact
 JSON for arrays and objects. Invalid expressions exit 2 before HTTP. A filter error after
 a successful request exits 3 and leaves earlier results on stdout.
 
