@@ -800,7 +800,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(limit_arg())
                 .args(json_args())
                 .args(crate::qualifiers::args("pr list"))
-                .after_help("Try gh pr list -R o/r -L 50. Up to ten requests.\n--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.\nWith --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.")
+                .after_help(format!("Try gh pr list -R o/r -L 50. Up to ten requests.\n--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.\nWith --search or --app, --json cannot return {}. Use gh pr view 7 -R o/r --json headRefName (one GET).", crate::list_filters::BRANCH_FIELDS.join(", ")))
         },
     },
     Leaf {
@@ -822,7 +822,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(repo_arg(true))
                 .args(json_args())
                 .after_help(format!(
-                    "{}\n--json reviewRequests leaves out a team this credential can't see, as the real gh does.\nTry gh pr view 7 -R o/r --comments. Two GETs read up to 100 comments.\n--json commits,latestReviews reads up to 100 of each in one POST after the metadata GET. Check stderr for more.",
+                    "{}\n--json reviewRequests reports how many requested reviewers it left out.\n--comments shows issue comments only. Use --json reviews for reviews.\nTry gh pr view 7 -R o/r --comments. Two GETs read up to 100 comments.\n--json commits,latestReviews reads up to 100 of each in one POST after the metadata GET. Check stderr for more.",
                     crate::pr_view::linked_help()
                 ))
         },
@@ -1594,6 +1594,9 @@ fn dispatch(
             }
             None => "",
         };
+        if capability == ids::PR_LIST {
+            crate::list_filters::check_pr_fields(&input, selection)?;
+        }
         input.insert("_cliOutput".to_owned(), Value::String(selection.to_owned()));
         if area == "repo" && matches!(verb, "read-file" | "read-dir") {
             input.insert("_cliKind".to_owned(), Value::String(verb.to_owned()));

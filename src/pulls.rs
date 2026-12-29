@@ -218,6 +218,13 @@ fn read_view(
                 &mut report,
             )?;
         }
+        if input.comments
+            && report.value.get("comments").is_some()
+            && report.value.get("reviews").is_none()
+            && report.value.get("latestReviews").is_none()
+        {
+            report.add("reviews are not shown; use --json reviews");
+        }
         return Ok(report);
     }
 

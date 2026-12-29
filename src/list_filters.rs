@@ -5,6 +5,35 @@ use dekopon_provider_sdk::provider::{HttpError, Request, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(crate) const BRANCH_FIELDS: [&str; 4] =
+    ["headRefName", "headRefOid", "baseRefName", "baseRefOid"];
+
+pub(crate) fn check_pr_fields(
+    input: &serde_json::Map<String, Value>,
+    fields: &str,
+) -> Result<(), ProviderError> {
+    let Some(flag) = ["search", "app"]
+        .into_iter()
+        .find(|key| input.get(*key).is_some_and(Value::is_string))
+    else {
+        return Ok(());
+    };
+    let unavailable = fields
+        .split(',')
+        .filter(|field| BRANCH_FIELDS.contains(field))
+        .collect::<Vec<_>>()
+        .join(",");
+    if !unavailable.is_empty() {
+        return Err(ProviderError::new(
+            "usage",
+            format!(
+                "gh pr list --{flag} doesn't return {unavailable}; use gh pr view N -R OWNER/REPO --json {unavailable}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Input {
@@ -147,6 +176,10 @@ pub(crate) fn run(
             || input.assignee.is_some()
             || input.label.is_some()
     });
+    let fields = input.cli.as_deref().unwrap_or("");
+    if pr && search {
+        check_pr_fields(value.as_object().ok_or_else(invalid_input)?, fields)?;
+    }
     let eligible = |raw: &Value| {
         if !pr && !raw["pull_request"].is_null() {
             return false;
@@ -205,6 +238,9 @@ pub(crate) fn run(
         }
         true
     };
+    let show_time = input.cli.is_none() || fields.split(',').any(|field| field == "mergedAt");
+    let show_state = fields.split(',').any(|field| field == "state");
+    let mut missing_merge_time = false;
     let kind = if pr && search {
         crate::RepositoryList::PullRequestSearch
     } else if pr {
@@ -223,13 +259,10 @@ pub(crate) fn run(
         let mut row = crate::issues::cli_issue(&issue, &raw)?;
         if pr {
             row["isDraft"] = raw["draft"].clone();
-            row["state"] = json!(if !raw["pull_request"]["merged_at"].is_null() {
-                "MERGED"
-            } else if raw["state"] == "closed" {
-                "CLOSED"
-            } else {
-                "OPEN"
-            });
+            let merged_at = raw["pull_request"].get("merged_at");
+            missing_merge_time |=
+                merged_at.is_none() && (show_time || (show_state && row["state"] == "CLOSED"));
+            row["mergedAt"] = json!(merged_at);
         }
         Ok(row)
     };
@@ -240,7 +273,7 @@ pub(crate) fn run(
             crate::decode(body).map(crate::Page::plain)
         }
     };
-    if let Some(fields) = input.cli.as_deref() {
+    let mut report = if let Some(fields) = input.cli.as_deref() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
@@ -259,12 +292,12 @@ pub(crate) fn run(
             |row| row["id"].as_u64().map(|id| id.to_string()),
             project,
         )?;
-        Ok(pages.repository(
+        pages.repository(
             kind,
             &input.owner,
             &input.repo,
             crate::RepositoryOutput::Cli(fields),
-        ))
+        )
     } else {
         let (page, per_page) = crate::validate_page(input.page, input.per_page)?;
         let per_page = per_page.unwrap_or(20);
@@ -287,11 +320,20 @@ pub(crate) fn run(
             .filter(eligible)
             .map(project)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(crate::Pages { rows, more }.repository(
+        crate::Pages { rows, more }.repository(
             kind,
             &input.owner,
             &input.repo,
             crate::RepositoryOutput::Direct { page, next },
-        ))
+        )
+    };
+    if pr && search {
+        if fields.is_empty() && report.value["pullRequests"].get(0).is_some() {
+            report.add("GitHub's search doesn't return branch names");
+        }
+        if missing_merge_time {
+            report.add("GitHub's search didn't say when these were merged");
+        }
     }
+    Ok(report)
 }

@@ -398,6 +398,10 @@ fn text_matches(value: &Value) -> Value {
 fn project(id: &str, fields: &str, item: Value) -> Result<Value, ProviderError> {
     let mut row = serde_json::Map::new();
     for field in fields.split(',') {
+        if field == "state" && crate::issues::is_merged(&item) {
+            row.insert(field.to_owned(), json!("merged"));
+            continue;
+        }
         if field == "textMatches" {
             row.insert(field.to_owned(), text_matches(&item["text_matches"]));
             continue;

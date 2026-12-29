@@ -1017,6 +1017,7 @@ fn component_small_binary_read_file_keeps_decodable_base64()
     assert_eq!(output.status, 0, "{}", output.stderr);
     let value: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(value, json!({"encoding":"base64","content":"/wD+"}));
+    assert_eq!(output.stderr, "this file is binary; printed as base64\n");
     Ok(())
 }
 
@@ -1079,8 +1080,13 @@ fn component_list_json_is_an_array_with_nested_logins_and_nulls()
 #[test]
 fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn std::error::Error>> {
     let sha = "a".repeat(40);
-    let pr = json!({"number":7,"title":"Ship","state":"open","body":null,"draft":true,"user":{"login":"octo"},"assignees":[{"login":"dev"}],"labels":[{"name":"ready"}],"head":{"ref":"topic","sha":sha},"base":{"ref":"main","sha":"b".repeat(40)},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","closed_at":null,"merged_at":null,"html_url":"https://github.com/octo/hello/pull/7"});
-    let issue = json!({"number":9,"title":"Fix","state":"closed","body":"details","user":{"login":"octo"},"assignees":[{"login":"dev"}],"labels":[{"name":"bug"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","closed_at":"2026-01-02T00:00:00Z","html_url":"https://github.com/octo/hello/issues/9"});
+    let pr = json!({"number":7,"title":"Ship","state":"open","body":null,"draft":true,"user":{"login":"octo"},"assignees":[{"login":"dev"}],"labels":[{"name":"ready"}],"head":{"ref":"topic","sha":sha},"base":{"ref":"main","sha":"b".repeat(40)},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","closed_at":null,"merged_at":null,"html_url":"https://web.example/octo/hello/pull/7"});
+    let issue = json!({"number":9,"title":"Fix","state":"closed","body":"details","user":{"login":"octo"},"assignees":[{"login":"dev"}],"labels":[{"name":"bug"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","closed_at":"2026-01-02T00:00:00Z","html_url":"https://web.example/octo/hello/issues/9"});
+    let mut merged = pr.clone();
+    merged["draft"] = json!(false);
+    merged["state"] = json!("closed");
+    merged["merged"] = json!(true);
+    merged["body"] = json!("Ready");
     let cases: &[(&[&str], &str, &str, Value, Value)] = &[
         (
             &[
@@ -1094,7 +1100,7 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             "gh.pull-request.list",
             "/repos/octo/hello/pulls?state=open&page=1&per_page=30",
             json!([pr]),
-            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo"},"baseRefOid":"b".repeat(40),"body":null,"closedAt":null,"headRefName":"topic","isDraft":true,"labels":[{"name":"ready"}],"state":"OPEN","url":"https://github.com/octo/hello/pull/7"}]),
+            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo"},"baseRefOid":"b".repeat(40),"body":null,"closedAt":null,"headRefName":"topic","isDraft":true,"labels":[{"name":"ready"}],"state":"OPEN","url":"https://web.example/octo/hello/pull/7"}]),
         ),
         (
             &[
@@ -1109,21 +1115,34 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             "gh.issue.read",
             "/repos/octo/hello/issues/9",
             issue.clone(),
-            json!({"assignees":[{"login":"dev"}],"author":{"login":"octo"},"body":"details","closedAt":"2026-01-02T00:00:00Z","labels":[{"name":"bug"}],"state":"CLOSED","url":"https://github.com/octo/hello/issues/9"}),
+            json!({"assignees":[{"login":"dev"}],"author":{"login":"octo"},"body":"details","closedAt":"2026-01-02T00:00:00Z","labels":[{"name":"bug"}],"state":"CLOSED","url":"https://web.example/octo/hello/issues/9"}),
         ),
         (
             &["pr", "view", "7", "-R", "octo/hello"],
             "gh.pull-request.read",
             "/repos/octo/hello/pulls/7",
             pr.clone(),
-            json!("Ship\t\n"),
+            json!(
+                "title:\tShip\nstate:\tDRAFT\nauthor:\tocto\nurl:\thttps://web.example/octo/hello/pull/7\n--\n\n"
+            ),
+        ),
+        (
+            &["pr", "view", "7", "-R", "octo/hello"],
+            "gh.pull-request.read",
+            "/repos/octo/hello/pulls/7",
+            merged,
+            json!(
+                "title:\tShip\nstate:\tMERGED\nauthor:\tocto\nurl:\thttps://web.example/octo/hello/pull/7\n--\nReady\n"
+            ),
         ),
         (
             &["issue", "view", "9", "-R", "octo/hello"],
             "gh.issue.read",
             "/repos/octo/hello/issues/9",
             issue.clone(),
-            json!("Fix\tdetails\n"),
+            json!(
+                "title:\tFix\nstate:\tCLOSED\nauthor:\tocto\nurl:\thttps://web.example/octo/hello/issues/9\n--\ndetails\n"
+            ),
         ),
         (
             &[
@@ -1137,7 +1156,7 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             "gh.issue.list",
             "/repos/octo/hello/issues?state=open&page=1&per_page=100",
             json!([issue.clone()]),
-            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo"},"body":"details","closedAt":"2026-01-02T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","labels":[{"name":"bug"}],"number":9,"state":"CLOSED","title":"Fix","updatedAt":"2026-01-02T00:00:00Z","url":"https://github.com/octo/hello/issues/9"}]),
+            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo"},"body":"details","closedAt":"2026-01-02T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","labels":[{"name":"bug"}],"number":9,"state":"CLOSED","title":"Fix","updatedAt":"2026-01-02T00:00:00Z","url":"https://web.example/octo/hello/issues/9"}]),
         ),
         (
             &["issue", "list", "-R", "octo/hello"],
@@ -1172,6 +1191,7 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             path,
         )?;
         assert_eq!(output.status, 0, "{words:?}: {}", output.stderr);
+        assert_eq!(output.stderr, "", "{words:?}");
         if expected.is_string() {
             assert_eq!(output.stdout, expected.as_str().expect("text").as_bytes());
         } else {
@@ -1366,7 +1386,7 @@ fn a_non_utf8_diff_points_to_individual_files_or_a_clone() -> Result<(), Box<dyn
 }
 
 #[test]
-fn component_pr_and_issue_body_truncation_is_visible_in_json_and_tsv()
+fn component_pr_and_issue_body_truncation_is_visible_in_json_and_text()
 -> Result<(), Box<dyn std::error::Error>> {
     let body = "é".repeat(9000);
     let marker = "\n[dekopon: truncated to 16384 bytes of 18000]";
@@ -1426,7 +1446,10 @@ fn component_pr_and_issue_body_truncation_is_visible_in_json_and_tsv()
             } else {
                 assert_eq!(
                     output.stdout,
-                    format!("{title}\t{shortened}\n").into_bytes()
+                    format!(
+                        "title:\t{title}\nstate:\tOPEN\nauthor:\t-\nurl:\t-\n--\n{shortened}\n"
+                    )
+                    .into_bytes()
                 );
             }
         }
