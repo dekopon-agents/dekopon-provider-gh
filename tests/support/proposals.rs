@@ -5,6 +5,9 @@ use super::{
 use dekopon_provider_sdk::CommandRunOutcome;
 use serde_json::{Value, json};
 
+#[path = "proposals/logins.rs"]
+mod logins;
+
 const REPO: &str = "example-org/example-config";
 const HEAD: &str = "proposals/theme";
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";

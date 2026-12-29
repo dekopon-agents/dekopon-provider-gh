@@ -1,0 +1,15 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: ../broker.sock
+providers: [../gh-provider.wasm]
+secretMapPath: ../secret-map.yaml
+strict: true
+
+identities: []
+principals:
+  content-writer: {}
+agents:
+  content-writer:
+    credentials:
+      gh:
+        default:
+          - drn:secret:prod/github/proposals

@@ -34,6 +34,12 @@ dekopon-capability = "=0.106.0"
 dekopon-core = "=0.106.0"
 dekopon-broker-protocol-legacy = { package = "dekopon-broker-protocol", version = "=0.64.0" }
 dekopon-capability-legacy = { package = "dekopon-capability", version = "=0.64.0" }
+dekopon-broker-proposals = { package = "dekopon-broker", version = "=0.133.0" }
+dekopon-brokerd-proposals = { package = "dekopon-brokerd", version = "=0.133.0" }
+dekopon-broker-protocol-proposals = { package = "dekopon-broker-protocol", version = "=0.133.0" }
+dekopon-capability-proposals = { package = "dekopon-capability", version = "=0.133.0" }
+tempfile = "3.27.0"
+shlex = "2.0.1"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
 tracing = "0.1.44"
 

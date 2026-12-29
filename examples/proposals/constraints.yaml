@@ -5,7 +5,6 @@ capabilities:
   gh:
     capabilities:
       gh.branch.create:
-        defaultSecretUse: {drn: "drn:secret:prod/github/proposals", sink: httpBearer}
         constraints:
           timeoutMs: 10000
           http:
@@ -16,7 +15,6 @@ capabilities:
             maxResponseBytes: 65536
             allowPlaintextLoopback: false
       gh.commit.create:
-        defaultSecretUse: {drn: "drn:secret:prod/github/proposals", sink: httpBearer}
         constraints:
           timeoutMs: 30000
           http:
@@ -27,7 +25,6 @@ capabilities:
             maxResponseBytes: 1048576
             allowPlaintextLoopback: false
       gh.pull-request.create:
-        defaultSecretUse: {drn: "drn:secret:prod/github/proposals", sink: httpBearer}
         constraints:
           timeoutMs: 10000
           http:

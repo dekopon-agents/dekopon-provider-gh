@@ -876,14 +876,45 @@ Replace the sample SHA with that value.
 ```sh
 gh repo create-branch proposals/theme -R example-org/example-config --from 0123456789abcdef0123456789abcdef01234567
 echo '{"files":[{"path":"theme","content":"dark"},{"path":"old","delete":true}]}' | gh repo commit -R example-org/example-config --branch proposals/theme --message "Change theme"
-gh pr create -R example-org/example-config -B main -H proposals/theme -t "Change theme" -b "Use dark mode"
+gh pr create -R example-org/example-config -B main -H proposals/theme -t "Change theme" -b "Use dark mode" --draft
 ```
 
-Each command needs its own High-risk external-write grant. The disabled example has one
-[GitHub App binding per capability](examples/proposals/secret-map.yaml.example),
-[HTTP constraints](examples/proposals/constraints.yaml) and separate
-[Cedar permits and request fences](examples/proposals/policies.cedar). Replace the sample
-gateway, principal, agent and App settings. Limit the installation to `example-org/example-config`.
+Each command needs its own High-risk external-write grant. The disabled
+[broker example](examples/proposals/broker.yaml) gives `content-writer` one default login
+with a separate [GitHub App binding](examples/proposals/secret-map.yaml.example),
+[HTTP limit](examples/proposals/constraints.yaml) and
+[Cedar permit and fence](examples/proposals/policies.cedar) for each command.
+
+Check it offline with `dekopon-brokerd` 0.133.0 (the tested version). From the repository
+root with a built `gh-provider.wasm`, copy only broker fragments into the config directory.
+`secretMapPath` points one level up. The check validates the App configuration without its
+private key. Expect a warning about missing identities. The broker cannot start without them.
+
+```sh
+example=$(mktemp -d)
+mkdir -m 700 "$example/config"
+install -m 600 examples/proposals/*.yaml examples/proposals/policies.cedar "$example/config/"
+install -m 600 examples/proposals/secret-map.yaml.example "$example/secret-map.yaml"
+install -m 600 gh-provider.wasm "$example/gh-provider.wasm"
+dekopon-brokerd check "$example/config"
+```
+
+If the agent already reads GitHub, keep its read grants and bindings and append the
+writer to the same `default` list. The broker selects the login bound to the command.
+Keep the reader bound only to reads and the writer only to the three writes below.
+
+```yaml
+agents:
+  content-writer:
+    credentials:
+      gh:
+        default:
+          - drn:secret:prod/github/reader
+          - drn:secret:prod/github/proposals
+```
+
+For deployment, replace the sample gateway, principal, agent and App settings. Limit the
+installation to `example-org/example-config`.
 
 | Grant | HTTP cost | What the fence checks |
 |---|---|---|
@@ -904,7 +935,8 @@ visible in the final URL. A denial there can leave an unreferenced tree and comm
 The update permits only a fast-forward. If the branch moved, read it again before
 preparing a new commit.
 
-Name both branches in the same repository. Use `--draft` for a draft or `--body-file -`
+Name both branches in the same repository. Omitting `--draft` opens a ready pull request.
+The pull request fence checks only head and base in the body. Use `--body-file -`
 for a piped description. The provider limits the entire serialized request to 16 KiB
 including JSON escaping so Cedar can inspect both branch names. The HTTP grant allows
 additional room for headers. Success prints the pull request number and URL.
