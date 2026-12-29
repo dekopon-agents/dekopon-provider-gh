@@ -546,6 +546,17 @@ fn jq_help_covers_every_json_output_command_and_explains_bare_lists() {
             "{help}"
         );
         assert!(!help.contains("Pipe the output to jq"));
+        if matches!(command, "pr list" | "issue list" | "repo list")
+            || command.starts_with("search ")
+        {
+            assert!(
+                help.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("A note on stderr tells when there is more"),
+                "{help}"
+            );
+        }
         if matches!(command, "run list" | "workflow list" | "cache list") {
             assert!(
                 help.contains(

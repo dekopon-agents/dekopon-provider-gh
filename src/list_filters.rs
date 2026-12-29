@@ -36,7 +36,7 @@ pub(crate) fn run(
     value: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     crate::qualifiers::validate(command, &value).map_err(|_| invalid_input())?;
     let input: Input = serde_json::from_value(value.clone()).map_err(|_| invalid_input())?;
     crate::validate_login(&input.owner)?;
@@ -148,36 +148,36 @@ pub(crate) fn run(
             || input.label.is_some()
     });
     let fields = input.cli.as_deref().unwrap_or("");
-    let project = |raw: Value| -> Result<Option<Value>, ProviderError> {
+    let eligible = |raw: &Value| {
         if !pr && !raw["pull_request"].is_null() {
-            return Ok(None);
+            return false;
         }
         if search
             && numeric_milestone
                 .is_some_and(|number| raw["milestone"]["number"].as_u64() != Some(number))
         {
-            return Ok(None);
+            return false;
         }
         if !search && pr {
             if state == "merged" && raw["merged_at"].is_null() && raw["merged"] != true {
-                return Ok(None);
+                return false;
             }
             if input
                 .head
                 .as_deref()
                 .is_some_and(|head| raw["head"]["ref"].as_str() != Some(head))
             {
-                return Ok(None);
+                return false;
             }
             if input.draft.is_some_and(|draft| raw["draft"] != draft) {
-                return Ok(None);
+                return false;
             }
             if input.author.as_deref().is_some_and(|author| {
                 !raw["user"]["login"]
                     .as_str()
                     .is_some_and(|login| login.eq_ignore_ascii_case(author))
             }) {
-                return Ok(None);
+                return false;
             }
             if input.assignee.as_deref().is_some_and(|assignee| {
                 !raw["assignees"].as_array().is_some_and(|users| {
@@ -188,7 +188,7 @@ pub(crate) fn run(
                     })
                 })
             }) {
-                return Ok(None);
+                return false;
             }
             if input.label.as_ref().is_some_and(|labels| {
                 labels.iter().any(|label| {
@@ -201,13 +201,16 @@ pub(crate) fn run(
                     })
                 })
             }) {
-                return Ok(None);
+                return false;
             }
         }
+        true
+    };
+    let project = |raw: Value| {
         if pr && !search {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
-            return crate::pulls::cli_pull(&pull, &raw, fields).map(Some);
+            return crate::pulls::cli_pull(&pull, &raw, fields);
         }
         let issue = serde_json::from_value::<crate::issues::RawIssue>(raw.clone())
             .map_err(|_| invalid_response())?;
@@ -222,65 +225,67 @@ pub(crate) fn run(
                 "OPEN"
             });
         }
-        Ok(Some(row))
+        Ok(row)
     };
-    let rows = if input.cli.is_some() {
+    let extract = |body: &[u8]| {
+        if search {
+            crate::Page::search(body)
+        } else {
+            crate::decode(body).map(crate::Page::plain)
+        }
+    };
+    let kind = if pr {
+        crate::RepositoryList::PullRequests
+    } else {
+        crate::RepositoryList::Issues
+    };
+    if input.cli.is_some() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
-        crate::collect_pages_with(
+        let pages = crate::collect_pages_with(
             send,
             base,
             &path,
             crate::Listing {
+                max_pages: crate::MAX_LIST_REQUESTS,
                 limit: input.limit.unwrap_or(30),
                 projection,
+                eligible,
                 accept: crate::ACCEPT_JSON,
             },
-            |body| {
-                let raw: Value = crate::decode(body)?;
-                response_items(raw, search)
-            },
+            extract,
             |row| row["id"].as_u64().map(|id| id.to_string()),
             project,
-        )?
+        )?;
+        Ok(pages.repository(kind, &input.owner, &input.repo, None))
     } else {
         let (page, per_page) = crate::validate_page(input.page, input.per_page)?;
-        let uri = crate::url(
-            base,
-            &format!("{path}&page={page}&per_page={}", per_page.unwrap_or(20)),
-        )?;
+        let per_page = per_page.unwrap_or(20);
+        let uri = crate::url(base, &format!("{path}&page={page}&per_page={per_page}"))?;
         let response = crate::send_get(send, uri, crate::ACCEPT_JSON)?;
-        let raw: Value = crate::decode(&response.body)?;
-        response_items(raw, search)?
+        let next = crate::has_next_link(&response);
+        let raw = extract(&response.body)?;
+        let more = if raw.incomplete {
+            crate::More::Early
+        } else if !next && raw.items.len() < per_page as usize {
+            let offset = (page - 1) * per_page;
+            crate::More::exhausted(raw.total, offset as usize + raw.items.len())
+        } else {
+            projection.remaining(false, next, raw.total)
+        };
+        let rows = raw
+            .items
             .into_iter()
             .take(crate::MAX_LIST_ITEMS)
+            .filter(eligible)
             .map(project)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-    Ok(if pr {
-        json!({"pullRequests":rows})
-    } else {
-        json!({"issues":rows})
-    })
-}
-
-fn response_items(raw: Value, search: bool) -> Result<Vec<Value>, ProviderError> {
-    if search {
-        if raw["incomplete_results"] != false {
-            return Err(ProviderError::new(
-                "incomplete-results",
-                "search indexing is incomplete; results are not exhaustive",
-            ));
-        }
-        raw["items"]
-            .as_array()
-            .cloned()
-            .ok_or_else(invalid_response)
-    } else {
-        raw.as_array().cloned().ok_or_else(invalid_response)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(crate::Pages { rows, more }.repository(
+            kind,
+            &input.owner,
+            &input.repo,
+            Some((page, next)),
+        ))
     }
 }

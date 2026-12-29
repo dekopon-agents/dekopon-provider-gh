@@ -580,13 +580,14 @@ const REPOSITORIES: &[Leaf] = &[
     },
     Leaf {
         name: "list",
-        about: "List repositories for a named owner",
+        about: "List public repositories for a named owner",
         grammar: |command| {
             command
                 .arg(Arg::new("owner").required(true).value_name("OWNER"))
                 .arg(limit_arg())
                 .args(json_args())
                 .args(crate::qualifiers::repo_args())
+                .after_help("Try gh repo list example-org -L 50. Up to ten requests. Only public repositories are available.")
         },
     },
     Leaf {
@@ -794,7 +795,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(limit_arg())
                 .args(json_args())
                 .args(crate::qualifiers::args("pr list"))
-                .after_help("--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.\nWith --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.")
+                .after_help("Try gh pr list -R o/r -L 50. Up to ten requests.\n--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.\nWith --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.")
         },
     },
     Leaf {
@@ -997,6 +998,7 @@ const ISSUES: &[Leaf] = &[
                 .arg(limit_arg())
                 .args(json_args())
                 .args(crate::qualifiers::args("issue list"))
+                .after_help("Try gh issue list -R o/r -L 50. Up to ten requests.")
         },
     },
     Leaf {
@@ -1054,7 +1056,7 @@ fn limit_arg() -> Arg {
         .long("limit")
         .value_name("N")
         .value_parser(clap::value_parser!(u64).range(1..=100))
-        .help("At most 100; 30 if omitted")
+        .help("At most 100; 30 if omitted. A note on stderr tells when there is more")
 }
 
 fn repo_arg(required: bool) -> Arg {

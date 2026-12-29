@@ -421,7 +421,7 @@ pub(crate) fn list(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let mut input = input;
     crate::qualifiers::remove_nulls("pr list", &mut input);
     if crate::qualifiers::has_values("pr list", &input) {
@@ -457,25 +457,28 @@ pub(crate) fn list(
             input.cli_limit.unwrap_or(30),
             projection,
             |raw| {
-                if merged && raw["merged_at"].is_null() && raw["merged"] != true {
-                    return Ok(None);
-                }
-                if input.author.as_deref().is_some_and(|author| {
-                    !raw["user"]["login"]
-                        .as_str()
-                        .is_some_and(|login| login.eq_ignore_ascii_case(author))
-                }) {
-                    return Ok(None);
-                }
+                (!merged || !raw["merged_at"].is_null() || raw["merged"] == true)
+                    && input.author.as_deref().is_none_or(|author| {
+                        raw["user"]["login"]
+                            .as_str()
+                            .is_some_and(|login| login.eq_ignore_ascii_case(author))
+                    })
+            },
+            |raw| {
                 let pull = serde_json::from_value::<RawPull>(raw.clone())
                     .map_err(|_| invalid_response())?;
                 if !is_sha(&pull.head.sha) || !is_sha(&pull.base.sha) {
                     return Err(invalid_response());
                 }
-                cli_pull(&pull, &raw, fields).map(Some)
+                cli_pull(&pull, &raw, fields)
             },
         )?;
-        return Ok(json!({"pullRequests": items}));
+        return Ok(items.repository(
+            crate::RepositoryList::PullRequests,
+            &input.owner,
+            &input.repo,
+            None,
+        ));
     }
     if input.cli_limit.is_some() {
         return Err(invalid_input());
@@ -536,11 +539,19 @@ pub(crate) fn list(
         })
         .collect::<Result<Vec<_>, ProviderError>>()?;
 
-    Ok(json!({
-        "pullRequests": items,
-        "page": page,
-        "hasMore": has_more,
-    }))
+    Ok(crate::Pages {
+        rows: items,
+        more: crate::Projection::drops_rows_when(
+            matches!(state, StateFilter::Merged) || input.author.is_some(),
+        )
+        .remaining(false, has_more, None),
+    }
+    .repository(
+        crate::RepositoryList::PullRequests,
+        &input.owner,
+        &input.repo,
+        Some((page, has_more)),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -735,10 +746,7 @@ pub(crate) fn execute_diff(
             (diff, note + &guides.text())
         }
     };
-    if !note.is_empty() {
-        #[cfg(target_arch = "wasm32")]
-        dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(&note);
-    }
+    crate::report::stderr(&note);
     out.write_all(diff.as_bytes())
         .map_err(|error| unwritten(error.to_string()))
 }
@@ -965,14 +973,17 @@ pub(crate) fn status(
             base,
             &format!("{path}/check-runs?filter=all"),
             crate::Listing {
+                eligible: |_: &Value| true,
+                max_pages: crate::MAX_LIST_REQUESTS,
                 limit: crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS,
                 projection: crate::Projection::KeepsEveryRow,
                 accept: ACCEPT_JSON,
             },
-            |body| checks_page(body, "check_runs", &mut check_total),
+            |body| checks_page(body, "check_runs", &mut check_total).map(crate::Page::plain),
             crate::list_key,
-            |row| Ok(Some(row)),
-        )?;
+            Ok,
+        )?
+        .complete()?;
         checks_complete(&check_runs, check_total)?;
         let statuses_response = send_get(
             &mut bounded_send,
@@ -1007,14 +1018,17 @@ pub(crate) fn status(
             base,
             &format!("/repos/{owner}/{repo}/actions/runs?head_sha={head}"),
             crate::Listing {
+                eligible: |_: &Value| true,
+                max_pages: crate::MAX_LIST_REQUESTS,
                 limit: crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS,
                 projection: crate::Projection::KeepsEveryRow,
                 accept: ACCEPT_JSON,
             },
-            |body| checks_page(body, "workflow_runs", &mut action_total),
+            |body| checks_page(body, "workflow_runs", &mut action_total).map(crate::Page::plain),
             crate::list_key,
-            |row| Ok(Some(row)),
-        )?;
+            Ok,
+        )?
+        .complete()?;
         checks_complete(&actions, action_total)?;
         let mut workflow = std::collections::HashMap::new();
         for action in actions {

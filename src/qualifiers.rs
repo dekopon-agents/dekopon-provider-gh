@@ -49,6 +49,16 @@ pub(crate) fn repo_args() -> Vec<Arg> {
     args
 }
 
+pub(crate) fn public_only(private: bool, visibility: Option<&str>) -> Result<(), ProviderError> {
+    if private || matches!(visibility, Some("private" | "internal")) {
+        return Err(ProviderError::new(
+            "usage",
+            "gh repo list reads public repositories only",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn repo_dispatch(
     matches: &ArgMatches,
     input: &mut Map<String, Value>,
@@ -73,12 +83,15 @@ pub(crate) fn repo_dispatch(
             ));
         }
     }
+    public_only(
+        matches.get_flag("private"),
+        matches.get_one::<String>("visibility").map(String::as_str),
+    )?;
     for (flag, field) in [
         ("source", "source"),
         ("fork", "fork"),
         ("archived", "archived"),
         ("no-archived", "noArchived"),
-        ("private", "private"),
         ("public", "public"),
     ] {
         if matches.get_flag(flag) {

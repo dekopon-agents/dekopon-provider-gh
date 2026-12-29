@@ -147,7 +147,7 @@ macro_rules! search_handler {
             input: Value,
             base: &Base,
             send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-        ) -> Result<Value, ProviderError> {
+        ) -> Result<crate::Report, ProviderError> {
             run($id, input, base, send)
         }
     };
@@ -163,7 +163,7 @@ pub(crate) fn run(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let command = match id {
         crate::ids::SEARCH_PRS => "search prs",
         crate::ids::SEARCH_ISSUES => "search issues",
@@ -275,27 +275,22 @@ pub(crate) fn run(
     {
         path.push_str(&format!("&search_type={kind}"));
     }
-    let mut total = None;
-    let mut received = 0_u64;
     let single_page = input
         .search_type
         .as_deref()
         .is_some_and(|kind| kind == "semantic" || kind == "hybrid");
-    let mut bounded_send = |request| {
-        let mut response = send(request)?;
-        if single_page {
-            response
-                .headers
-                .retain(|header| !header.name.eq_ignore_ascii_case("link"));
-        }
-        Ok(response)
-    };
-    let rows = crate::collect_pages_with(
-        &mut bounded_send,
+    let pages = crate::collect_pages_with(
+        send,
         base,
         &path,
         crate::Listing {
+            eligible: |_: &Value| true,
             limit: input.limit.unwrap_or(30),
+            max_pages: if single_page {
+                1
+            } else {
+                crate::MAX_LIST_REQUESTS
+            },
             projection: crate::Projection::KeepsEveryRow,
             accept: if id == crate::ids::SEARCH_CODE {
                 "application/vnd.github.text-match+json"
@@ -303,31 +298,7 @@ pub(crate) fn run(
                 crate::ACCEPT_JSON
             },
         },
-        |body| {
-            let page: Value = crate::decode(body)?;
-            if page["incomplete_results"] != false {
-                if id == crate::ids::SEARCH_CODE
-                    && let Some(repo) = &input.repo
-                    && page["incomplete_results"] == true
-                    && received == 0
-                    && page["items"].as_array().is_some_and(Vec::is_empty)
-                {
-                    return Err(code_not_searchable(&input.owner, repo, &input.query));
-                }
-                return Err(ProviderError::new(
-                    "incomplete-results",
-                    "search indexing is incomplete; results are not exhaustive",
-                ));
-            }
-            let count = page["total_count"].as_u64().ok_or_else(invalid_response)?;
-            total = Some(count);
-            let items = page["items"]
-                .as_array()
-                .cloned()
-                .ok_or_else(invalid_response)?;
-            received += items.len() as u64;
-            Ok(items)
-        },
+        crate::Page::search,
         |item| result_key(id, item),
         |item| project(id, fields, item),
     )
@@ -338,16 +309,23 @@ pub(crate) fn run(
             error
         }
     })?;
-    if !single_page
-        && rows.len() < input.limit.unwrap_or(30)
-        && total.is_some_and(|count| count > received)
+    let count = pages.rows.len();
+    if id == crate::ids::SEARCH_CODE
+        && let Some(repo) = &input.repo
+        && count == 0
+        && pages.more == crate::More::Early
     {
-        return Err(ProviderError::new(
-            "index-ceiling",
-            "GitHub search exposes only the first 1000 indexed results",
-        ));
+        return Err(code_not_searchable(&input.owner, repo, &input.query));
     }
-    Ok(Value::Array(rows))
+    let mut report = crate::Report::from(Value::Array(pages.rows));
+    pages.more.describe(
+        count,
+        1,
+        "no results among repositories this login can see",
+        "",
+        &mut report,
+    );
+    Ok(report)
 }
 
 fn code_not_searchable(owner: &str, repo: &str, query: &str) -> ProviderError {
@@ -422,7 +400,7 @@ fn text_matches(value: &Value) -> Value {
     Value::Array(fragments)
 }
 
-fn project(id: &str, fields: &str, item: Value) -> Result<Option<Value>, ProviderError> {
+fn project(id: &str, fields: &str, item: Value) -> Result<Value, ProviderError> {
     let mut row = serde_json::Map::new();
     for field in fields.split(',') {
         if field == "textMatches" {
@@ -493,7 +471,7 @@ fn project(id: &str, fields: &str, item: Value) -> Result<Option<Value>, Provide
             },
         );
     }
-    Ok(Some(Value::Object(row)))
+    Ok(Value::Object(row))
 }
 
 fn result_key(id: &str, item: &Value) -> Option<String> {
@@ -558,7 +536,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn native_search_collects_two_pages_and_refuses_inconsistent_index() {
+    fn native_search_keeps_rows_when_the_index_count_exceeds_the_reply() {
         fn check_page(req: &crate::Request, uri: &str) {
             assert_eq!(req.uri, uri);
             assert!(
@@ -596,9 +574,9 @@ mod tests {
         ]);
         let rows =
             super::run(ids::SEARCH_CODE, input.clone(), &GITHUB_API, &mut send).expect("two pages");
-        assert_eq!(rows.as_array().expect("rows").len(), 2);
+        assert_eq!(rows.value.as_array().expect("rows").len(), 2);
         assert_eq!(
-            rows[1]["repository"],
+            rows.value[1]["repository"],
             json!({
                 "nameWithOwner":"octo/hello","id":"","url":"","isPrivate":false,"isFork":false
             })
@@ -610,9 +588,12 @@ mod tests {
                 &json!({"total_count":1001,"incomplete_results":false,"items":[{"repository":{"full_name":"octo/hello"},"path":"src/a.rs","sha":"a"}]}),
             ),
         )]);
-        let error = super::run(ids::SEARCH_CODE, input, &GITHUB_API, &mut send)
-            .expect_err("index not exhausted");
+        let partial =
+            super::run(ids::SEARCH_CODE, input, &GITHUB_API, &mut send).expect("short search");
+        assert_eq!(partial.value[0]["sha"], "a");
+        let error = partial.failure.expect("index not exhausted");
         assert_eq!(error.code(), "index-ceiling");
+        assert_eq!(error.message(), "GitHub counted 1001 matches and sent 1");
     }
 
     #[test]
@@ -652,37 +633,50 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_incomplete_page_after_rows_keeps_the_general_sentence() {
+    fn native_an_empty_incomplete_page_keeps_prior_rows_and_reports_an_early_stop() {
+        let base = crate::Base::from_static("https://example.test/gh");
         let mut send = scripted(vec![
             step(
-                |_| {},
+                |req| {
+                    assert_eq!(
+                        req.uri,
+                        "https://example.test/gh/search/code?q=repo%3Aocto%2Fhello%20fix&page=1&per_page=30"
+                    )
+                },
                 response_with_headers(
                     200,
                     &[(
                         "link",
-                        "<https://api.github.com/search/code?page=2>; rel=\"next\"",
+                        "<https://example.test/gh/search/code?page=2>; rel=\"next\"",
                     )],
                     &json!({"total_count":2,"incomplete_results":false,"items":[{"repository":{"full_name":"octo/hello"},"path":"src/a.rs","sha":"a"}]}),
                 ),
             ),
             step(
-                |_| {},
+                |req| {
+                    assert_eq!(
+                        req.uri,
+                        "https://example.test/gh/search/code?q=repo%3Aocto%2Fhello%20fix&page=2&per_page=30"
+                    )
+                },
                 json_response(
                     200,
                     &json!({"total_count":2,"incomplete_results":true,"items":[]}),
                 ),
             ),
         ]);
-        let error = super::run(
+        let report = super::run(
             ids::SEARCH_CODE,
             json!({"owner":"octo","repo":"hello","query":"fix"}),
-            &GITHUB_API,
+            &base,
             &mut send,
         )
-        .expect_err("incomplete second page");
+        .expect("first page preserved");
+        assert_eq!(report.value[0]["sha"], "a");
+        let error = report.failure.expect("incomplete second page");
         assert_eq!(
             error.message(),
-            "search indexing is incomplete; results are not exhaustive"
+            "GitHub's search stopped early; there may be more matches"
         );
     }
 
@@ -720,7 +714,7 @@ mod tests {
                         &mut send,
                     )
                     .expect("scoped search");
-                    assert_eq!(rows, json!([]));
+                    assert_eq!(rows.value, json!([]));
                 }
             }
         }
@@ -749,7 +743,7 @@ mod tests {
             )
             .expect("repository projection");
             assert_eq!(
-                rows[0]["repository"],
+                rows.value[0]["repository"],
                 json!({"name":"hello","nameWithOwner":"octo/hello"})
             );
         }
@@ -776,7 +770,7 @@ mod tests {
         )
         .expect("commit result without id");
         assert_eq!(
-            rows,
+            rows.value,
             json!([{"sha":"abc","author":null,"commit":null,"committer":null,"parents":null,
                 "repository":{"fullName":"moss/pebble","description":"","id":"","name":"",
                     "isFork":false,"isPrivate":false,"url":"",

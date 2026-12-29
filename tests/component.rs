@@ -695,7 +695,7 @@ fn component_owner_scope_and_login_only_assignees_are_projected()
 }
 
 #[test]
-fn component_incomplete_search_keeps_the_general_sentence_with_rows_an_owner_or_another_kind()
+fn component_incomplete_search_keeps_hits_and_distinguishes_an_unindexed_repository()
 -> Result<(), Box<dyn std::error::Error>> {
     let row = json!({"repository":{"full_name":"octo/hello"},"path":"src/main.rs","sha":"abc"});
     for (capability, input, path, items) in [
@@ -733,10 +733,17 @@ fn component_incomplete_search_keeps_the_general_sentence_with_rows_an_owner_or_
         )?;
         assert_eq!(output.status, 3, "{path}");
         assert_eq!(
-            output.stderr, "search indexing is incomplete; results are not exhaustive\n",
+            output.stderr, "GitHub's search stopped early; there may be more matches\n",
             "{path}"
         );
-        assert!(output.stdout.is_empty(), "{path}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?,
+            if total == 0 {
+                json!([])
+            } else {
+                json!([{"sha":"abc"}])
+            }
+        );
     }
     Ok(())
 }
@@ -779,6 +786,7 @@ fn component_repo_list_requires_its_own_grant_and_renders_a_short_array()
         input,
         "/users/octo/repos?type=owner&page=1&per_page=100",
     )?;
+    assert_eq!(result.stderr, "public repositories only\n");
     assert_eq!(result.status, 0, "{}", result.stderr);
     assert_eq!(
         serde_json::from_slice::<Value>(&result.stdout)?,
