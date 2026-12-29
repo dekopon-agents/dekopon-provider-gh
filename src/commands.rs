@@ -1018,6 +1018,8 @@ const ISSUES: &[Leaf] = &[
                             .value_parser(clap::value_parser!(bool))
                     }),
                 )
+                .after_help("gh issue comment 7 -R octo/hello --edit-last --create-if-none --body 'Checks passed'
+Up to 10 lookups and one mutation. The receipt reports action as edited or created. On exit 5, read the comments before posting again.")
         },
     },
 ];

@@ -43,7 +43,7 @@ const CONCLUSIONS: &[&str] = &[
 ];
 
 #[derive(Debug, PartialEq)]
-enum ActionError {
+pub(crate) enum ActionError {
     NotFoundOrNotAccessible,
     Incomplete,
     RunFailed,
@@ -1031,11 +1031,15 @@ fn annotations(
 pub(crate) fn write_output(
     out: &mut dyn Write,
     text: &str,
-    page_error: Option<ProviderError>,
+    failure: Option<ProviderError>,
 ) -> Result<(), ProviderError> {
-    out.write_all(text.as_bytes())
-        .map_err(|_| invalid_response())?;
-    page_error.map_or(Ok(()), Err)
+    match (out.write_all(text.as_bytes()), failure) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(error)) => Err(error),
+        (Err(cause), failure) => Err(failure
+            .unwrap_or_else(invalid_response)
+            .with_context(format!("could not write Actions output ({cause})"))),
+    }
 }
 
 pub(crate) fn execute(

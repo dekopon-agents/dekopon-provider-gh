@@ -55,7 +55,39 @@ pub struct ProviderError {
     message: String,
 }
 
+impl crate::Access {
+    pub(crate) fn reply<T>(
+        self,
+        read: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let result = read();
+        match self {
+            Self::Read => result,
+            Self::Write => result.map_err(|error| match error.code {
+                ErrorCode::Existing("invalid-response" | "incomplete-results") => {
+                    ProviderError::unconfirmed(error)
+                }
+                ErrorCode::Existing(_)
+                | ErrorCode::RetryAfter
+                | ErrorCode::Write(_)
+                | ErrorCode::Jq => error,
+            }),
+        }
+    }
+}
+
 impl ProviderError {
+    pub(crate) fn outcome_unknown(&self) -> bool {
+        match self.code {
+            ErrorCode::Write(WriteOutcome::Unknown) => true,
+            ErrorCode::Write(
+                WriteOutcome::Conflict | WriteOutcome::BranchExists | WriteOutcome::BranchMoved,
+            )
+            | ErrorCode::Existing(_)
+            | ErrorCode::RetryAfter
+            | ErrorCode::Jq => false,
+        }
+    }
     pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code: ErrorCode::Existing(code),
@@ -109,10 +141,7 @@ impl ProviderError {
         self
     }
     pub(crate) fn unconfirmed(cause: impl fmt::Display) -> Self {
-        Self {
-            code: ErrorCode::Write(WriteOutcome::Unknown),
-            message: format!("write outcome is unknown, read state first ({cause})"),
-        }
+        Self::write(WriteOutcome::Unknown).with_context(cause.to_string())
     }
     pub(crate) fn write(outcome: WriteOutcome) -> Self {
         let message = match outcome {
@@ -121,9 +150,7 @@ impl ProviderError {
                 "branch exists; choose a new name or read the existing branch"
             }
             WriteOutcome::BranchMoved => "branch moved; read it again",
-            WriteOutcome::Unknown => {
-                "file write outcome is unknown; read state before deciding what to do next"
-            }
+            WriteOutcome::Unknown => "write outcome is unknown, read state first",
         };
         Self {
             code: ErrorCode::Write(outcome),

@@ -62,11 +62,14 @@ Failures leave stdout empty. Use exit status plus stderr, not a named broker det
   `HTTP 404: not found, or not visible to this credential` or
   `HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch`.
   Check the reason and any accepted permissions or scopes GitHub lists.
+- Exit 3 also covers a failed connection (`dns`, `connect`, `tls`) or a broker refusal before
+  sending (`denied`). The PUT never reached GitHub. Check the connection or grant.
 - Exit 75 reports a shared rate limit and how long to wait.
 - Exit 5 means the write may have happened. HTTP 408, 499, 5xx, redirects and unexpected
   successes give a status such as `write outcome is unknown, read state first (HTTP 502)`.
-  Transport failure or an unreadable or inconsistent success gives
-  `file write outcome is unknown; read state before deciding what to do next`.
+  A dropped connection after sending gives `write outcome is unknown, read state first (protocol)`.
+  An unreadable or inconsistent success gives
+  `write outcome is unknown, read state first (endpoint returned an invalid resource)`.
 
 A broker-side operation timeout is a broker failure without an exit status and must also be
 treated as unknown. Read state before deciding what to do next; never blindly retry an unknown

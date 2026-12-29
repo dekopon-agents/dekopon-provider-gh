@@ -205,11 +205,10 @@ struct ReviewCommit {
     oid: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct RawMerge {
     sha: String,
     merged: bool,
-    #[serde(default)]
     message: Option<String>,
 }
 
@@ -310,12 +309,14 @@ fn submit_review(
         return Err(status_error(&response, crate::Access::Write, None));
     }
 
-    review_output(
-        decode(&response.body)?,
-        pull.number,
-        &pull.head.sha,
-        expected_state,
-    )
+    crate::Access::Write.reply(|| {
+        review_output(
+            decode(&response.body)?,
+            pull.number,
+            &pull.head.sha,
+            expected_state,
+        )
+    })
 }
 
 fn submit_approval(
@@ -332,6 +333,7 @@ fn submit_approval(
         },
         base,
         send,
+        Ok,
     )?;
     let pull = data.repository.pull_request;
     if pull.number != input.number
@@ -353,7 +355,7 @@ fn submit_approval(
     }
     require_expected_head(&pull.head_ref_oid, input.expected_head_sha.as_deref())?;
 
-    let data: ApprovalResult = graphql::execute(
+    graphql::execute(
         APPROVE_PULL_REQUEST,
         &ApprovalMutation {
             pull_request_id: &pull.id,
@@ -362,22 +364,24 @@ fn submit_approval(
         },
         base,
         send,
-    )?;
-    let review = data.add_pull_request_review.pull_request_review;
-    review_output(
-        RawReview {
-            id: review
-                .full_database_id
-                .parse()
-                .map_err(|_| invalid_response())?,
-            state: review.state,
-            commit_id: review.commit.oid,
-            user: review.author,
-            submitted_at: review.submitted_at,
+        |data: ApprovalResult| {
+            let review = data.add_pull_request_review.pull_request_review;
+            review_output(
+                RawReview {
+                    id: review
+                        .full_database_id
+                        .parse()
+                        .map_err(|_| invalid_response())?,
+                    state: review.state,
+                    commit_id: review.commit.oid,
+                    user: review.author,
+                    submitted_at: review.submitted_at,
+                },
+                pull.number,
+                &pull.head_ref_oid,
+                "APPROVED",
+            )
         },
-        pull.number,
-        &pull.head_ref_oid,
-        "APPROVED",
     )
 }
 
@@ -387,7 +391,10 @@ fn review_output(
     head_sha: &str,
     expected_state: &str,
 ) -> Result<Value, ProviderError> {
-    if review.state != expected_state || !review.commit_id.eq_ignore_ascii_case(head_sha) {
+    if review.id == 0
+        || review.state != expected_state
+        || !review.commit_id.eq_ignore_ascii_case(head_sha)
+    {
         return Err(invalid_response());
     }
     Ok(json!({
@@ -458,22 +465,32 @@ pub(crate) fn merge(
         return Err(status_error(&response, crate::Access::Write, conflict));
     }
 
-    let merged = decode::<RawMerge>(&response.body)?;
-    if !merged.merged {
-        return Err(invalid_response());
-    }
-    let (message, _) = truncate_text(
-        merged.message.as_deref().unwrap_or(""),
-        MAX_MESSAGE_OUT_BYTES,
-    );
-
-    Ok(json!({
-        "merged": true,
-        "sha": merged.sha,
-        "pullNumber": pull.number,
-        "headSha": pull.head.sha,
-        "message": message,
-    }))
+    crate::Access::Write.reply(|| {
+        let reply: Value = decode(&response.body)?;
+        if reply["merged"] == false {
+            let mut message = "GitHub did not merge it".to_owned();
+            if let Some(reason) = graphql::line(&reply, "message", graphql::MAX_ERROR_BYTES) {
+                message.push_str(": ");
+                message.push_str(&reason);
+            }
+            return Err(ProviderError::new("merge-conflict", message));
+        }
+        let merged: RawMerge = serde_json::from_value(reply).map_err(|_| invalid_response())?;
+        if !is_sha(&merged.sha) {
+            return Err(invalid_response());
+        }
+        let (message, _) = truncate_text(
+            merged.message.as_deref().unwrap_or(""),
+            MAX_MESSAGE_OUT_BYTES,
+        );
+        Ok(json!({
+            "merged": merged.merged,
+            "sha": merged.sha,
+            "pullNumber": pull.number,
+            "headSha": pull.head.sha,
+            "message": message,
+        }))
+    })
 }
 
 fn pinned_pull(
@@ -695,7 +712,12 @@ mod tests {
                 ]),
             )
             .expect_err("contradictory echo fails");
-            assert_eq!(error.code(), "invalid-response");
+            assert_eq!(error.code(), "write-outcome-unknown");
+            assert_eq!(Failure::code(&error).status().get(), 5);
+            assert_eq!(
+                error.message(),
+                "write outcome is unknown, read state first (endpoint returned an invalid resource)"
+            );
         }
     }
 
