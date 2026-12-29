@@ -50,6 +50,177 @@ async fn filtered(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn release_list_and_ls_show_one_short_page_in_service_order_using_publication_times() {
+    let rows = json!([
+        {"tag_name":"v2-rc","created_at":"2026-01-02T00:00:00Z","published_at":"2026-03-11T12:34:56Z","draft":false,"prerelease":true,"body":"notes","assets":[{"name":"file"}]},
+        {"tag_name":"next","created_at":"2026-01-03T00:00:00Z","published_at":null,"draft":true,"prerelease":false},
+        {"tag_name":"v1","created_at":"2026-01-01T00:00:00Z","published_at":"2026-01-25T01:02:03Z","draft":false,"prerelease":false}
+    ]);
+    let selected = json!([
+        {"tagName":"v2-rc","publishedAt":"2026-03-11T12:34:56Z"},
+        {"tagName":"next","publishedAt":null},
+        {"tagName":"v1","publishedAt":"2026-01-25T01:02:03Z"}
+    ]);
+    let mut step = exchange(
+        "/repos/example/widget/releases?per_page=11",
+        "GET",
+        Value::Null,
+        rows.clone(),
+    );
+    step["response"]["headers"]["link"] =
+        json!(r#"<https://api.github.com/repositories/1/releases?page=2>; rel="next""#);
+    let args = [
+        "release",
+        "list",
+        "-R",
+        "example/widget",
+        "-L",
+        "11",
+        "--json",
+        "tagName,publishedAt",
+    ];
+    let notice = "showing the first 3 releases; there are more\n";
+    let (status, stderr, stdout) = filtered(&args, vec![step.clone()], None).await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), selected);
+    assert_eq!(stderr, notice);
+    let (status, stderr, stdout) = filtered(
+        &[
+            "release",
+            "--repo",
+            "example/widget",
+            "ls",
+            "--limit",
+            "11",
+            "--json",
+            "tagName,publishedAt,isDraft,isPrerelease",
+            "-q",
+            ".[] | select(.isDraft == false) | [.tagName,.publishedAt,.isPrerelease] | @tsv",
+        ],
+        vec![step.clone()],
+        None,
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stderr, notice);
+    assert_eq!(
+        stdout,
+        b"v2-rc\t2026-03-11T12:34:56Z\ttrue\nv1\t2026-01-25T01:02:03Z\tfalse\n"
+    );
+    let (status, stderr, stdout) = filtered(
+        &args[..4],
+        vec![exchange(
+            "/repos/example/widget/releases?per_page=30",
+            "GET",
+            Value::Null,
+            rows,
+        )],
+        None,
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        b"v2-rc\t2026-03-11T12:34:56Z\tPre-release\nnext\t-\tDraft\nv1\t2026-01-25T01:02:03Z\n"
+    );
+
+    let (status, stderr, stdout) = invoke(
+        "gh.release.list",
+        json!({"owner":"example","repo":"widget","limit":11}),
+        vec![step],
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({
+            "releases":[
+                {"tagName":"v2-rc","publishedAt":"2026-03-11T12:34:56Z","isDraft":false,"isPrerelease":true},
+                {"tagName":"next","publishedAt":null,"isDraft":true,"isPrerelease":false},
+                {"tagName":"v1","publishedAt":"2026-01-25T01:02:03Z","isDraft":false,"isPrerelease":false}
+            ],
+            "note":notice.trim_end()
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn release_list_keeps_refusals_and_rate_limits_and_never_retries() {
+    for (http, limit, status, reason) in [
+        (
+            403,
+            "100",
+            3,
+            "HTTP 403: GitHub refused this call. GitHub says: Blocked by policy",
+        ),
+        (429, "1", 75, "Wait 60 s"),
+    ] {
+        let mut step = exchange(
+            &format!("/repos/example/widget/releases?per_page={limit}"),
+            "GET",
+            Value::Null,
+            json!({"message":"Blocked by policy"}),
+        );
+        step["response"]["status"] = json!(http);
+        if http == 429 {
+            step["response"]["headers"]["retry-after"] = json!("60");
+        }
+        let (actual, stderr, stdout) = filtered(
+            &["release", "list", "-R", "example/widget", "-L", limit],
+            vec![step],
+            None,
+        )
+        .await;
+        assert_eq!(actual, status, "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_release_page_suggests_a_smaller_limit_unless_already_at_one() {
+    let broker: Value = serde_yaml_ng::from_str(
+        &include_str!("../examples/pr-summarizer-linter/broker.yaml").replace("#release ", ""),
+    )
+    .unwrap();
+    let grant: ExecutionConstraints = serde_json::from_value(
+        broker["capabilities"]["gh"]["capabilities"]["gh.release.list"]["constraints"].clone(),
+    )
+    .unwrap();
+    let http = grant.http.as_ref().unwrap();
+    assert_eq!(http.max_requests, 1);
+    assert_eq!(http.allowed_methods, ["GET"]);
+    for (limit, message) in [
+        (11, "Release page exceeds the response limit. Try -L 5.\n"),
+        (
+            1,
+            "Even one release exceeds the response limit. Check the repository's releases page.\n",
+        ),
+    ] {
+        let step = exchange(
+            &format!("/repos/example/widget/releases?per_page={limit}"),
+            "GET",
+            Value::Null,
+            json!([{"tag_name":"v1","published_at":null,"draft":true,"prerelease":false,"body":"x".repeat(2 * 1024 * 1024)}]),
+        );
+        let (status, stderr, stdout) = invoke_under(
+            grant.clone(),
+            "gh.release.list",
+            json!({"owner":"example","repo":"widget","limit":limit,"_cliOutput":"tagName"}),
+            vec![step],
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(status, 3, "{stderr}");
+        assert_eq!(stderr, message);
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn jq_prints_each_result_and_distinguishes_filter_failures_from_request_failures() {
     let pull = json!({"number":7,"title":"Review","state":"open","draft":false,"merged":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","head":{"ref":"feature","sha":"a".repeat(40)},"base":{"ref":"main","sha":"c".repeat(40)}});
     for (args, path, body) in [

@@ -9,6 +9,7 @@ when { context has via && context.via == "dekopon-gatewayd"
 @id("pr-summarizer-linter-gh-surface")
 permit(principal == Dekopon::Principal::"maintainer",
        action in [Dekopon::Action::"gh.content.read",
+//release                   Dekopon::Action::"gh.release.list",
                   Dekopon::Action::"gh.pull-request.read",
                   Dekopon::Action::"gh.pull-request.diff",
                   Dekopon::Action::"gh.pull-request.status",
@@ -26,6 +27,7 @@ permit(principal == Dekopon::Principal::"maintainer",
        action == Dekopon::Action::"secret.use",
        resource == Dekopon::Secret::"drn:secret:example/github/reader")
 when { ["gh.content.read", "gh.pull-request.read", "gh.pull-request.diff",
+//release         "gh.release.list",
         "gh.pull-request.status", "gh.run.list", "gh.run.read", "gh.actions.logs.read"].contains(context.capability)
     && context.provider == "gh" && context.sink == "httpBearer"
     && context.agent == "pr-summarizer-linter" && context.via == "dekopon-gatewayd"

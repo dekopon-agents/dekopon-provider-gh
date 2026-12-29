@@ -9,6 +9,7 @@ pub(crate) const PR: &str = "assignees,author,baseRefName,baseRefOid,body,closed
 pub(crate) const ISSUE: &str =
     "assignees,author,body,closedAt,createdAt,labels,number,state,title,updatedAt,url";
 pub(crate) const REPO: &str = "createdAt,defaultBranchRef,description,isArchived,isFork,isPrivate,name,nameWithOwner,owner,pushedAt,updatedAt,url,visibility";
+pub(crate) const RELEASE: &str = "tagName,publishedAt,isDraft,isPrerelease";
 pub(crate) const FILE: &str =
     "name,path,gitSHA,size,url,htmlUrl,gitUrl,downloadUrl,type,encoding,content";
 pub(crate) const DIR: &str = "name,path,type,gitSHA,size";
@@ -31,6 +32,7 @@ pub(crate) fn fields(area: &str, verb: &str) -> Option<String> {
         ("pr", "list" | "view") => PR,
         ("issue", "list" | "view") => ISSUE,
         ("repo", "view" | "list") => REPO,
+        ("release", "list") => RELEASE,
         ("repo", "read-file") => FILE,
         ("repo", "read-dir") => DIR,
         ("search", "prs") => SEARCH_PR,
@@ -81,6 +83,7 @@ pub(crate) fn validate_selection(
         ("gh.auth.status", None) => ("auth", "status"),
         ("gh.repo.read", None) => ("repo", "view"),
         ("gh.repo.list", None) => ("repo", "list"),
+        (crate::ids::RELEASE_LIST, None) => ("release", "list"),
         ("gh.content.read", Some("read-file")) => ("repo", "read-file"),
         ("gh.content.read", Some("read-dir")) => ("repo", "read-dir"),
         ("gh.pull-request.read" | "gh.pull-request.read-linked", None) => ("pr", "view"),
@@ -189,6 +192,7 @@ pub(crate) fn render(
         "gh.pull-request.list"
             | "gh.issue.list"
             | "gh.repo.list"
+            | crate::ids::RELEASE_LIST
             | "gh.search.prs"
             | "gh.search.issues"
             | "gh.search.repos"
@@ -214,6 +218,7 @@ pub(crate) fn render(
         "gh.pull-request.list" => &value["pullRequests"],
         "gh.issue.list" => &value["issues"],
         "gh.repo.list" => &value["repositories"],
+        crate::ids::RELEASE_LIST => &value["releases"],
         "gh.content.read" if list => &value["entries"],
         _ => value,
     };
@@ -287,6 +292,23 @@ pub(crate) fn render(
             "gh.pull-request.list" => &["number", "title", "headRefName", "createdAt"],
             "gh.issue.list" => &["number", "title", "labels", "updatedAt"],
             "gh.repo.read" | "gh.repo.list" => &["nameWithOwner", "description"],
+            crate::ids::RELEASE_LIST => {
+                output.push_str(
+                    row["tagName"]
+                        .as_str()
+                        .ok_or_else(crate::invalid_response)?,
+                );
+                output.push('\t');
+                output.push_str(row["publishedAt"].as_str().unwrap_or("-"));
+                if row["isDraft"] == true {
+                    output.push_str("\tDraft");
+                }
+                if row["isPrerelease"] == true {
+                    output.push_str("\tPre-release");
+                }
+                output.push('\n');
+                continue;
+            }
             "gh.search.prs" | "gh.search.issues" => &["number", "title", "repository", "state"],
             "gh.search.repos" => &["fullName", "description"],
             "gh.search.code" => {

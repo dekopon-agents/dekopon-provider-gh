@@ -288,6 +288,8 @@ enum Node {
     Leaf(Leaf),
 }
 
+const RELEASE_EXAMPLE: &str = "gh release list -R example/widget -L 11 --json tagName,publishedAt";
+
 const SURFACE: &[Node] = &[
     Node::Leaf(Leaf {
         name: "api",
@@ -356,6 +358,24 @@ const SURFACE: &[Node] = &[
         name: "repo",
         about: "Work with repositories",
         leaves: REPOSITORIES,
+    },
+    Node::Group {
+        name: "release",
+        about: RELEASE_EXAMPLE,
+        leaves: &[Leaf {
+            name: "list",
+            about: "List release tags and publication times in one GET (alias: ls)",
+            grammar: |command| {
+                command
+                    .arg(repo_arg(true))
+                    .arg(limit_arg())
+                    .args(json_args())
+                    .after_help(format!(
+                        "One page in GitHub's order, possibly shorter than requested. Ten gaps need eleven published releases. Skip drafts with a null publishedAt.\nIf the page exceeds 2 MiB or the broker rejects its size, try a smaller -L.\n  {RELEASE_EXAMPLE}\nJSON fields: {}",
+                        crate::output::RELEASE
+                    ))
+            },
+        }],
     },
     Node::Group {
         name: "run",
@@ -1343,6 +1363,13 @@ fn dispatch(
             }
             ids::PR_MERGE
         }
+        ("release", "list") => {
+            insert_repo(&mut input, matches)?;
+            if let Some(limit) = matches.get_one::<u64>("limit") {
+                input.insert("limit".into(), json!(limit));
+            }
+            ids::RELEASE_LIST
+        }
         ("repo", "list") => {
             let owner = required_text(matches, "owner")?;
             crate::validate_login(owner).map_err(|_| usage("gh repo list: invalid owner"))?;
@@ -1779,6 +1806,7 @@ pub(crate) const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("pr", "merge", ids::PR_MERGE),
     ("repo", "view", ids::REPO_READ),
     ("repo", "list", ids::REPO_LIST),
+    ("release", "list", ids::RELEASE_LIST),
     ("repo", "read-file", ids::CONTENT_READ),
     ("repo", "create-branch", ids::BRANCH_CREATE),
     ("repo", "commit", ids::COMMIT_CREATE),
@@ -2060,6 +2088,9 @@ mod tests {
         for argv in [
             &["repo", "list"][..],
             &["repo", "list", "octo", "-L", "101"][..],
+            &["release", "list"],
+            &["release", "list", "-R", "o/r", "-L", "0"],
+            &["release", "ls", "-R", "o/r", "--limit", "101"],
             &["pr", "list", "-R", "octo/hello", "-L", "0"][..],
         ] {
             let outcome = run(
@@ -2748,6 +2779,7 @@ mod tests {
         for args in [
             &["auth", "status", "-q", "."][..],
             &["run", "list", "-R", "o/r", "--jq", "."],
+            &["release", "list", "-R", "o/r", "--jq", "."],
             &["pr", "view", "7", "-R", "o/r", "--jq", ".title"],
         ] {
             let error = refuse(args);
@@ -2812,6 +2844,7 @@ mod tests {
             ("pr", "checks", vec!["7", "-R", "o/r"], "bucket"),
             ("issue", "list", vec!["-R", "o/r"], "assignees"),
             ("repo", "view", vec!["o/r"], "defaultBranchRef"),
+            ("release", "list", vec!["-R", "o/r"], "publishedAt"),
             (
                 "repo",
                 "read-file",
@@ -2953,6 +2986,7 @@ mod tests {
         assert_eq!(input, json!({}));
         for route in [
             "repos/o/r/pulls",
+            "repos/o/r/releases",
             "graphql",
             "user?x=1",
             "users/a?x=1",

@@ -22,6 +22,7 @@ const MAP: &str = include_str!("../../examples/pr-summarizer-linter/secret-map.y
 const CATALOG: &str = include_str!("../../examples/pr-summarizer-linter/dekopon.yaml");
 const READ: &str = "gh.pull-request.read";
 const COMMENT: &str = "gh.pull-request.comment";
+const RELEASES: &str = "gh.release.list";
 const REPO: &str = "example-org/example-config";
 const SHA: &str = "4f2a91c8e3b7d05a6c1f8e2b9d4a70c3e5f81b26";
 
@@ -83,17 +84,23 @@ fn write(path: &Path, contents: &str) {
         .unwrap();
 }
 
-fn assemble(dir: &Path, base: &str, post: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptIn {
+    None,
+    Comment,
+    Releases,
+}
+
+fn assemble(dir: &Path, base: &str, opt_in: OptIn) {
     let config = dir.join("config");
     for path in [&config, &dir.join("assets")] {
         fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
-    let render = |text: &str| {
-        if post {
-            text.replace("#post ", "").replace("//post ", "")
-        } else {
-            text.to_owned()
-        }
+    let post = opt_in == OptIn::Comment;
+    let render = |text: &str| match opt_in {
+        OptIn::None => text.to_owned(),
+        OptIn::Comment => text.replace("#post ", "").replace("//post ", ""),
+        OptIn::Releases => text.replace("#release ", "").replace("//release ", ""),
     };
     let authority = base
         .strip_prefix("http://")
@@ -109,6 +116,7 @@ fn assemble(dir: &Path, base: &str, post: bool) {
         .as_object_mut()
         .unwrap();
     assert_eq!(sets.contains_key(COMMENT), post);
+    assert_eq!(sets.contains_key(RELEASES), opt_in == OptIn::Releases);
     for set in sets.values_mut() {
         set["constraints"]["http"]["allowPlaintextLoopback"] = json!(true);
     }
@@ -202,10 +210,18 @@ fn pull(login: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_file_reader_cannot_post_and_only_the_commenter_sends_a_head_pinned_review() {
+async fn release_listing_and_head_pinned_reviews_each_need_their_own_opt_in() {
     brokerd::enable_test_component_memoization();
-    for post in [false, true] {
+    for opt_in in [OptIn::None, OptIn::Comment, OptIn::Releases] {
+        let post = opt_in == OptIn::Comment;
         let mut steps = vec![pull("reader")];
+        if opt_in == OptIn::Releases {
+            steps.push(json!({
+                "request":{"method":"GET","path":format!("/repos/{REPO}/releases"),"query":"per_page=11",
+                    "headers":{"accept":"application/vnd.github+json"},"brokerAuthorization":"Bearer synthetic-reader"},
+                "response":{"status":200,"headers":{},"body":{"json":[]}}
+            }));
+        }
         if post {
             steps.push(pull("commenter"));
             steps.push(json!({
@@ -219,7 +235,7 @@ async fn the_file_reader_cannot_post_and_only_the_commenter_sends_a_head_pinned_
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
-        assemble(dir.path(), &server.base, post);
+        assemble(dir.path(), &server.base, opt_in);
         let client = BrokerClient::new(
             dir.path().join("broker.sock"),
             brokerd::current_uid(),
@@ -234,6 +250,25 @@ async fn the_file_reader_cannot_post_and_only_the_commenter_sends_a_head_pinned_
             Default::default(),
         );
         let calls = async {
+            let releases = [
+                "release",
+                "ls",
+                "-R",
+                REPO,
+                "-L",
+                "11",
+                "--json",
+                "tagName,publishedAt",
+            ];
+            if opt_in != OptIn::Releases {
+                let refusal = command(&client, &releases).await;
+                assert!(
+                    matches!(&refusal, RunOutcome::Rendered { status: 127, stderr, .. }
+                    if stderr.contains(RELEASES)),
+                    "{refusal:?}"
+                );
+                assert_eq!(server.egress(), 0);
+            }
             let view = ["pr", "view", "7", "-R", REPO, "--json", "headRefOid"];
             let review = [
                 "pr",
@@ -274,6 +309,11 @@ async fn the_file_reader_cannot_post_and_only_the_commenter_sends_a_head_pinned_
             let result = invoked(command(&client, &view).await, READ);
             assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
             assert_eq!(server.egress(), 1);
+            if opt_in == OptIn::Releases {
+                let result = invoked(command(&client, &releases).await, RELEASES);
+                assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+                assert_eq!(server.egress(), 2);
+            }
             if post {
                 let result = invoked(command(&client, &review).await, COMMENT);
                 assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");

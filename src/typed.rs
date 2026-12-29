@@ -90,7 +90,7 @@ macro_rules! capability {
                     Ok(schema) => schema,
                     Err(error) => return error.reject(),
                 };
-                if matches!($id, "gh.auth.status" | "gh.pull-request.list" | "gh.pull-request.read" | "gh.pull-request.read-linked" | "gh.issue.list" | "gh.issue.read" | "gh.repo.read" | "gh.repo.list" | "gh.content.read" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits" | "gh.pull-request.status" | "gh.pull-request.diff") {
+                if matches!($id, "gh.auth.status" | "gh.pull-request.list" | "gh.pull-request.read" | "gh.pull-request.read-linked" | "gh.issue.list" | "gh.issue.read" | "gh.repo.read" | "gh.repo.list" | crate::ids::RELEASE_LIST | "gh.content.read" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits" | "gh.pull-request.status" | "gh.pull-request.diff") {
                     schema["properties"]["_cliOutput"] = serde_json::json!({"type": "string", "maxLength": crate::output::selection_limit($id)});
                     if matches!($id, "gh.pull-request.list" | "gh.issue.list" | "gh.repo.list" | "gh.search.prs" | "gh.search.issues" | "gh.search.repos" | "gh.search.code" | "gh.search.commits") {
                         schema["properties"]["_cliLimit"] = serde_json::json!({"type": "integer", "minimum": 1, "maximum": 100});
@@ -478,6 +478,16 @@ capability!(
     RiskLevel::Low
 );
 capability!(
+    ReleaseList,
+    ReleaseListInput,
+    crate::ids::RELEASE_LIST,
+    "release.list",
+    "Lists one page of release tags, publication times, draft and prerelease flags (one GET)",
+    crate::repos::releases,
+    EffectKind::ReadOnly,
+    RiskLevel::Low
+);
+capability!(
     SearchPrs,
     SearchPrsInput,
     crate::ids::SEARCH_PRS,
@@ -708,6 +718,7 @@ pub(crate) fn proposal(id: &str, input: Value) -> Proposal<Gh> {
         "gh.pull-request.merge" => Proposal::to::<PrMerge>(PrMergeInput(input)),
         "gh.repo.read" => Proposal::to::<RepoRead>(RepoReadInput(input)),
         crate::ids::REPO_LIST => Proposal::to::<RepoList>(RepoListInput(input)),
+        crate::ids::RELEASE_LIST => Proposal::to::<ReleaseList>(ReleaseListInput(input)),
         crate::ids::SEARCH_PRS => Proposal::to::<SearchPrs>(SearchPrsInput(input)),
         crate::ids::SEARCH_ISSUES => Proposal::to::<SearchIssues>(SearchIssuesInput(input)),
         crate::ids::SEARCH_REPOS => Proposal::to::<SearchRepos>(SearchReposInput(input)),

@@ -42,6 +42,34 @@ struct RepoListInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseListInput {
+    owner: String,
+    repo: String,
+    #[serde(default = "default_release_limit")]
+    limit: usize,
+    _cli: Option<String>,
+}
+
+const MAX_RELEASE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn default_release_limit() -> usize {
+    30
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
+struct Release {
+    tag_name: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    published_at: Option<String>,
+    #[serde(rename(serialize = "isDraft"))]
+    draft: bool,
+    #[serde(rename(serialize = "isPrerelease"))]
+    prerelease: bool,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct BranchInput {
     owner: String,
@@ -294,6 +322,66 @@ pub(crate) fn list(
     Ok(report)
 }
 
+pub(crate) fn releases(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<crate::Report, ProviderError> {
+    let ReleaseListInput {
+        owner, repo, limit, ..
+    } = serde_json::from_value(input)
+        .map_err(|error| invalid_input().with_context(error.to_string()))?;
+    validate_login(&owner)?;
+    validate_repo(&repo)?;
+    if !(1..=MAX_REST_PAGE).contains(&limit) {
+        return Err(invalid_input().with_context(format!("limit must be 1 to {MAX_REST_PAGE}")));
+    }
+
+    let path = format!("/repos/{owner}/{repo}/releases?per_page={limit}");
+    let too_large = || {
+        let message = if limit == 1 {
+            "Even one release exceeds the response limit. Check the repository's releases page."
+                .to_owned()
+        } else {
+            format!(
+                "Release page exceeds the response limit. Try -L {}.",
+                limit / 2
+            )
+        };
+        ProviderError::new("http-failed", message)
+    };
+    let response =
+        crate::send_get_with_error(send, url(base, &path)?, ACCEPT_JSON, |code| match code {
+            crate::HttpErrorCode::ResponseTooLarge => too_large(),
+            code => crate::http_failed(code),
+        })?;
+    if response.body.len() > MAX_RELEASE_PAGE_BYTES {
+        return Err(too_large());
+    }
+    let rows: Vec<Release> = serde_json::from_slice(&response.body).map_err(|error| {
+        let context = format!("GET {path}: {error}");
+        invalid_response().with_context(truncate_text(&context, MAX_MESSAGE_OUT_BYTES).0)
+    })?;
+    if rows.len() > limit {
+        return Err(
+            invalid_response().with_context(format!("GET {path} returned {} releases", rows.len()))
+        );
+    }
+    for row in &rows {
+        if row.tag_name.is_empty() || row.tag_name.chars().any(char::is_control) {
+            return Err(invalid_response().with_context("invalid release tag_name".into()));
+        }
+        if let Some(date) = &row.published_at {
+            timestamp(date)?;
+        }
+    }
+    let mut report = crate::Report::from(json!({"releases": rows}));
+    if has_next_link(&response) {
+        report.first_page("releases", rows.len());
+    }
+    Ok(report)
+}
+
 pub(crate) fn branch(
     input: Value,
     base: &Base,
@@ -474,6 +562,53 @@ mod tests {
 
     use crate::invoke_with;
     use crate::testutil::{capability, json_response, scripted, step};
+
+    #[test]
+    fn native_release_list_suggests_a_smaller_page_on_a_transport_size_error() {
+        let error = invoke_with(
+            &capability("gh.release.list"),
+            json!({"owner":"example","repo":"widget","limit":11}),
+            scripted(vec![step(
+                |request| {
+                    assert_eq!(request.method, "GET");
+                    assert_eq!(
+                        request.uri,
+                        "https://api.github.com/repos/example/widget/releases?per_page=11"
+                    );
+                },
+                Err(crate::HttpError {
+                    code: crate::HttpErrorCode::ResponseTooLarge,
+                    message: "host detail".into(),
+                }),
+            )]),
+        )
+        .expect_err("oversized page");
+        assert_eq!(error.code(), "http-failed");
+        assert_eq!(
+            error.message(),
+            "Release page exceeds the response limit. Try -L 5."
+        );
+    }
+
+    #[test]
+    fn native_release_list_never_substitutes_creation_for_a_missing_publication_time() {
+        let error = invoke_with(
+            &capability("gh.release.list"),
+            json!({"owner":"example","repo":"widget"}),
+            scripted(vec![step(
+                |request| {
+                    assert_eq!(request.method, "GET");
+                    assert_eq!(request.uri, "https://api.github.com/repos/example/widget/releases?per_page=30");
+                },
+                json_response(200, &json!([{"tag_name":"v1","created_at":"2026-01-02T00:00:00Z","draft":false,"prerelease":false}])),
+            )]),
+        ).expect_err("missing publication field");
+        assert_eq!(error.code(), "invalid-response");
+        assert!(
+            error.message().contains("missing field `published_at`"),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn repo_read_projects_metadata() {

@@ -72,6 +72,7 @@ flag	pr list	W5	web/w:bool		ls
 flag	pr list	X7	template/t:value
 flag	pr view	W5	web/w:bool
 flag	pr view	X7	template/t:value
+flag	release list	X7	template/t:value		ls
 flag	repo list	X7	template/t:value		ls
 flag	repo read-dir	X7	template/t:value
 flag	repo read-file	W8	clobber:bool
@@ -112,6 +113,7 @@ flag	pr create	B1	assignee/a:value dry-run:bool label/l:value milestone/m:value 
 syntax	run list	-	all/a:bool branch/b:value commit/c:value created:value event/e:value json:value limit/L:value repo/R:value status/s:value user/u:value workflow/w:value
 syntax	run view	-	attempt/a:value exit-status:bool job/j:value json:value repo/R:value verbose/v:bool
 syntax	pr	-	repo/R:value			repo
+syntax	release	-	repo/R:value			repo
 syntax	issue	-	repo/R:value			repo
 syntax	run	-	repo/R:value			repo
 syntax	workflow	-	repo/R:value			repo
@@ -132,7 +134,6 @@ absent	label	-
 absent	org	-
 absent	preview	-
 absent	project	-
-absent	release	R1
 absent	ruleset	-			rs
 absent	secret	-
 absent	skill	-			skills
@@ -161,6 +162,15 @@ absent	pr revert	-
 absent	pr status	-
 absent	pr unlock	-
 absent	pr update-branch	-
+absent	release create	R1			new
+absent	release delete	R1
+absent	release delete-asset	R1
+absent	release download	R1
+absent	release edit	R1
+absent	release upload	R1
+absent	release verify	R1
+absent	release verify-asset	R1
+absent	release view	R1
 absent	repo archive	-
 absent	repo autolink	-
 absent	repo create	-			new

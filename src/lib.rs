@@ -175,6 +175,7 @@ pub(crate) mod ids {
     pub(crate) const PR_MERGE: &str = "gh.pull-request.merge";
     pub(crate) const REPO_READ: &str = "gh.repo.read";
     pub(crate) const REPO_LIST: &str = "gh.repo.list";
+    pub(crate) const RELEASE_LIST: &str = "gh.release.list";
     pub(crate) const SEARCH_PRS: &str = "gh.search.prs";
     pub(crate) const SEARCH_ISSUES: &str = "gh.search.issues";
     pub(crate) const SEARCH_REPOS: &str = "gh.search.repos";
@@ -233,6 +234,7 @@ impl Provider for Gh {
         typed::PrStatus,
         typed::RepoRead,
         typed::RepoList,
+        typed::ReleaseList,
         typed::SearchPrs,
         typed::SearchIssues,
         typed::SearchRepos,
@@ -311,6 +313,7 @@ where
         ids::PR_MERGE => reviews::merge(input, base, send),
         ids::REPO_READ => repos::repo(input, base, send),
         ids::REPO_LIST => repos::list(input, base, send).and_then(Report::complete),
+        ids::RELEASE_LIST => repos::releases(input, base, send).and_then(Report::complete),
         ids::SEARCH_PRS
         | ids::SEARCH_ISSUES
         | ids::SEARCH_REPOS
@@ -579,6 +582,11 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
                 json!({"owner": {"type": "string", "maxLength": MAX_OWNER_BYTES}}),
                 &["owner"],
             ),
+        ),
+        read(
+            ids::RELEASE_LIST,
+            <typed::ReleaseList as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            repo_schema(json!({"limit": {"type": "integer", "minimum": 1, "maximum": MAX_REST_PAGE, "default": repos::default_release_limit()}}), &[]),
         ),
         // Search scopes are required properties, but exactly one is checked by the handler.
         read(
@@ -1090,8 +1098,17 @@ fn send_get(
     uri: String,
     accept: &'static str,
 ) -> Result<Response, ProviderError> {
+    send_get_with_error(send, uri, accept, http_failed)
+}
+
+fn send_get_with_error(
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    uri: String,
+    accept: &'static str,
+    failed: impl FnOnce(HttpErrorCode) -> ProviderError,
+) -> Result<Response, ProviderError> {
     let response =
-        send(github_request(method::GET, uri, accept)?).map_err(|error| http_failed(error.code))?;
+        send(github_request(method::GET, uri, accept)?).map_err(|error| failed(error.code))?;
     if response.status != 200 {
         return Err(status_error(&response, Access::Read, None));
     }
@@ -2176,7 +2193,7 @@ mod tests {
     fn manifest_covers_the_full_designed_surface() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
         assert_eq!(manifest.id.as_str(), "gh");
-        assert_eq!(manifest.capabilities.len(), 49);
+        assert_eq!(manifest.capabilities.len(), 50);
 
         let external_writes = manifest
             .capabilities
@@ -2365,7 +2382,7 @@ mod tests {
     #[test]
     fn no_capability_schema_names_an_origin() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
-        assert_eq!(manifest.capabilities.len(), 49);
+        assert_eq!(manifest.capabilities.len(), 50);
         for capability in &manifest.capabilities {
             let properties = capability.input_schema["properties"]
                 .as_object()
@@ -2833,6 +2850,13 @@ mod tests {
             ("gh.repo.read", json!({"owner": "-bad", "repo": "x"})),
             ("gh.repo.read", json!({"owner": "a--b", "repo": "x"})),
             ("gh.repo.read", json!({"owner": "octo", "repo": ".."})),
+            ("gh.release.list", json!({"owner":"o","repo":".."})),
+            ("gh.release.list", json!({"owner":"o","repo":"r","limit":0})),
+            (
+                "gh.release.list",
+                json!({"owner":"o","repo":"r","limit":101}),
+            ),
+            ("gh.release.list", json!({"owner":"o","repo":"r","page":2})),
             (
                 "gh.pull-request.read",
                 json!({"owner": "octo", "repo": "x", "number": 0}),

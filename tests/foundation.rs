@@ -33,7 +33,7 @@ fn fixture_component() -> std::path::PathBuf {
 fn valid_refusal_argv(command: &str) -> Vec<String> {
     let mut words: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
     let args: &[&str] = match command {
-        "workflow list" | "cache list" | "run list" | "pr list" | "issue list"
+        "workflow list" | "cache list" | "run list" | "pr list" | "issue list" | "release list"
         | "repo read-dir" => &["-R", "octo/hello"],
         "workflow view" | "run view" | "pr view" | "pr checks" | "pr diff" | "pr edit"
         | "issue view" | "issue comment" => &["7", "-R", "octo/hello"],

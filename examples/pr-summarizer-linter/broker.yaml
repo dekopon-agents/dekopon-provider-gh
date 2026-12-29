@@ -40,6 +40,16 @@ capabilities:
             maxRequestBytes: 16384
             maxResponseBytes: 2097152
             allowPlaintextLoopback: false
+#release       gh.release.list:
+#release         constraints:
+#release           timeoutMs: 10000
+#release           http:
+#release             allowedHosts: [api.github.com]
+#release             allowedMethods: [GET]
+#release             maxRequests: 1
+#release             maxRequestBytes: 16384
+#release             maxResponseBytes: 4194304
+#release             allowPlaintextLoopback: false
       gh.pull-request.read:
         constraints:
           timeoutMs: 10000
