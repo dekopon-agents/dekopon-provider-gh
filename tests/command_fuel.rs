@@ -75,7 +75,7 @@ fn reading_one_command_in_the_real_component_stays_under_twenty_million_fuel() {
         "search prs term -R acme/widgets",
         "--help",
         "codespace list --web",
-        "release list",
+        "release list -R example/widget -L 11 --json tagName,publishedAt -q .[].publishedAt",
         "help repo read-file",
     ] {
         let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();

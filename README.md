@@ -2,7 +2,7 @@
 
 The GitHub provider for [Dekopon](https://github.com/dekopon-agents/dekopon), as a WebAssembly component.
 
-The provider exposes 48 purpose-specific capabilities and one separate opt-in GraphQL grant.
+The provider exposes 49 purpose-specific capabilities and one separate opt-in GraphQL grant.
 **Granting `gh.graphql.execute` allows agent-written queries and mutations with the full
 GraphQL permissions of the bound GitHub credential.** [Operator guidance](#agent-written-graphql)
 
@@ -47,7 +47,26 @@ that prints a JSON array of `name`, `commit.sha` and `protected`. `per_page` is 
 When GitHub reports another page, stderr gives the command for it. A policy that fences `gh.branch.read` by path
 must allow `/repos/OWNER/REPO/branches` as well as the paths below it, or the list is denied.
 
-Supported `gh pr list/view`, `gh issue list/view`, `gh repo view/list/read-file/read-dir` commands
+To measure the last ten gaps between releases, grant the read-only
+[`gh.release.list`](examples/pr-summarizer-linter/README.md#enable-release-listing) and ask for eleven publication times.
+
+```sh
+gh release list -R example/widget -L 11 --json tagName,publishedAt
+```
+
+`gh release list` (alias `ls`) makes one GET to `/repos/OWNER/REPO/releases`.
+`-L` accepts 1 through 100 and defaults to 30. The page stays in GitHub's order and
+may be short. A next link produces a notice on stderr. Plain rows show the tag,
+publication time and any `Draft` or `Pre-release` label. JSON also supports `isDraft`
+and `isPrerelease`. A visible draft with no publication time shows `-` in text and
+`null` in JSON. Append `--jq '.[] | select(.publishedAt != null)'` to skip those
+rows. Ten gaps require eleven published releases, including any prereleases.
+
+The provider returns only these four fields. GitHub's full reply, including notes and
+asset metadata, must fit in 2 MiB. Try a smaller `-L` if it exceeds that budget or
+the broker rejects the reply first. Even a single release can be too large.
+
+Supported `gh pr list/view`, `gh issue list/view`, `gh release list`, `gh repo view/list/read-file/read-dir` commands
 accept closed, comma-separated `--json FIELDS`; bare, unknown and repeated fields refuse as usage.
 Without `--json`, lists print tab-separated rows and files print their contents.
 `gh pr view` and `gh issue view` print `title:`, `state:`, `author:` and `url:` on separate
@@ -181,7 +200,7 @@ Both plain text and JSON content contain only file data.
 Other text fields cut at their byte bound end, in JSON and text alike, with the line
 `[dekopon: truncated to N bytes of M]`.
 A command GitHub's gh has and this provider doesn't answers before HTTP with one line and no usage
-page: `gh release: not available here.`, plus where to look instead when there is somewhere. It
+page: `gh gist: not available here.`, plus where to look instead when there is somewhere. It
 names the family when the whole family is missing and the command when its group works
 (`gh pr close: not available here.`), whatever flags come with it, `--help` and `gh help` included.
 For a pull request conversation the refusal says
@@ -301,6 +320,7 @@ The provider never waits or retries.
 | `gh.pull-request.approve` | external-write (GraphQL) |
 | `gh.pull-request.comment` / `.request-changes` / `.merge` | external-write |
 | `gh.repo.read` / `gh.repo.list` / `gh.branch.read` / `gh.commit.read` / `gh.user.read` / `gh.user-self.read` | read-only |
+| `gh.release.list` | read-only |
 | `gh.issue.read` / `.list` | read-only |
 | `gh.issue.comment` | external-write |
 | `gh.issue.comment-edit` / `.comment-delete` / `.comment-edit-or-create` | external-write |
@@ -467,7 +487,7 @@ capabilities you enable (Read unless marked Write):
 | `gh.actions.logs.read` | Actions: Read |
 | `gh.run.read` | Actions: Read; Checks: Read for annotations (GitHub Apps only; fine-grained PATs have none, classic PATs use `repo`) |
 | `gh.repo.read`, `gh.repo.list` | Metadata: Read |
-| `gh.content.read`, `gh.branch.read`, `gh.commit.read` | Contents: Read |
+| `gh.content.read`, `gh.branch.read`, `gh.commit.read`, `gh.release.list` | Contents: Read |
 | `gh.content.write`, `gh.branch.create`, `gh.commit.create` | Contents: Write |
 | `gh.pull-request.create` | Pull requests: Write |
 | `gh.pull-request.label-add`, `gh.pull-request.label-remove` | [Pull requests or Contents: Read](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) plus [Issues or Pull requests: Write](https://docs.github.com/en/rest/issues/labels) |
@@ -886,7 +906,7 @@ method.
 | `gh.cache.delete` | external-write | GET, DELETE | 31 | Actions: Write |
 
 The provider and isolated fixture use published Dekopon 0.106.0 dependencies.
-The SDK supports up to 64 capabilities; this provider exports 49.
+The SDK supports up to 64 capabilities; this provider exports 50.
 
 Batch 4b recorded four authenticated GETs against `dekopon-agents/gh-parity-scratch`
 with cassette `4308b585`: repository, empty workflow/cache lists and a missing workflow

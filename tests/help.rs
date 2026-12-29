@@ -102,6 +102,7 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
         "auth",
         "pr",
         "repo",
+        "release",
         "issue",
         "search",
         "version",
@@ -132,9 +133,36 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
     assert!(!root.contains("gh pr view --web"));
 }
 
-const GROUPS: [&str; 8] = [
-    "auth", "cache", "issue", "pr", "repo", "run", "search", "workflow",
+const GROUPS: [&str; 9] = [
+    "auth", "cache", "issue", "pr", "release", "repo", "run", "search", "workflow",
 ];
+
+#[test]
+fn release_help_shows_how_to_measure_gaps_from_one_page_of_publication_times() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    let example = "gh release list -R example/widget -L 11 --json tagName,publishedAt";
+    let root = page(&runtime, &registry, &["--help"]);
+    let group = page(&runtime, &registry, &["release", "--help"]);
+    let list = page(&runtime, &registry, &["release", "list", "--help"]);
+    assert!(root.contains(example));
+    assert!(group.contains("list"));
+    assert_eq!(
+        list,
+        page(&runtime, &registry, &["help", "release", "list"])
+    );
+    for phrase in [
+        example,
+        "one GET",
+        "alias: ls",
+        "GitHub's order",
+        "eleven published releases",
+        "null publishedAt",
+        "tagName,publishedAt,isDraft,isPrerelease",
+    ] {
+        assert!(list.contains(phrase), "{list}");
+    }
+}
 
 #[test]
 fn each_group_page_describes_its_commands_and_ends_with_one_line_of_absent_names() {
@@ -266,24 +294,34 @@ fn refused(
 fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
-    let release =
-        "gh release: not available here. For versions, read CHANGELOG.md with gh repo read-file.";
+    for verb in [
+        "view",
+        "create",
+        "edit",
+        "delete",
+        "upload",
+        "delete-asset",
+        "download",
+        "verify",
+        "verify-asset",
+    ] {
+        let line = format!(
+            "gh release {verb}: not available here. For tags and publication times, use gh release list -R OWNER/REPO."
+        );
+        assert_eq!(
+            refused(
+                &runtime,
+                &registry,
+                &["release", "-R", "octo/hello", verb, "v1", "--web"]
+            ),
+            line
+        );
+    }
     for (command, line) in [
         (
             "pr comment 7 -R o/r",
             "gh pr comment: not available here. Use gh issue comment N; it works on pull requests.",
         ),
-        ("release list", release),
-        ("release list -R octo/hello", release),
-        ("release ls --json tagName --limit 3", release),
-        ("release list --jq .x", release),
-        ("release -R octo/hello view v1 --web", release),
-        ("release view -- --web", release),
-        ("release", release),
-        ("release --help", release),
-        ("release -h", release),
-        ("help release", release),
-        ("help release list", release),
         ("gist list", "gh gist: not available here."),
         (
             "label create --color ff0000",
@@ -537,6 +575,7 @@ fn jq_help_covers_every_json_output_command_and_explains_bare_lists() {
         "repo read-dir",
         "repo view",
         "repo list",
+        "release list",
         "search prs",
         "search issues",
         "search repos",
@@ -551,8 +590,10 @@ fn jq_help_covers_every_json_output_command_and_explains_bare_lists() {
             "{help}"
         );
         assert!(!help.contains("Pipe the output to jq"));
-        if matches!(command, "pr list" | "issue list" | "repo list")
-            || command.starts_with("search ")
+        if matches!(
+            command,
+            "pr list" | "issue list" | "repo list" | "release list"
+        ) || command.starts_with("search ")
         {
             assert!(
                 help.split_whitespace()

@@ -121,6 +121,22 @@ unless { context.request.url.path like "/repos/my-org/*"
       || (action == Dekopon::Action::"gh.pull-request.diff" && context.request.url.path == "/graphql") };
 ```
 
+## Enable release listing
+
+The optional read-only `gh.release.list` grant uses the reader's existing Contents
+read permission. In the assembled example, remove the `#release ` prefix in
+`config/broker.yaml` and `secret-map.yaml` and the `//release ` prefix in
+`config/policies.cedar`. The binding permits one GET on the exact releases path
+for this repository. Keep `allowQuery: true` for the provider's `per_page` limit.
+
+```sh
+gh release list -R example-org/example-config -L 11 --json tagName,publishedAt
+```
+
+The provider checks a 2 MiB page budget inside the broker's 4 MiB limit so it can
+suggest a smaller `-L`. If the broker rejects the reply first, reduce `-L` yourself.
+See the [command guide](../../README.md#the-gh-command-word) for drafts and prereleases.
+
 ## Enable one COMMENT review
 
 Keep the reader unchanged. GitHub has no comment-only pull request permission.

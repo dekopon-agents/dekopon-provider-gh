@@ -116,7 +116,7 @@ fn parse_entry(line: &'static str) -> Result<Entry, EntryError> {
         "W14" => "needs a host-shell completion hook",
         "B1" => "not built",
         "R2" => "Use gh issue comment N; it works on pull requests.",
-        "R1" => "For versions, read CHANGELOG.md with gh repo read-file.",
+        "R1" => "For tags and publication times, use gh release list -R OWNER/REPO.",
         "X1" | "X2" | "X3" | "X4" | "X5" | "X6" | "X7" => "by policy",
         _ => return Err(EntryError::Invalid("reason")),
     };
