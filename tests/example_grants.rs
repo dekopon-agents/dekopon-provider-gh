@@ -108,3 +108,8 @@ fn the_reviewer_fence_with_its_graphql_exception_is_valid_cedar_for_every_action
     .expect("world");
     PolicyEngine::new(fence, &world).expect("valid Cedar");
 }
+
+#[path = "support/github.rs"]
+mod github;
+#[path = "support/reviewer.rs"]
+mod reviewer;
