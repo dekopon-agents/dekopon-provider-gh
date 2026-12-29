@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-29
+
+- Distinguish unconfirmed GitHub writes from refusals and report partial cache deletes (#115)
+
+## [0.35.0] - 2026-12-29
+
+- Report GitHub’s refusal reason and wait time across pages (#113)
+
+## [0.34.0] - 2026-12-29
+
+- Support --jq and -q on gh JSON and API output, including @tsv and @csv (#114)
+
+## [0.33.0] - 2026-12-28
+
+- fix: edit each pull request label once so cleanup reaches the last label (#112)
+
+## [0.32.0] - 2026-12-28
+
+- feat: grant pull request label adds and removals separately (#111)
+
+## [0.31.0] - 2026-12-28
+
+- Preserve GitHub command results under the shared panic checks (#110)
+
+## [0.30.0] - 2026-12-27
+
+- Include `.github` in the fallback advice for incomplete code searches (#109)
+
+## [0.29.0] - 2026-12-26
+
+- Explain what --name-only can miss after a cut gh pr diff --patch (#108)
+
+## [0.28.0] - 2026-12-26
+
+- feat: say GitHub's reason when it refuses a pull request, branch or commit (#107)
+
+## [0.27.0] - 2026-12-26
+
+- fix: `gh search --json url` gives the web page, and the search advice works as typed (#105)
+- fix: a cut `gh pr diff` says newer work on the base can show as removed (#106)
+
+## [0.26.0] - 2026-12-26
+
+- fix: print failed jobs' logs while other jobs of the run still run (#104)
+
+## [0.25.0] - 2026-12-25
+
+- feat!: `gh pr diff` names the guides above the changed files (#103)
+
+## [0.24.0] - 2026-12-25
+
+- feat: say what to do when GitHub cannot search a repository's code (#102)
+
+## [0.23.0] - 2026-12-25
+
+- feat: describe every working gh command, and answer an absent one with one line (#97)
+- feat: say in gh pr view --help which --json fields need a second permission (#98)
+- fix: start `gh search` text with the repository, not the caller's words (#100)
+- feat!: `gh pr diff` prints the diff as text (#99)
+- Release from main, without a pull request (#101)
+
 ## [0.22.0] - 2026-12-25
 
 ### Removed
