@@ -336,9 +336,10 @@ A byte or request refusal fails the whole read without partial output.
 
 Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two requests.
 Text `pr view` shows the title, state, author and URL before the body in one GET.
-`pr view --comments` uses the second GET for the first 100 issue comments. Stderr reports
+In text mode, `pr view --comments` uses the second GET for the first 100 issue comments. Stderr reports
 when there are more and points to `--json reviews`, which uses a GraphQL POST after the metadata GET.
-Only one page of reviews fits this grant. The agent's normal metadata selection still makes one request.
+Only one page of reviews fits this grant. With `pr view --comments --json`, include `comments`
+in the field list or the command exits 2 before HTTP. The agent's normal metadata selection still makes one request.
 Diff name-only, patch and exclusions
 share the diff's grant of three requests: the diff, the base commit and one POST that looks up the guides.
 The COMMENT grant still allows one pre-read and one POST, with a 16384-byte request ceiling.
@@ -379,7 +380,10 @@ Each plain log line starts with the job name and a tab. The command reads backwa
 64 KiB windows and prints each job in file order. Check stderr for `--job` commands for
 unread jobs (exit 3) and `--log-cursor` commands for earlier lines (exit 0 if otherwise
 successful). While other jobs still run, finished jobs are printed first, then stderr names
-the running ones (exit 8). Retry by job ID if hints were omitted. Signed storage is covered by scripted signed-download component tests and has no cassette.
+the running ones (exit 8). Retry by job ID if hints were omitted.
+If the log changed, start over without `--log-cursor`. If the download link expired or lost
+authorization, repeat the command to get a new link. Both cases exit 75.
+Signed storage is covered by scripted signed-download component tests and has no cassette.
 
 Caller-chosen run-list limits, including the default 20, stop collection once that many
 eligible runs are available. Check stderr for a limit notice and the number of disabled

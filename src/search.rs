@@ -172,7 +172,7 @@ pub(crate) fn run(
         crate::ids::SEARCH_COMMITS => "search commits",
         _ => return Err(invalid_input()),
     };
-    crate::qualifiers::validate(command, &input).map_err(|_| invalid_input())?;
+    crate::qualifiers::validate_input(command, &input)?;
     for other in [
         "search prs",
         "search issues",
@@ -203,15 +203,7 @@ pub(crate) fn run(
         .as_deref()
         .is_some_and(|s| !matches!(s, "open" | "closed"))
         || (input.query.is_empty() && !words_optional)
-        || input.query.len() > 512
         || input.query.chars().any(char::is_control)
-        || input.query.split_whitespace().any(|word| {
-            let word = word.to_ascii_lowercase();
-            ["repo:", "org:", "user:", "owner:"]
-                .iter()
-                .any(|q| word.contains(q))
-                || word == "or"
-        })
         || input.limit.is_some_and(|n| !(1..=100).contains(&n))
         || (input.output.is_none() && input.limit.is_some())
     {
@@ -325,6 +317,9 @@ pub(crate) fn run(
         "",
         &mut report,
     );
+    if input.order.is_some() && input.sort.is_none() {
+        report.add("--order was ignored: it needs --sort");
+    }
     Ok(report)
 }
 

@@ -843,7 +843,7 @@ pub(crate) fn read(
 pub(crate) enum LogMetadataError {
     SourceChanged,
     NotFound,
-    Refused(ProviderError),
+    Refused(Response),
     RequestLimit,
     Transport(HttpErrorCode),
     InvalidRequest,
@@ -868,7 +868,7 @@ impl LogMetadataReads<'_> {
         let response =
             (self.send)(request).map_err(|error| LogMetadataError::Transport(error.code))?;
         if response.status != 200 {
-            return Err(LogMetadataError::Refused(crate::logs::refused(&response)));
+            return Err(LogMetadataError::Refused(response));
         }
         Ok(response)
     }
@@ -1464,7 +1464,7 @@ mod tests {
                 })
             })
             .unwrap_err();
-            let error = crate::logs::metadata_error(error);
+            let error = crate::logs::metadata_error(error, &input);
             assert_eq!(error.code(), expected);
             assert_eq!(Failure::code(&error).status().get(), exit);
             assert_eq!(calls, 1);

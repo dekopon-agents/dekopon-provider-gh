@@ -624,9 +624,220 @@ fn each_search_and_list_flag_sends_one_exact_request_or_refuses_before_http() {
     }
 }
 
+const OR_REFUSAL: &str = r#"the word "or" isn't allowed in the query: GitHub reads it as an operator that could widen the search. Search for each side by itself"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_refusals_name_the_query_or_field_rule_before_http() {
+    for (id, input, expected) in [
+        (
+            "gh.search.code",
+            json!({"owner":"o","query":"x org:other"}),
+            "org: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "gh.issue.list",
+            json!({"owner":"o","repo":"r","search":"owner:other"}),
+            "owner: isn't allowed in the query; use -R OWNER/REPO",
+        ),
+        (
+            "gh.pull-request.list",
+            json!({"owner":"o","repo":"r","search":"x or y"}),
+            OR_REFUSAL,
+        ),
+        (
+            "gh.search.prs",
+            json!({"owner":"o","locked":false}),
+            "gh search prs can't search for unlocked pull requests",
+        ),
+        (
+            "gh.pull-request.read",
+            json!({"owner":"o","repo":"r","number":7,"comments":true,"_cliOutput":"title"}),
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (
+            "gh.pull-request.read-linked",
+            json!({"owner":"o","repo":"r","number":7,"comments":true,"_cliOutput":"commits"}),
+            "with --json, ask for comments as a field: --json comments",
+        ),
+    ] {
+        let (status, stderr, stdout) = invoke(id, input, vec![]).await;
+        assert_eq!((status, stderr), (2, format!("{expected}\n")), "{id}");
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_at_the_byte_limit_pass_and_refusals_distinguish_complete_and_bounded_reads() {
+    let body = "é".repeat(2048);
+    let mut post = exchange(
+        "/repos/o/r/issues/7/comments",
+        "POST",
+        json!({"body":body}),
+        json!({"id":8,"user":{"login":"dev"},"created_at":"2026-01-01T00:00:00Z"}),
+    );
+    post["response"]["status"] = json!(201);
+    let comment = ["issue", "comment", "7", "-R", "o/r", "-F", "-"];
+    let (status, stderr, _) = filtered(&comment, vec![post], Some(body.as_bytes().to_vec())).await;
+    assert_eq!(status, 0, "{stderr}");
+    let over = body + "x";
+    for (id, input) in [
+        (
+            "gh.issue.comment",
+            json!({"owner":"o","repo":"r","number":7,"body":over}),
+        ),
+        (
+            "gh.pull-request.comment",
+            json!({"owner":"o","repo":"r","number":7,"body":over}),
+        ),
+        (
+            "gh.pull-request.comment",
+            json!({"owner":"o","repo":"r","number":7,"comments":[{"path":"file","line":1,"body":over}]}),
+        ),
+        (
+            "gh.pull-request.merge",
+            json!({"owner":"o","repo":"r","number":7,"mergeMethod":"merge","body":over}),
+        ),
+        (
+            "gh.content.write",
+            json!({"owner":"o","repo":"r","branch":"topic","path":"file","message":"Add file","mode":"create","body":over}),
+        ),
+    ] {
+        let (status, stderr, stdout) = invoke(id, input, vec![]).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (2, "body is 4097 bytes; the limit is 4096\n"),
+            "{id}"
+        );
+        assert!(stdout.is_empty());
+    }
+    for args in [
+        &comment[..],
+        &["pr", "review", "7", "-R", "o/r", "--comment", "-F", "-"],
+        &["pr", "merge", "7", "-R", "o/r", "--merge", "-F", "-"],
+        &[
+            "repo",
+            "write-file",
+            "file",
+            "-R",
+            "o/r",
+            "--branch",
+            "topic",
+            "--message",
+            "Add file",
+            "--create",
+            "--body-file",
+            "-",
+        ],
+    ] {
+        let (status, stderr, stdout) = filtered(args, vec![], Some(vec![b'x'; 6210])).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (2, "body is at least 4097 bytes; the limit is 4096\n"),
+            "{args:?}"
+        );
+        assert!(stdout.is_empty());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_authority() {
+    let long_body = "é".repeat(3105);
+    let long_query = "x".repeat(513);
     let cases = [
+        (
+            vec![
+                "pr", "merge", "7", "-R", "o/r", "--merge", "--body", &long_body,
+            ],
+            "body is 6210 bytes; the limit is 4096",
+        ),
+        (
+            vec!["search", "code", "-R", "o/r", &long_query],
+            "the query is 513 bytes with its flags; the limit is 512",
+        ),
+        (
+            vec![
+                "search",
+                "prs",
+                "-R",
+                "o/r",
+                &long_query[..503],
+                "--label",
+                "x",
+            ],
+            "the query is 513 bytes with its flags; the limit is 512",
+        ),
+        (
+            vec!["issue", "list", "-R", "o/r", "--search", &long_query],
+            "the query is 513 bytes with its flags; the limit is 512",
+        ),
+        (
+            vec!["search", "prs", "-R", "o/r", "--locked=false"],
+            "gh search prs can't search for unlocked pull requests",
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "state",
+            ],
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "title",
+            ],
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "commits",
+            ],
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (vec!["search", "prs", "-R", "o/r", "a OR"], OR_REFUSAL),
+        (
+            vec!["search", "code", "-R", "o/r", "a\nb"],
+            "gh search: query cannot contain control characters",
+        ),
+        (
+            vec!["search", "issues", "-R", "o/r", r#""a or b""#],
+            OR_REFUSAL,
+        ),
+        (
+            vec!["search", "code", "-R", "o/r", "REPO:other/r"],
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            vec!["search", "issues", "--owner", "o", "org:other"],
+            "org: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            vec!["search", "repos", "--owner", "o", "user:other"],
+            "user: isn't allowed in the query; use --owner",
+        ),
+        (
+            vec!["search", "commits", "--owner", "o", "owner:other"],
+            "owner: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
         (
             vec!["issue", "comment", "7", "-R", "o/r", "--delete-last"],
             "gh issue comment: --delete-last requires --yes",
@@ -714,11 +925,11 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
         ),
         (
             vec!["pr", "list", "-R", "o/r", "--search", "repo:elsewhere/repo"],
-            "gh pr list --search: query cannot change the structural scope",
+            "repo: isn't allowed in the query; use -R OWNER/REPO",
         ),
         (
             vec!["issue", "list", "-R", "o/r", "-S", "term OR other"],
-            "gh issue list --search: query cannot change the structural scope",
+            OR_REFUSAL,
         ),
         (
             vec!["pr", "list", "-R", "o/r", "--assignee", "bad/login"],
@@ -868,6 +1079,7 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
             panic!("must refuse {argv:?}")
         };
         assert_eq!(error.code, "usage");
+        assert_eq!(provider::Code::USAGE.status().get(), 2);
         assert_eq!(error.message, expected, "{argv:?}");
     }
     for (argv, first) in [
@@ -943,6 +1155,34 @@ async fn searches_missing_a_scope_words_or_a_single_owner_name_what_to_add() {
     let code = "gh search code: add words to find; GitHub refuses a code search with only an owner or repository";
     let commits = "gh search commits: add words to find, or --author LOGIN; GitHub refuses a commit search with only an owner or repository";
     for (argv, expected) in [
+        (
+            "search prs fix repo:o/r",
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search issues fix org:o",
+            "org: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search repos fix user:o",
+            "user: isn't allowed in the query; use --owner",
+        ),
+        (
+            "search commits fix owner:o",
+            "owner: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search code fix REPO:o/r",
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        ("search prs fix", scope),
+        ("search issues fix", scope),
+        ("search commits fix", scope),
+        ("search code fix", scope),
+        (
+            "search repos fix",
+            "gh search: name --owner; there is no global search here",
+        ),
         ("search prs --json number", scope),
         ("search issues --state open", scope),
         ("search commits --author hubot", scope),
@@ -1672,12 +1912,26 @@ async fn write_and_view_flag_proposals_keep_existing_ids_and_separate_comment_ef
         (
             vec!["pr", "view", "7", "-R", "o/r", "--comments"],
             "gh.pull-request.read",
-            json!({"comments":true}),
+            json!({"comments":true,"_cliOutput":""}),
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "title,comments",
+            ],
+            "gh.pull-request.read",
+            json!({"comments":true,"_cliOutput":"title,comments"}),
         ),
         (
             vec!["issue", "view", "7", "-R", "o/r", "--comments"],
             "gh.issue.read",
-            json!({"comments":true}),
+            json!({"comments":true,"_cliOutput":""}),
         ),
         (
             vec![
@@ -1775,9 +2029,6 @@ async fn write_and_view_flag_proposals_keep_existing_ids_and_separate_comment_ef
             .as_object_mut()
             .expect("object")
             .extend(fields.as_object().expect("fields").clone());
-        if id == "gh.pull-request.read" || id == "gh.issue.read" {
-            expected["_cliOutput"] = json!("");
-        }
         assert_eq!(input, expected);
     }
     for (event, id) in [
@@ -1891,23 +2142,34 @@ async fn query_budgets_count_supplied_terms_without_tightening_legacy_searches()
     assert_eq!(status, 0, "{stderr}");
     let (status,stderr,_) = invoke("gh.issue.list",json!({"owner":"o","repo":"r","label":["a,b"],"_cliOutput":"","_cliLimit":30}),vec![exchange("/search/issues?q=label%3A%22a%2Cb%22%20repo%3Ao%2Fr%20is%3Aissue%20is%3Aopen&page=1&per_page=30","GET",Value::Null,json!({"total_count":0,"incomplete_results":false,"items":[]}))]).await;
     assert_eq!(status, 0, "{stderr}");
-    for (id, input) in [
+    for (id, input, bytes) in [
+        (
+            "gh.search.code",
+            json!({"owner":"o","query":"x".repeat(513)}),
+            513,
+        ),
         (
             "gh.search.prs",
             json!({"owner":"o","repo":"r","query":"x".repeat(490),"author":"octocat","state":"closed","label":["x"],"_cliOutput":"","_cliLimit":30}),
+            528,
         ),
         (
             "gh.pull-request.list",
             json!({"owner":"o","repo":"r","search":"x".repeat(505),"state":"closed","_cliOutput":"","_cliLimit":30}),
+            515,
         ),
         (
             "gh.issue.list",
             json!({"owner":"o","repo":"r","search":"x".repeat(505),"state":"closed","_cliOutput":"","_cliLimit":30}),
+            515,
         ),
     ] {
         let (status, stderr, stdout) = invoke(id, input, vec![]).await;
         assert_eq!(status, 2);
-        assert_eq!(stderr, "input does not match the capability contract\n");
+        assert_eq!(
+            stderr,
+            format!("the query is {bytes} bytes with its flags; the limit is 512\n")
+        );
         assert!(stdout.is_empty());
     }
 }
@@ -3132,6 +3394,56 @@ fn list_page(path: &str, body: Value, next: bool) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn order_needs_sort_and_keeps_the_results_and_page_notice_at_the_query_limit() {
+    let words = "x".repeat(502);
+    for (sort, suffix, warning) in [
+        (false, "", "--order was ignored: it needs --sort\n"),
+        (true, "&sort=updated&order=desc", ""),
+    ] {
+        let mut args = vec![
+            "search", "prs", "-R", "o/r", &words, "--label", "x", "--json", "number", "--order",
+            "desc", "-L", "1",
+        ];
+        if sort {
+            args.extend(["--sort", "updated"]);
+        }
+        let page = list_page(
+            &format!(
+                "/search/issues?q=repo%3Ao%2Fr%20{words}%20is%3Apr%20label%3A%22x%22{suffix}&page=1&per_page=1"
+            ),
+            json!({"total_count":2,"incomplete_results":false,"items":[list_item(7)]}),
+            true,
+        );
+        let (status, stderr, stdout) = filtered(&args, vec![page], None).await;
+        assert_eq!(
+            (status, stderr),
+            (0, format!("showing 1 of 2; -L goes to 100\n{warning}"))
+        );
+        assert_eq!(stdout, b"[{\"number\":7}]\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_view_comments_still_prints_the_conversation_in_text() {
+    let steps = vec![
+        exchange("/repos/o/r/pulls/7", "GET", Value::Null, list_item(7)),
+        exchange(
+            "/repos/o/r/issues/7/comments?per_page=100",
+            "GET",
+            Value::Null,
+            json!([{"user":{"login":"dev"},"body":"Ready","created_at":"2026-01-01T00:00:00Z"}]),
+        ),
+    ];
+    assert_read(
+        &["pr", "view", "7", "-R", "o/r", "--comments"],
+        steps,
+        json!("title:\tFix\nstate:\tOPEN\nauthor:\tdev\nurl:\t-\n--\n\ndev\tReady\n"),
+        "reviews are not shown; use --json reviews\n",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn search_limits_change_only_the_notice_and_never_request_a_probe_page() {
     for (count, note) in [
         (30, "showing 30 of 412; -L goes to 100\n"),
@@ -3941,7 +4253,6 @@ async fn pull_comments_warn_only_when_json_shows_comments_without_reviews() {
             json!({"comments":[],"latestReviews":[]}),
             "",
         ),
-        ("state", vec![get], json!({"state":"OPEN"}), ""),
     ] {
         assert_read(
             &[
@@ -3960,6 +4271,13 @@ async fn pull_comments_warn_only_when_json_shows_comments_without_reviews() {
         )
         .await;
     }
+    assert_read(
+        &["pr", "view", "7", "-R", "o/r", "--json", "state"],
+        vec![get],
+        json!({"state":"OPEN"}),
+        "",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

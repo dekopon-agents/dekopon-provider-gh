@@ -7,7 +7,7 @@ use crate::{
     MAX_BODY_IN_BYTES, MAX_PATH_BYTES, MAX_REF_BYTES, decode, encode_path,
     error::{ProviderError, WriteOutcome},
     github_json_request, invalid_input, percent_encode, repo_schema, status_error, url,
-    validate_body, validate_expected_sha, validate_login, validate_path, validate_ref,
+    validate_expected_sha, validate_login, validate_message, validate_path, validate_ref,
     validate_repo,
 };
 
@@ -119,7 +119,7 @@ pub(crate) fn validate_target(
 ) -> Result<(), ProviderError> {
     validate_file_path(path)?;
     validate_branch(branch)?;
-    validate_body(message)
+    validate_message(message)
 }
 
 pub(crate) fn validate_file_path(path: &str) -> Result<(), ProviderError> {
@@ -173,9 +173,7 @@ pub(crate) fn write(
     validate_login(&file.owner)?;
     validate_repo(&file.repo)?;
     validate_target(&file.path, &file.branch, &file.message)?;
-    if file.body.len() > MAX_BODY_IN_BYTES {
-        return Err(invalid_input());
-    }
+    crate::validate_body_size(&file.body)?;
     let mut body = json!({"branch":file.branch,"message":file.message,"content":STANDARD.encode(file.body.as_bytes())});
     let expected_status = match change {
         Change::Create => 201,

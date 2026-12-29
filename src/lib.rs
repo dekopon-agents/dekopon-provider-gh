@@ -781,7 +781,7 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
 
 fn search_schema(id: &str) -> Value {
     let mut properties = json!({
-        "query": {"type": "string", "minLength": 1, "maxLength": 512},
+        "query": {"type": "string", "minLength": 1, "maxLength": qualifiers::MAX_QUERY_BYTES},
         "owner": {"type": "string", "maxLength": MAX_OWNER_BYTES},
     });
     if id != ids::SEARCH_REPOS {
@@ -945,9 +945,29 @@ fn validate_path(value: &str) -> Result<(), ProviderError> {
     Ok(())
 }
 
-fn validate_body(value: &str) -> Result<(), ProviderError> {
+fn validate_message(value: &str) -> Result<(), ProviderError> {
     if value.is_empty() || value.len() > MAX_BODY_IN_BYTES {
         return Err(invalid_input());
+    }
+    Ok(())
+}
+
+fn validate_body(value: &str) -> Result<(), ProviderError> {
+    if value.is_empty() {
+        return Err(invalid_input());
+    }
+    validate_body_size(value)
+}
+
+fn validate_body_size(value: &str) -> Result<(), ProviderError> {
+    if value.len() > MAX_BODY_IN_BYTES {
+        return Err(ProviderError::new(
+            "invalid-input",
+            format!(
+                "body is {} bytes; the limit is {MAX_BODY_IN_BYTES}",
+                value.len()
+            ),
+        ));
     }
     Ok(())
 }
