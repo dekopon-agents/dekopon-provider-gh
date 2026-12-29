@@ -250,9 +250,7 @@ pub(crate) fn dispatch(
             let workflow = m.get_one::<String>("workflow").ok_or_else(invalid_input)?;
             input.insert(
                 "workflow".into(),
-                workflow
-                    .parse::<u64>()
-                    .map_or_else(|_| json!(workflow), |n| json!(n)),
+                crate::actions::Workflow::cli(workflow, "WORKFLOW")?,
             );
             if verb == "view" && m.get_flag("yaml") {
                 input.insert("yaml".into(), json!(true));

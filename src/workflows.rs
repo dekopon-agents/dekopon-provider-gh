@@ -109,7 +109,7 @@ impl Input {
     fn validate(&self, id: &str) -> Result<(), ProviderError> {
         crate::validate_login(&self.owner)?;
         crate::validate_repo(&self.repo)?;
-        self.workflow.validate()?;
+        self.workflow.validate("WORKFLOW")?;
         if let Some(reference) = &self.reference {
             crate::validate_ref(reference)?;
         }
@@ -299,7 +299,7 @@ pub(crate) fn run(
             }
         }
         Workflow::File(file) => {
-            if raw["path"] != format!(".github/workflows/{file}") {
+            if raw["path"] != format!("{}{file}", Workflow::DIRECTORY) {
                 return Err(invalid_response());
             }
         }
@@ -309,12 +309,10 @@ pub(crate) fn run(
         let mut result = workflow;
         if input.yaml {
             let raw_path = raw["path"].as_str().ok_or_else(invalid_response)?;
-            let file = raw_path
-                .strip_prefix(".github/workflows/")
+            raw_path
+                .strip_prefix(Workflow::DIRECTORY)
+                .filter(|file| Workflow::valid_file(file))
                 .ok_or(Outcome::Conflict)?;
-            Workflow::File(file.to_owned())
-                .validate()
-                .map_err(|_| ProviderError::from(Outcome::Conflict))?;
             let reference = input.reference.as_deref();
             let mut target = format!("{root}/contents/{}", crate::encode_path(raw_path));
             if let Some(reference) = reference {
@@ -407,8 +405,7 @@ pub(crate) fn schema(id: &str) -> Value {
         p = json!({"limit":{"type":"integer","minimum":1,"maximum":100},"all":{"type":"boolean"},"_cliOutput":{"type":"string","maxLength":512}});
         return crate::repo_schema(p, &[]);
     }
-    p["workflow"] =
-        json!({"anyOf":[{"type":"integer","minimum":1},{"type":"string","maxLength":255}]});
+    p["workflow"] = Workflow::schema();
     if id == crate::ids::WORKFLOW_READ || id == crate::ids::WORKFLOW_RUN {
         p["ref"] = crate::ref_property();
     }
