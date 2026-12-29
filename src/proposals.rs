@@ -3,10 +3,9 @@ use crate::{
     content_write::{validate_branch, validate_file_path},
     decode, encode_path,
     error::{ProviderError, WriteOutcome},
-    github_json_request,
-    graphql::{MAX_ERROR_BYTES, line},
-    invalid_input, invalid_response, is_sha, repo_schema, required_sha_property, send_get, url,
-    validate_body, validate_login, validate_repo, write_status_error,
+    github_json_request, invalid_input, invalid_response, is_sha, repo_schema,
+    required_sha_property, send_get, status_error, url, validate_login, validate_message,
+    validate_repo,
 };
 use dekopon_provider_sdk::provider;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -97,51 +96,33 @@ impl Write {
         }
         let response = send(request).map_err(|error| crate::write_failed(error.code))?;
         if response.status == status {
-            return decode(&response.body).map_err(ProviderError::unconfirmed);
+            return crate::Access::Write.reply(|| decode(&response.body));
         }
-        let refused = write_status_error(&response);
-        if response.status == 422
-            && let Ok(refusal) = decode::<Value>(&response.body)
-        {
-            let message = refusal["message"].as_str().unwrap_or_default();
-            match (self, message.trim_end_matches('.')) {
-                (Self::Branch, "Reference already exists") => {
-                    return Err(ProviderError::write(WriteOutcome::BranchExists));
+        let conflict = if response.status == 422 {
+            match (
+                self,
+                crate::refusal(&response)["message"]
+                    .as_str()
+                    .map(|m| m.trim_end_matches('.')),
+            ) {
+                (Self::Branch, Some("Reference already exists")) => {
+                    Some(WriteOutcome::BranchExists)
                 }
                 (
                     Self::Advance,
-                    "Update is not a fast forward" | "Update is not a fast-forward",
-                ) => {
-                    return Err(ProviderError::write(WriteOutcome::BranchMoved));
-                }
-                _ => {}
+                    Some("Update is not a fast forward" | "Update is not a fast-forward"),
+                ) => Some(WriteOutcome::BranchMoved),
+                _ => None,
             }
-            if let Some(reason) = reason(&refusal) {
-                return Err(ProviderError::new(
-                    "unprocessable",
-                    format!("{refused}; GitHub says: {reason}"),
-                ));
-            }
-        }
-        Err(refused)
+        } else {
+            None
+        };
+        Err(status_error(
+            &response,
+            crate::Access::Write,
+            conflict.map(ProviderError::write),
+        ))
     }
-}
-
-fn reason(refusal: &Value) -> Option<String> {
-    let errors = refusal["errors"].as_array().map_or(&[][..], Vec::as_slice);
-    let message = |from: &Value| line(from, "message", MAX_ERROR_BYTES);
-    let code = |key: &str| {
-        errors.iter().find_map(|error| {
-            let place = line(error, key, 64)?;
-            Some(format!("{place}: {}", line(error, "code", 64)?))
-        })
-    };
-    errors
-        .iter()
-        .find_map(message)
-        .or_else(|| code("field"))
-        .or_else(|| code("resource"))
-        .or_else(|| message(refusal))
 }
 
 #[derive(Deserialize)]
@@ -338,7 +319,7 @@ pub(crate) fn commit(
     let input: Commit = serde_json::from_value(input).map_err(|_| invalid_input())?;
     let repo = repository(&input.owner, &input.repo)?;
     branch_name(&input.branch)?;
-    validate_body(&input.message).map_err(|_| {
+    validate_message(&input.message).map_err(|_| {
         ProviderError::new(
             "invalid-input",
             "supply a commit message of 1–4096 UTF-8 bytes",
@@ -418,7 +399,7 @@ pub(crate) fn pull(input: Value, base: &Base, send: &mut Send<'_>) -> Result<Val
     let repo = repository(&input.owner, &input.repo)?;
     branch_name(&input.head)?;
     branch_name(&input.base)?;
-    validate_body(&input.title).map_err(|_| {
+    validate_message(&input.title).map_err(|_| {
         ProviderError::new(
             "invalid-input",
             "supply a pull request title of 1–4096 UTF-8 bytes",
@@ -458,7 +439,7 @@ mod tests {
             json!({"message":"Validation Failed","errors":[{"message":long}]}),
             json!({"message":long}),
         ] {
-            assert_eq!(reason(&refusal), Some(cut.clone()));
+            assert_eq!(crate::reason(&refusal), Some(cut.clone()));
         }
     }
 }

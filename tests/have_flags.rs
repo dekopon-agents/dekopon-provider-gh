@@ -29,6 +29,232 @@ fn exchange(path: &str, method: &str, body: Value, response: Value) -> Value {
     json!({"request":{"method":method,"path":path,"query":query,"headers":{"accept":"application/vnd.github+json"},"body": if body.is_null() { Value::Null } else { json!({"json":body}) }},"response":{"status":200,"headers":{},"body":{"json":response}}})
 }
 
+async fn filtered(
+    words: &[&str],
+    steps: Vec<Value>,
+    stdin: Option<Vec<u8>>,
+) -> (u8, String, Vec<u8>) {
+    let args: Vec<_> = words.iter().map(|s| s.to_string()).collect();
+    let proposal = registry()
+        .await
+        .run_command("gh", &args, stdin.is_some())
+        .await
+        .expect("parse");
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = proposal
+    else {
+        panic!("expected a proposal for {args:?}, got {proposal:?}")
+    };
+    invoke_with_stdin(capability.as_str(), input, steps, stdin).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_prints_each_result_and_distinguishes_filter_failures_from_request_failures() {
+    let pull = json!({"number":7,"title":"Review","state":"open","draft":false,"merged":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","head":{"ref":"feature","sha":"a".repeat(40)},"base":{"ref":"main","sha":"c".repeat(40)}});
+    for (args, path, body) in [
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "octo/hello",
+                "--json",
+                "title",
+                "--jq",
+            ],
+            "/repos/octo/hello/pulls/7",
+            pull,
+        ),
+        (
+            vec!["api", "user", "-q"],
+            "/user",
+            json!({"login":"octo","title":"Review"}),
+        ),
+    ] {
+        let step = exchange(path, "GET", Value::Null, body);
+        let mut words = args;
+        words.push(r#".title, .number, 1.25, true, false, {title}, [.title, null, 4/2], empty"#);
+        let (status, stderr, stdout) = filtered(&words, vec![step.clone()], None).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(
+            stdout,
+            b"Review\n\n1.25\ntrue\nfalse\n{\"title\":\"Review\"}\n[\"Review\",null,2]\n"
+        );
+        words.pop();
+        for (expr, detail) in [
+            (". |", "byte 3 near \"\": expected term"),
+            ("", "byte 0 near \"\": expected term"),
+            ("env", "byte 0 near \"env\": undefined filter"),
+            (". | now", "byte 4 near \"now\": undefined filter"),
+            ("unknown", "byte 0 near \"unknown\": undefined filter"),
+        ] {
+            words.push(expr);
+            let (status, stderr, stdout) = filtered(&words, vec![], None).await;
+            assert_eq!(status, 2, "{stderr}");
+            assert_eq!(
+                stderr,
+                format!("failed to parse jq expression at {detail}\n")
+            );
+            assert!(stdout.is_empty());
+            words.pop();
+        }
+        words.push(".title, ([] | .a)");
+        let (status, stderr, stdout) = filtered(&words, vec![step.clone()], None).await;
+        assert_eq!(status, 3, "{stderr}");
+        assert_eq!(stdout, b"Review\n");
+        assert_eq!(
+            stderr,
+            "GitHub answered and the request worked; only the --jq filter failed: cannot index [] with \"a\"\n"
+        );
+        let mut failed = step;
+        failed["response"]["status"] = json!(404);
+        let result = filtered(&words, vec![failed.clone()], None).await;
+        assert_eq!(result.0, 3);
+        assert_eq!(
+            result,
+            filtered(&words[..words.len() - 2], vec![failed], None).await
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_formats_pull_requests_as_escaped_tsv_rows() {
+    let args = [
+        "pr",
+        "list",
+        "-R",
+        "octo/hello",
+        "--json",
+        "number,title",
+        "--jq",
+        ".[] | [.number,.title] | @tsv",
+    ];
+    let pull = |number, title: &str| {
+        json!({
+            "number":number,"title":title,"state":"open","head":{"ref":"topic","sha":"a".repeat(40)},
+            "base":{"ref":"main","sha":"b".repeat(40)},"created_at":"2026-01-01T00:00:00Z",
+            "updated_at":"2026-01-02T00:00:00Z"
+        })
+    };
+    let step = exchange(
+        "/repos/octo/hello/pulls?state=open&page=1&per_page=30",
+        "GET",
+        Value::Null,
+        json!([pull(7, "a\tb\r\nc\\d"), pull(8, "Ship")]),
+    );
+    let (status, stderr, stdout) = filtered(&args, vec![step], None).await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, b"7\ta\\tb\\r\\nc\\\\d\n8\tShip\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_formats_csv_inside_interpolation_and_rejects_nested_fields() {
+    let args = [
+        "api",
+        "user",
+        "-q",
+        r#""row: \([.login, .name, "", null, false, 4/2] | @csv)", ([{}] | @csv)"#,
+    ];
+    let step = exchange(
+        "/user",
+        "GET",
+        Value::Null,
+        json!({"login":"octo","name":"a,\"b\"\nc"}),
+    );
+    let (status, stderr, stdout) = filtered(&args, vec![step], None).await;
+    assert_eq!(stdout, b"row: \"octo\",\"a,\"\"b\"\"\nc\",\"\",,false,2\n");
+    assert_eq!(status, 3, "{stderr}");
+    assert_eq!(
+        stderr,
+        "GitHub answered and the request worked; only the --jq filter failed: cannot use {} as a CSV field\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_does_not_print_a_partial_array_when_a_result_has_no_json_form() {
+    let step = exchange("/user", "GET", Value::Null, json!({"login":"octo"}));
+    let (status, stderr, stdout) =
+        filtered(&["api", "user", "-q", ".login, [1, nan]"], vec![step], None).await;
+    assert_eq!(status, 3, "{stderr}");
+    assert_eq!(stdout, b"octo\n");
+    assert!(stderr.contains("NaN has no JSON form"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_filters_all_five_rest_routes_without_changing_their_requests() {
+    let branch = json!({"name":"main","commit":{"sha":"a".repeat(40)},"protected":false});
+    for (route, response, expr) in [
+        ("user", json!({"login":"main"}), ".login"),
+        ("users/main", json!({"login":"main"}), ".login"),
+        ("repos/octo/hello/branches", json!([branch]), ".[0].name"),
+        ("repos/octo/hello/branches/main", branch, ".name"),
+        (
+            "repos/octo/hello/commits/main",
+            json!({"sha":"a".repeat(40),"commit":{"message":"main"}}),
+            ".commit.message",
+        ),
+    ] {
+        let step = exchange(&format!("/{route}"), "GET", Value::Null, response);
+        let (status, stderr, stdout) =
+            filtered(&["api", route, "--jq", expr], vec![step], None).await;
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(stdout, b"main\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_preserves_graphql_errors_and_warns_after_a_mutation_only_when_the_filter_failed() {
+    let body = json!({"query":"mutation { change }"});
+    let args = [
+        "api",
+        "graphql",
+        "--input",
+        "-",
+        "--jq",
+        ".data.change, ([] | .a)",
+    ];
+    let send = |response| {
+        filtered(
+            &args,
+            vec![exchange("/graphql", "POST", body.clone(), response)],
+            Some(body.to_string().into_bytes()),
+        )
+    };
+    let (status, stderr, stdout) = send(json!({"data":{"change":true}})).await;
+    assert_eq!(status, 3, "{stderr}");
+    assert_eq!(stdout, b"true\n");
+    assert_eq!(
+        stderr,
+        "GitHub answered and the request worked; only the --jq filter failed: cannot index [] with \"a\"\nThe mutation was sent before the filter ran; sending it again would do it twice.\n"
+    );
+    let envelope = json!({"data":null,"errors":[{"message":"denied"}]});
+    let (status, stderr, stdout) = send(envelope.clone()).await;
+    assert_eq!(status, 3);
+    assert_eq!(stderr, "GitHub GraphQL: denied\n");
+    assert_eq!(stdout, format!("{envelope}\n").as_bytes());
+    let (status, stderr, stdout) = filtered(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=mutation { change }",
+            "--jq",
+            "[",
+        ],
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("failed to parse jq expression") && stderr.contains("unclosed"),
+        "{stderr}"
+    );
+    assert!(stdout.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_have_flags_replay_through_production_capabilities_with_exact_requests() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cassettes");
@@ -66,18 +292,38 @@ async fn recorded_have_flags_replay_through_production_capabilities_with_exact_r
                 .replace("\"hello\"", "\"gh-parity-scratch\"");
             steps.extend(serde_json::from_str::<Vec<Value>>(&made_up).expect("lookup"));
         }
-        let (status, stderr, stdout) = invoke(
-            case["capability"].as_str().expect("id"),
-            case["input"].clone(),
-            steps,
-        )
-        .await;
+        let id = case["capability"].as_str().expect("id");
+        let comment = id.starts_with("gh.issue.comment-");
+        if comment {
+            for broken in [
+                json!({"text":"{"}),
+                json!({"json":{"data":{
+                    "updateIssueComment":{"issueComment":{"id":"wrong"}},
+                    "deleteIssueComment":null,
+                    "addComment":{"commentEdge":{"node":{"id":""}}}
+                }}}),
+            ] {
+                let mut failed = steps.clone();
+                failed[1]["response"]["body"] = broken;
+                assert_unknown(id, case["input"].clone(), failed).await;
+            }
+        }
+        let (status, stderr, stdout) = invoke(id, case["input"].clone(), steps).await;
         assert_eq!(
             status,
             case["status"].as_u64().unwrap_or(0) as u8,
             "{}: {stderr}",
             case["name"]
         );
+        if comment {
+            let receipt: Value = serde_json::from_slice(&stdout).expect("comment receipt");
+            let expected = match case["name"].as_str().expect("name") {
+                "create last comment" | "issue comment on merged PR" => Some(json!("created")),
+                "edit-or-create existing comment" => Some(json!("edited")),
+                _ => None,
+            };
+            assert_eq!(receipt.get("action"), expected.as_ref());
+        }
         if case["status"] == 3 {
             assert_eq!(
                 stderr,
@@ -228,26 +474,37 @@ async fn pr_review_approve_runs_two_graphql_posts_and_prints_the_pinned_review()
         panic!("approval must propose a capability")
     };
     assert_eq!(capability.as_str(), "gh.pull-request.approve");
-    let (status, stderr, stdout) = invoke(
-        capability.as_str(),
-        input,
-        vec![
-            approval_lookup_exchange("OPEN", false),
-            exchange(
-                "/graphql",
-                "POST",
-                json!({
-                    "query": "mutation ApprovePullRequest($pullRequestId: ID!, $commitOID: GitObjectID!, $body: String) { addPullRequestReview(input: {pullRequestId: $pullRequestId, commitOID: $commitOID, event: APPROVE, body: $body}) { pullRequestReview { fullDatabaseId state commit { oid } author { login } submittedAt } } }",
-                    "variables": {"pullRequestId":"PR_fixture","commitOID":"a".repeat(40)}
-                }),
-                json!({"data":{"addPullRequestReview":{"pullRequestReview":{
-                    "fullDatabaseId":"4242424242","state":"APPROVED","commit":{"oid":"a".repeat(40)},
-                    "author":{"login":"review-bot"},"submittedAt":"2026-08-16T00:00:00Z"
-                }}}}),
-            ),
-        ],
-    )
-    .await;
+    let mut broken_lookup = approval_lookup_exchange("OPEN", false);
+    broken_lookup["response"]["body"] = json!({"text":"{"});
+    let failure = invoke(capability.as_str(), input.clone(), vec![broken_lookup]).await;
+    assert_eq!(
+        failure,
+        (3, "endpoint returned an invalid resource\n".into(), vec![])
+    );
+    let steps = vec![
+        approval_lookup_exchange("OPEN", false),
+        exchange(
+            "/graphql",
+            "POST",
+            json!({
+                "query": "mutation ApprovePullRequest($pullRequestId: ID!, $commitOID: GitObjectID!, $body: String) { addPullRequestReview(input: {pullRequestId: $pullRequestId, commitOID: $commitOID, event: APPROVE, body: $body}) { pullRequestReview { fullDatabaseId state commit { oid } author { login } submittedAt } } }",
+                "variables": {"pullRequestId":"PR_fixture","commitOID":"a".repeat(40)}
+            }),
+            json!({"data":{"addPullRequestReview":{"pullRequestReview":{
+                "fullDatabaseId":"4242424242","state":"APPROVED","commit":{"oid":"a".repeat(40)},
+                "author":{"login":"review-bot"},"submittedAt":"2026-08-16T00:00:00Z"
+            }}}}),
+        ),
+    ];
+    for broken in [
+        json!({"text":"{"}),
+        json!({"json":{"data":{"addPullRequestReview":null}}}),
+    ] {
+        let mut failed = steps.clone();
+        failed[1]["response"]["body"] = broken;
+        assert_unknown(capability.as_str(), input.clone(), failed).await;
+    }
+    let (status, stderr, stdout) = invoke(capability.as_str(), input, steps).await;
     assert_eq!(status, 0, "{stderr}");
     assert!(stderr.is_empty());
     assert_eq!(
@@ -289,7 +546,7 @@ async fn draft_closed_and_moved_approvals_refuse_after_only_the_graphql_query() 
 }
 
 #[test]
-fn every_search_and_list_flag_proposes_typed_fields_and_sends_one_exact_request() {
+fn each_search_and_list_flag_sends_one_exact_request_or_refuses_before_http() {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let cases: Value =
         serde_json::from_str(include_str!("have-flags-matrix.json")).expect("flag cases");
@@ -303,6 +560,19 @@ fn every_search_and_list_flag_proposes_typed_fields_and_sends_one_exact_request(
         let outcome = runtime
             .block_on(async { registry().await.run_command("gh", &argv, false).await })
             .expect("command");
+        if case["status"] == 2 {
+            let CommandRunOutcome::Failed { error } = outcome else {
+                panic!("unexpected proposal for {argv:?}")
+            };
+            assert_eq!(error.code, "usage");
+            assert_eq!(error.message, case["error"]);
+            let (status, stderr, stdout) =
+                runtime.block_on(invoke("gh.repo.list", case["input"].clone(), vec![]));
+            assert_eq!(status, 2);
+            assert_eq!(stderr, format!("{}\n", error.message));
+            assert!(stdout.is_empty());
+            continue;
+        }
         let CommandRunOutcome::Proposed {
             capability, input, ..
         } = outcome
@@ -354,9 +624,220 @@ fn every_search_and_list_flag_proposes_typed_fields_and_sends_one_exact_request(
     }
 }
 
+const OR_REFUSAL: &str = r#"the word "or" isn't allowed in the query: GitHub reads it as an operator that could widen the search. Search for each side by itself"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_refusals_name_the_query_or_field_rule_before_http() {
+    for (id, input, expected) in [
+        (
+            "gh.search.code",
+            json!({"owner":"o","query":"x org:other"}),
+            "org: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "gh.issue.list",
+            json!({"owner":"o","repo":"r","search":"owner:other"}),
+            "owner: isn't allowed in the query; use -R OWNER/REPO",
+        ),
+        (
+            "gh.pull-request.list",
+            json!({"owner":"o","repo":"r","search":"x or y"}),
+            OR_REFUSAL,
+        ),
+        (
+            "gh.search.prs",
+            json!({"owner":"o","locked":false}),
+            "gh search prs can't search for unlocked pull requests",
+        ),
+        (
+            "gh.pull-request.read",
+            json!({"owner":"o","repo":"r","number":7,"comments":true,"_cliOutput":"title"}),
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (
+            "gh.pull-request.read-linked",
+            json!({"owner":"o","repo":"r","number":7,"comments":true,"_cliOutput":"commits"}),
+            "with --json, ask for comments as a field: --json comments",
+        ),
+    ] {
+        let (status, stderr, stdout) = invoke(id, input, vec![]).await;
+        assert_eq!((status, stderr), (2, format!("{expected}\n")), "{id}");
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_at_the_byte_limit_pass_and_refusals_distinguish_complete_and_bounded_reads() {
+    let body = "é".repeat(2048);
+    let mut post = exchange(
+        "/repos/o/r/issues/7/comments",
+        "POST",
+        json!({"body":body}),
+        json!({"id":8,"user":{"login":"dev"},"created_at":"2026-01-01T00:00:00Z"}),
+    );
+    post["response"]["status"] = json!(201);
+    let comment = ["issue", "comment", "7", "-R", "o/r", "-F", "-"];
+    let (status, stderr, _) = filtered(&comment, vec![post], Some(body.as_bytes().to_vec())).await;
+    assert_eq!(status, 0, "{stderr}");
+    let over = body + "x";
+    for (id, input) in [
+        (
+            "gh.issue.comment",
+            json!({"owner":"o","repo":"r","number":7,"body":over}),
+        ),
+        (
+            "gh.pull-request.comment",
+            json!({"owner":"o","repo":"r","number":7,"body":over}),
+        ),
+        (
+            "gh.pull-request.comment",
+            json!({"owner":"o","repo":"r","number":7,"comments":[{"path":"file","line":1,"body":over}]}),
+        ),
+        (
+            "gh.pull-request.merge",
+            json!({"owner":"o","repo":"r","number":7,"mergeMethod":"merge","body":over}),
+        ),
+        (
+            "gh.content.write",
+            json!({"owner":"o","repo":"r","branch":"topic","path":"file","message":"Add file","mode":"create","body":over}),
+        ),
+    ] {
+        let (status, stderr, stdout) = invoke(id, input, vec![]).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (2, "body is 4097 bytes; the limit is 4096\n"),
+            "{id}"
+        );
+        assert!(stdout.is_empty());
+    }
+    for args in [
+        &comment[..],
+        &["pr", "review", "7", "-R", "o/r", "--comment", "-F", "-"],
+        &["pr", "merge", "7", "-R", "o/r", "--merge", "-F", "-"],
+        &[
+            "repo",
+            "write-file",
+            "file",
+            "-R",
+            "o/r",
+            "--branch",
+            "topic",
+            "--message",
+            "Add file",
+            "--create",
+            "--body-file",
+            "-",
+        ],
+    ] {
+        let (status, stderr, stdout) = filtered(args, vec![], Some(vec![b'x'; 6210])).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (2, "body is at least 4097 bytes; the limit is 4096\n"),
+            "{args:?}"
+        );
+        assert!(stdout.is_empty());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_authority() {
+    let long_body = "é".repeat(3105);
+    let long_query = "x".repeat(513);
     let cases = [
+        (
+            vec![
+                "pr", "merge", "7", "-R", "o/r", "--merge", "--body", &long_body,
+            ],
+            "body is 6210 bytes; the limit is 4096",
+        ),
+        (
+            vec!["search", "code", "-R", "o/r", &long_query],
+            "the query is 513 bytes with its flags; the limit is 512",
+        ),
+        (
+            vec![
+                "search",
+                "prs",
+                "-R",
+                "o/r",
+                &long_query[..503],
+                "--label",
+                "x",
+            ],
+            "the query is 513 bytes with its flags; the limit is 512",
+        ),
+        (
+            vec!["issue", "list", "-R", "o/r", "--search", &long_query],
+            "the query is 513 bytes with its flags; the limit is 512",
+        ),
+        (
+            vec!["search", "prs", "-R", "o/r", "--locked=false"],
+            "gh search prs can't search for unlocked pull requests",
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "state",
+            ],
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "title",
+            ],
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "commits",
+            ],
+            "with --json, ask for comments as a field: --json comments",
+        ),
+        (vec!["search", "prs", "-R", "o/r", "a OR"], OR_REFUSAL),
+        (
+            vec!["search", "code", "-R", "o/r", "a\nb"],
+            "gh search: query cannot contain control characters",
+        ),
+        (
+            vec!["search", "issues", "-R", "o/r", r#""a or b""#],
+            OR_REFUSAL,
+        ),
+        (
+            vec!["search", "code", "-R", "o/r", "REPO:other/r"],
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            vec!["search", "issues", "--owner", "o", "org:other"],
+            "org: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            vec!["search", "repos", "--owner", "o", "user:other"],
+            "user: isn't allowed in the query; use --owner",
+        ),
+        (
+            vec!["search", "commits", "--owner", "o", "owner:other"],
+            "owner: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
         (
             vec!["issue", "comment", "7", "-R", "o/r", "--delete-last"],
             "gh issue comment: --delete-last requires --yes",
@@ -411,6 +892,10 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
             "gh issue comment: --delete-last and --body-file cannot be used together",
         ),
         (
+            vec!["repo", "list", "o", "--visibility", "private"],
+            "gh repo list reads public repositories only",
+        ),
+        (
             vec!["repo", "list", "o", "--source", "--fork"],
             "gh repo list: --source and --fork cannot be used together",
         ),
@@ -440,11 +925,11 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
         ),
         (
             vec!["pr", "list", "-R", "o/r", "--search", "repo:elsewhere/repo"],
-            "gh pr list --search: query cannot change the structural scope",
+            "repo: isn't allowed in the query; use -R OWNER/REPO",
         ),
         (
             vec!["issue", "list", "-R", "o/r", "-S", "term OR other"],
-            "gh issue list --search: query cannot change the structural scope",
+            OR_REFUSAL,
         ),
         (
             vec!["pr", "list", "-R", "o/r", "--assignee", "bad/login"],
@@ -594,6 +1079,7 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
             panic!("must refuse {argv:?}")
         };
         assert_eq!(error.code, "usage");
+        assert_eq!(provider::Code::USAGE.status().get(), 2);
         assert_eq!(error.message, expected, "{argv:?}");
     }
     for (argv, first) in [
@@ -669,6 +1155,34 @@ async fn searches_missing_a_scope_words_or_a_single_owner_name_what_to_add() {
     let code = "gh search code: add words to find; GitHub refuses a code search with only an owner or repository";
     let commits = "gh search commits: add words to find, or --author LOGIN; GitHub refuses a commit search with only an owner or repository";
     for (argv, expected) in [
+        (
+            "search prs fix repo:o/r",
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search issues fix org:o",
+            "org: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search repos fix user:o",
+            "user: isn't allowed in the query; use --owner",
+        ),
+        (
+            "search commits fix owner:o",
+            "owner: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search code fix REPO:o/r",
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        ("search prs fix", scope),
+        ("search issues fix", scope),
+        ("search commits fix", scope),
+        ("search code fix", scope),
+        (
+            "search repos fix",
+            "gh search: name --owner; there is no global search here",
+        ),
         ("search prs --json number", scope),
         ("search issues --state open", scope),
         ("search commits --author hubot", scope),
@@ -1121,26 +1635,31 @@ async fn a_direct_pr_diff_has_the_same_guides_in_json_and_is_unchanged_without_a
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guide_lookup_github_refuses_leaves_the_diff_at_status_zero_and_says_why() {
     let (body, folders, guides) = guided_change();
-    for refused in [1, 2] {
+    let no = "guides: lookup failed, HTTP 403: GitHub refused this call. GitHub says: no";
+    let forbidden = json!({"status":403,"headers":{},"body":{"json":{"message":"no"}}});
+    let limited = |kind| json!({"status":200,"headers":{"retry-after":"9"},"body":{"json":{"errors":[{"type":kind,"message":"sample-login"}]}}});
+    let wait = "guides: lookup failed, HTTP 200: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it.";
+    for (refused, reply, notice) in [
+        (1, forbidden.clone(), no),
+        (2, forbidden, no),
+        (2, limited("RATE_LIMIT"), wait),
+        (2, limited("RATE_LIMITED"), wait),
+    ] {
         let mut steps = diff_steps("diff", &body, &folders, &guides);
         steps.truncate(refused + 1);
-        steps[refused]["response"] =
-            json!({"status":403,"headers":{},"body":{"json":{"message":"no"}}});
+        steps[refused]["response"] = reply;
         let output = diff(typed_diff_input(&[]), steps.clone(), true).await;
-        assert_eq!(
-            output,
-            (0, "guides: lookup failed, 403\n".to_owned(), body.clone())
-        );
-        let (status, _, stdout) = diff(
+        assert_eq!(output, (0, format!("{notice}\n"), body.clone()));
+        let (status, stderr, stdout) = diff(
             json!({"owner":"octo","repo":"hello","number":7}),
             steps,
             true,
         )
         .await;
-        assert_eq!(status, 0);
+        assert_eq!((status, stderr.as_str()), (0, ""));
         assert_eq!(
             serde_json::from_str::<Value>(&stdout).expect("JSON"),
-            json!({"guidesNotice":"guides: lookup failed, 403","diff":body,"diffTruncated":false,"number":7})
+            json!({"guidesNotice":notice,"diff":body,"diffTruncated":false,"number":7})
         );
     }
 }
@@ -1393,12 +1912,26 @@ async fn write_and_view_flag_proposals_keep_existing_ids_and_separate_comment_ef
         (
             vec!["pr", "view", "7", "-R", "o/r", "--comments"],
             "gh.pull-request.read",
-            json!({"comments":true}),
+            json!({"comments":true,"_cliOutput":""}),
+        ),
+        (
+            vec![
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "title,comments",
+            ],
+            "gh.pull-request.read",
+            json!({"comments":true,"_cliOutput":"title,comments"}),
         ),
         (
             vec!["issue", "view", "7", "-R", "o/r", "--comments"],
             "gh.issue.read",
-            json!({"comments":true}),
+            json!({"comments":true,"_cliOutput":""}),
         ),
         (
             vec![
@@ -1496,9 +2029,6 @@ async fn write_and_view_flag_proposals_keep_existing_ids_and_separate_comment_ef
             .as_object_mut()
             .expect("object")
             .extend(fields.as_object().expect("fields").clone());
-        if id == "gh.pull-request.read" || id == "gh.issue.read" {
-            expected["_cliOutput"] = json!("");
-        }
         assert_eq!(input, expected);
     }
     for (event, id) in [
@@ -1612,23 +2142,34 @@ async fn query_budgets_count_supplied_terms_without_tightening_legacy_searches()
     assert_eq!(status, 0, "{stderr}");
     let (status,stderr,_) = invoke("gh.issue.list",json!({"owner":"o","repo":"r","label":["a,b"],"_cliOutput":"","_cliLimit":30}),vec![exchange("/search/issues?q=label%3A%22a%2Cb%22%20repo%3Ao%2Fr%20is%3Aissue%20is%3Aopen&page=1&per_page=30","GET",Value::Null,json!({"total_count":0,"incomplete_results":false,"items":[]}))]).await;
     assert_eq!(status, 0, "{stderr}");
-    for (id, input) in [
+    for (id, input, bytes) in [
+        (
+            "gh.search.code",
+            json!({"owner":"o","query":"x".repeat(513)}),
+            513,
+        ),
         (
             "gh.search.prs",
             json!({"owner":"o","repo":"r","query":"x".repeat(490),"author":"octocat","state":"closed","label":["x"],"_cliOutput":"","_cliLimit":30}),
+            528,
         ),
         (
             "gh.pull-request.list",
             json!({"owner":"o","repo":"r","search":"x".repeat(505),"state":"closed","_cliOutput":"","_cliLimit":30}),
+            515,
         ),
         (
             "gh.issue.list",
             json!({"owner":"o","repo":"r","search":"x".repeat(505),"state":"closed","_cliOutput":"","_cliLimit":30}),
+            515,
         ),
     ] {
         let (status, stderr, stdout) = invoke(id, input, vec![]).await;
         assert_eq!(status, 2);
-        assert_eq!(stderr, "input does not match the capability contract\n");
+        assert_eq!(
+            stderr,
+            format!("the query is {bytes} bytes with its flags; the limit is 512\n")
+        );
         assert!(stdout.is_empty());
     }
 }
@@ -1646,7 +2187,7 @@ async fn filtered_lists_reject_out_of_contract_limits_before_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn filtered_lists_refuse_incomplete_searches_in_direct_and_cli_calls() {
+async fn filtered_lists_keep_incomplete_search_hits_in_direct_and_cli_calls() {
     for id in ["gh.issue.list", "gh.pull-request.list"] {
         for cli in [false, true] {
             let mut input = json!({"owner":"o","repo":"r","search":"bug"});
@@ -1658,23 +2199,37 @@ async fn filtered_lists_refuse_incomplete_searches_in_direct_and_cli_calls() {
             let path = format!(
                 "/search/issues?q=bug%20repo%3Ao%2Fr%20is%3A{kind}%20is%3Aopen&page=1&per_page={page_size}"
             );
-            let (status, stderr, stdout) = invoke(
-                id,
-                input,
-                vec![exchange(
-                    &path,
-                    "GET",
-                    Value::Null,
-                    json!({"incomplete_results":true,"total_count":0,"items":[]}),
-                )],
-            )
-            .await;
-            assert_eq!(status, 3);
-            assert_eq!(
-                stderr,
-                "search indexing is incomplete; results are not exhaustive\n"
-            );
-            assert!(stdout.is_empty());
+            for (incomplete, note) in [
+                (
+                    true,
+                    "GitHub's search stopped early; there may be more matches\n",
+                ),
+                (false, "GitHub counted 40 matches and sent 1\n"),
+            ] {
+                let body = json!({
+                    "incomplete_results": incomplete,
+                    "total_count": 40,
+                    "items": [list_item(7)]
+                });
+                let page = list_page(&path, body, false);
+                let (status, stderr, stdout) = invoke(id, input.clone(), vec![page]).await;
+                assert_eq!(status, 3);
+                assert_eq!(stderr, note);
+                let result: Value = serde_json::from_slice(&stdout).unwrap();
+                if cli {
+                    assert_eq!(result, json!([{"number":7}]));
+                } else {
+                    let key = if kind == "issue" {
+                        "issues"
+                    } else {
+                        "pullRequests"
+                    };
+                    assert_eq!(result[key][0]["number"], 7);
+                    assert_eq!(result["page"], 1);
+                    assert_eq!(result["hasMore"], false);
+                    assert_eq!(result.get("note"), direct_search_note(kind, note).as_ref());
+                }
+            }
         }
     }
 }
@@ -1837,7 +2392,7 @@ async fn graphql_rejects_invalid_transport_inputs_and_surfaces_github_errors() {
         vec![exchange("/graphql", "POST", body, bad_response.clone())],
     )
     .await;
-    assert_ne!(status, 0);
+    assert_eq!(status, 3);
     assert_eq!(stderr, "GitHub GraphQL: denied\n");
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
@@ -1937,6 +2492,104 @@ async fn a_comment_whose_connection_drops_after_sending_exits_five_and_says_to_r
     assert!(stdout.is_empty());
 }
 
+async fn assert_unknown(id: &str, input: Value, steps: Vec<Value>) {
+    let (status, stderr, stdout) = invoke(id, input, steps).await;
+    assert_eq!(status, 5, "{id}: {stderr}");
+    assert_eq!(
+        stderr,
+        "write outcome is unknown, read state first (endpoint returned an invalid resource)\n"
+    );
+    assert!(stdout.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_rest_write_receipts_are_unknown_but_an_explicit_merge_refusal_is_final() {
+    let lookup = exchange(
+        "/repos/octo/hello/pulls/7",
+        "GET",
+        Value::Null,
+        json!({"number":7,"title":"Review","state":"open","draft":false,"merged":false,
+        "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z",
+        "head":{"ref":"feature","sha":"a".repeat(40)},"base":{"ref":"main","sha":"c".repeat(40)}}),
+    );
+    let input = json!({"owner":"octo","repo":"hello","number":7,"body":"hi"});
+    let mut comment = exchange(
+        "/repos/octo/hello/issues/7/comments",
+        "POST",
+        json!({"body":"hi"}),
+        json!({"id":1,"created_at":""}),
+    );
+    comment["response"]["status"] = json!(201);
+    assert_unknown("gh.issue.comment", input.clone(), vec![comment.clone()]).await;
+    comment["response"]["body"] = json!({"text":"{"});
+    assert_unknown("gh.issue.comment", input.clone(), vec![comment]).await;
+
+    for (id, event) in [
+        ("gh.pull-request.comment", "COMMENT"),
+        ("gh.pull-request.request-changes", "REQUEST_CHANGES"),
+    ] {
+        let mut review = exchange(
+            "/repos/octo/hello/pulls/7/reviews",
+            "POST",
+            json!({"event":event,"commit_id":"a".repeat(40),"body":"hi"}),
+            json!({"id":1,"state":"APPROVED","commit_id":"a".repeat(40)}),
+        );
+        assert_unknown(id, input.clone(), vec![lookup.clone(), review.clone()]).await;
+        review["response"]["body"] = json!({"text":"{"});
+        assert_unknown(id, input.clone(), vec![lookup.clone(), review]).await;
+    }
+
+    let id = "gh.pull-request.merge";
+    let input = json!({"owner":"octo","repo":"hello","number":7,"mergeMethod":"merge"});
+    let mut merge = exchange(
+        "/repos/octo/hello/pulls/7/merge",
+        "PUT",
+        json!({"sha":"a".repeat(40),"merge_method":"merge"}),
+        json!({"merged":false,"message":"Checks\npend\u{7}ing"}),
+    );
+    let result = invoke(id, input.clone(), vec![lookup.clone(), merge.clone()]).await;
+    assert_eq!(
+        result,
+        (
+            1,
+            "GitHub did not merge it: Checks pending\n".into(),
+            vec![]
+        )
+    );
+    for broken in [
+        json!({"text":"{"}),
+        json!({"json":{"merged":true}}),
+        json!({"json":{"merged":true,"sha":"bad"}}),
+    ] {
+        merge["response"]["body"] = broken;
+        assert_unknown(id, input.clone(), vec![lookup.clone(), merge.clone()]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_mutations_report_unknown_outcomes_for_broken_graphql_replies() {
+    for query in ["query { viewer { login } }", "mutation { change }"] {
+        let input = json!({"query":query});
+        for body in [
+            json!({"text":"{"}),
+            json!({"json":{}}),
+            json!({"json":{"data":null}}),
+        ] {
+            let mut step = exchange("/graphql", "POST", input.clone(), Value::Null);
+            step["response"]["body"] = body;
+            if query.starts_with("mutation") {
+                assert_unknown("gh.graphql.execute", input.clone(), vec![step]).await;
+            } else {
+                let result = invoke("gh.graphql.execute", input.clone(), vec![step]).await;
+                assert_eq!(
+                    result,
+                    (3, "endpoint returned an invalid resource\n".into(), vec![])
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_written_mutations_use_the_same_explicit_write_grant_with_nested_variables() {
     let document = "query Read { viewer { login } } mutation Write($input:AddLabelsToLabelableInput!) { addLabelsToLabelable(input:$input) { clientMutationId } }";
@@ -1987,10 +2640,155 @@ async fn agent_written_mutations_use_the_same_explicit_write_grant_with_nested_v
     }
 }
 
+const PAGINATION_HINT: &str = "--paginate needs a query that takes $endCursor: String, passes it as after:, and selects pageInfo { hasNextPage endCursor }\n";
+
+async fn paginate_once(query: &str, page: &Value) -> (u8, String, Vec<u8>) {
+    let step = exchange("/graphql", "POST", json!({"query":query}), page.clone());
+    filtered(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "--paginate",
+        ],
+        vec![step],
+        None,
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_envelopes() {
-    let document = "query($endCursor:String) { viewer { repositories(first:2,after:$endCursor) { pageInfo { hasNextPage endCursor } } } }";
-    let args = ["api", "graphql", "-F", "query=@-", "--paginate", "--slurp"].map(str::to_owned);
+async fn pagination_prints_a_null_connection_without_requesting_another_page() {
+    let query = r#"query($endCursor:String){repository(owner:"o",name:"r"){object(expression:"missing"){... on Commit{history(first:2,after:$endCursor){pageInfo{hasNextPage endCursor}}}}}}"#;
+    let page = json!({"data":{"repository":{"object":null}}});
+    let (exit, stderr, stdout) = paginate_once(query, &page).await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    assert_eq!(stdout, format!("{page}\n").as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pagination_keeps_a_confirmed_mutation_without_page_info() {
+    let query =
+        r#"mutation{addComment(input:{subjectId:"P7",body:"Hello"}){commentEdge{node{id}}}}"#;
+    let page = json!({"data":{"addComment":{"commentEdge":{"node":{"id":"C1"}}}}});
+    let (exit, stderr, stdout) = paginate_once(query, &page).await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    assert_eq!(stdout, format!("{page}\n").as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pagination_distinguishes_omitted_forward_fields_from_malformed_page_info() {
+    let invalid = "endpoint returned an invalid resource\n";
+    for (fields, info, message) in [
+        (
+            "hasPreviousPage startCursor",
+            json!({"hasPreviousPage":true,"startCursor":"first"}),
+            PAGINATION_HINT,
+        ),
+        ("endCursor", json!({"endCursor":"last"}), PAGINATION_HINT),
+        (
+            "hasNextPage endCursor",
+            json!({"hasNextPage":"yes","endCursor":"last"}),
+            invalid,
+        ),
+        (
+            "hasNextPage endCursor",
+            json!({"hasNextPage":true,"endCursor":7}),
+            invalid,
+        ),
+        ("hasNextPage endCursor", Value::Null, invalid),
+    ] {
+        let query = format!("{{viewer{{repositories(last:2){{pageInfo{{{fields}}}}}}}}}");
+        let page = json!({"data":{"viewer":{"repositories":{"pageInfo":info}}}});
+        let (exit, stderr, stdout) = paginate_once(&query, &page).await;
+        assert_eq!((exit, stderr.as_str()), (3, message), "{info}");
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pagination_explains_a_missing_or_unused_cursor_without_printing_a_duplicate_page() {
+    for selects in [false, true] {
+        let selection = if selects {
+            "hasNextPage endCursor"
+        } else {
+            "hasNextPage"
+        };
+        let query = format!("{{viewer{{repositories(first:2){{pageInfo{{{selection}}}}}}}}}");
+        let mut page = graphql_page(true);
+        if !selects {
+            page["data"]["viewer"]["repositories"]["pageInfo"] = json!({"hasNextPage":true});
+        }
+        let mut steps = vec![exchange(
+            "/graphql",
+            "POST",
+            json!({"query":query}),
+            page.clone(),
+        )];
+        if selects {
+            steps.push(exchange(
+                "/graphql",
+                "POST",
+                json!({"query":query,"variables":{"endCursor":"cursor"}}),
+                page.clone(),
+            ));
+        }
+        let (status, stderr, stdout) = filtered(
+            &[
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={query}"),
+                "--paginate",
+                "--slurp",
+            ],
+            steps,
+            None,
+        )
+        .await;
+        assert_eq!((status, stderr.as_str()), (3, PAGINATION_HINT));
+        if selects {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&stdout).unwrap(),
+                json!([page])
+            );
+        } else {
+            assert!(stdout.is_empty());
+        }
+    }
+}
+
+fn graphql_page(more: bool) -> Value {
+    json!({"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":more,"endCursor":"cursor"}}}}})
+}
+
+const PAGE_QUERY: &str = "query($endCursor:String) { viewer { repositories(first:2,after:$endCursor) { pageInfo { hasNextPage endCursor } } } }";
+
+fn graphql_steps(last: &Value) -> Vec<Value> {
+    let second = exchange(
+        "/graphql",
+        "POST",
+        json!({"query":PAGE_QUERY,"variables":{"endCursor":"cursor"}}),
+        last.clone(),
+    );
+    vec![
+        exchange(
+            "/graphql",
+            "POST",
+            json!({"query":PAGE_QUERY}),
+            graphql_page(true),
+        ),
+        second,
+    ]
+}
+
+async fn slurp_pages(last: &Value, silent: bool) -> (u8, String, Vec<u8>) {
+    let mut args =
+        Vec::from(["api", "graphql", "-F", "query=@-", "--paginate", "--slurp"].map(str::to_owned));
+    if silent {
+        args.push("--silent".into());
+    }
     let CommandRunOutcome::Proposed {
         capability, input, ..
     } = registry()
@@ -2002,28 +2800,82 @@ async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_en
         panic!("expected a GraphQL execution proposal")
     };
     assert_eq!(capability.as_str(), "gh.graphql.execute");
-    let page = |more: bool| json!({"data":{"viewer":{"repositories":{"pageInfo":{"hasNextPage":more,"endCursor":"cursor"}}}}});
-    let steps = vec![
-        exchange("/graphql", "POST", json!({"query":document}), page(true)),
-        exchange(
-            "/graphql",
-            "POST",
-            json!({"query":document,"variables":{"endCursor":"cursor"}}),
-            page(false),
-        ),
-    ];
-    let (status, stderr, stdout) = invoke_with_stdin(
+    let mut steps = graphql_steps(last);
+    steps[1]["response"]["headers"]["Retry-After"] = json!("9");
+    invoke_with_stdin(
         capability.as_str(),
         input,
         steps,
-        Some(document.as_bytes().to_vec()),
+        Some(PAGE_QUERY.as_bytes().to_vec()),
     )
-    .await;
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_envelopes() {
+    let steps = graphql_steps(&graphql_page(false));
+    let args = [
+        "api",
+        "graphql",
+        "-F",
+        "query=@-",
+        "--paginate",
+        "-q",
+        ".data.viewer.repositories.pageInfo.hasNextPage",
+    ];
+    let query = |steps| filtered(&args, steps, Some(PAGE_QUERY.as_bytes().to_vec()));
+    let (status, stderr, stdout) = query(steps.clone()).await;
     assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, b"true\nfalse\n");
+    let mut repeated = steps;
+    repeated[1]["response"]["body"]["json"] = graphql_page(true);
+    let (status, stderr, stdout) = query(repeated).await;
+    assert_eq!(status, 3);
+    assert_eq!(stderr, PAGINATION_HINT);
+    assert_eq!(stdout, b"true\n");
+
+    let (status, stderr, stdout) = slurp_pages(&graphql_page(false), false).await;
+    assert_eq!((status, stderr.as_str()), (0, ""));
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
-        json!([page(true), page(false)])
+        json!([graphql_page(true), graphql_page(false)])
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slurp_keeps_ordinary_graphql_errors_but_closes_the_array_before_a_limited_page() {
+    let denied = json!({"data":null,"errors":[{"type":"FORBIDDEN","message":"denied"}]});
+    let (status, stderr, stdout) = slurp_pages(&denied, false).await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (3, "GitHub GraphQL: FORBIDDEN: denied\n")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!([graphql_page(true), denied])
+    );
+
+    for kind in ["RATE_LIMITED", "RATE_LIMIT"] {
+        let limited = json!({"data":{"viewer":{"login":"sample-login"}},"errors":[
+            {"message":"first"},{"type":kind,"message":"limit for sample-login"}
+        ]});
+        for silent in [false, true] {
+            let (status, stderr, stdout) = slurp_pages(&limited, silent).await;
+            assert_eq!(status, 75);
+            assert_eq!(
+                stderr,
+                "HTTP 200: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it.\n"
+            );
+            if silent {
+                assert!(stdout.is_empty());
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&stdout).unwrap(),
+                    json!([graphql_page(true)])
+                );
+            }
+        }
+    }
 }
 
 fn shell_words(line: &str) -> Vec<String> {
@@ -2248,7 +3100,10 @@ async fn a_branch_list_refuses_bad_input_before_http_and_prints_no_rows_from_a_b
     .await;
     assert_eq!(
         (status, stderr.as_str()),
-        (3, "not found, or not visible to this credential\n")
+        (
+            3,
+            "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n"
+        )
     );
     assert!(stdout.is_empty());
 }
@@ -2384,11 +3239,15 @@ async fn label_edits_stop_at_an_issue_failed_read_or_wrong_pull_number() {
     use labels::*;
     for id in [ADD, REMOVE] {
         for (status, number, message) in [
-            (404, 7, "not found, or not visible to this credential\n"),
+            (
+                404,
+                7,
+                "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n",
+            ),
             (
                 401,
                 7,
-                "credential rejected: expired, revoked or malformed\n",
+                "HTTP 401: credential rejected: expired, revoked or malformed; GitHub gave no reason.\n",
             ),
             (200, 8, "endpoint returned an invalid resource\n"),
         ] {
@@ -2415,7 +3274,10 @@ async fn a_404_on_the_first_label_delete_reports_skips_once_and_stops_before_the
     )
     .await;
     assert_eq!(status, 3);
-    assert_eq!(stderr, "not found, or not visible to this credential\n");
+    assert_eq!(
+        stderr,
+        "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n"
+    );
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
         json!({"done":[],"alreadyAbsent":["missing"],"failed":"a"})
@@ -2441,7 +3303,10 @@ async fn label_removal_needs_evidence_to_skip_and_a_delete_404_stops_the_batch()
         )
         .await;
         assert_eq!(status, 3);
-        assert_eq!(stderr, "not found, or not visible to this credential\n");
+        assert_eq!(
+            stderr,
+            "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n"
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&stdout).unwrap(),
             json!({"done":["first"],"failed":"second","alreadyAbsent":[]})
@@ -2496,5 +3361,1359 @@ async fn direct_label_calls_refuse_direction_overrides_and_invalid_batches_befor
             assert!(stderr.contains("supply 1–20 nonblank labels"), "{stderr}");
             assert!(stdout.is_empty());
         }
+    }
+}
+
+fn direct_search_note(kind: &str, failure: &str) -> Option<Value> {
+    let mut notes = Vec::new();
+    if kind == "pr" {
+        notes.extend([
+            "GitHub's search doesn't return branch names",
+            "GitHub's search didn't say when these were merged",
+        ]);
+    }
+    if !failure.is_empty() {
+        notes.push(failure.trim_end());
+    }
+    (!notes.is_empty()).then(|| Value::String(notes.join("\n")))
+}
+
+fn list_item(number: usize) -> Value {
+    json!({"id":number,"number":number,"title":"Fix","state":"open",
+        "repository_url":"https://example.test/repos/o/r","user":{"login":"dev"},
+        "head":{"ref":"topic","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},
+        "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"})
+}
+
+fn list_page(path: &str, body: Value, next: bool) -> Value {
+    let mut step = exchange(path, "GET", Value::Null, body);
+    if next {
+        step["response"]["headers"]["link"] = json!("<next>; rel=\"next\"");
+    }
+    step
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn order_needs_sort_and_keeps_the_results_and_page_notice_at_the_query_limit() {
+    let words = "x".repeat(502);
+    for (sort, suffix, warning) in [
+        (false, "", "--order was ignored: it needs --sort\n"),
+        (true, "&sort=updated&order=desc", ""),
+    ] {
+        let mut args = vec![
+            "search", "prs", "-R", "o/r", &words, "--label", "x", "--json", "number", "--order",
+            "desc", "-L", "1",
+        ];
+        if sort {
+            args.extend(["--sort", "updated"]);
+        }
+        let page = list_page(
+            &format!(
+                "/search/issues?q=repo%3Ao%2Fr%20{words}%20is%3Apr%20label%3A%22x%22{suffix}&page=1&per_page=1"
+            ),
+            json!({"total_count":2,"incomplete_results":false,"items":[list_item(7)]}),
+            true,
+        );
+        let (status, stderr, stdout) = filtered(&args, vec![page], None).await;
+        assert_eq!(
+            (status, stderr),
+            (0, format!("showing 1 of 2; -L goes to 100\n{warning}"))
+        );
+        assert_eq!(stdout, b"[{\"number\":7}]\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_view_comments_still_prints_the_conversation_in_text() {
+    let steps = vec![
+        exchange("/repos/o/r/pulls/7", "GET", Value::Null, list_item(7)),
+        exchange(
+            "/repos/o/r/issues/7/comments?per_page=100",
+            "GET",
+            Value::Null,
+            json!([{"user":{"login":"dev"},"body":"Ready","created_at":"2026-01-01T00:00:00Z"}]),
+        ),
+    ];
+    assert_read(
+        &["pr", "view", "7", "-R", "o/r", "--comments"],
+        steps,
+        json!("title:\tFix\nstate:\tOPEN\nauthor:\tdev\nurl:\t-\n--\n\ndev\tReady\n"),
+        "reviews are not shown; use --json reviews\n",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_limits_change_only_the_notice_and_never_request_a_probe_page() {
+    for (count, note) in [
+        (30, "showing 30 of 412; -L goes to 100\n"),
+        (100, "showing 100 of 412\n"),
+    ] {
+        let mut args = vec!["search", "prs", "-R", "o/r", "--json", "number"];
+        if count == 100 {
+            args.extend(["-L", "100"]);
+        }
+        let items = (1..=count).map(list_item).collect::<Vec<_>>();
+        let rows = (1..=count)
+            .map(|number| json!({"number":number}))
+            .collect::<Vec<_>>();
+        let expected = serde_json::to_string(&rows).unwrap() + "\n";
+        for next in [false, true] {
+            let page = list_page(
+                &format!("/search/issues?q=repo%3Ao%2Fr%20is%3Apr&page=1&per_page={count}"),
+                json!({"total_count":if next {412} else {count},"incomplete_results":false,"items":items}),
+                next,
+            );
+            let (status, stderr, stdout) = filtered(&args, vec![page], None).await;
+            assert_eq!((status, stderr.as_str()), (0, if next { note } else { "" }));
+            assert_eq!(stdout, expected.as_bytes());
+            assert_eq!(serde_json::from_slice::<Vec<Value>>(&stdout).unwrap(), rows);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_and_hybrid_search_keep_their_single_page_when_github_reports_more_hits() {
+    for kind in ["semantic", "hybrid"] {
+        let page = list_page(
+            &format!(
+                "/search/issues?q=repo%3Ao%2Fr%20term%20is%3Aissue&search_type={kind}&page=1&per_page=30"
+            ),
+            json!({"total_count":40,"incomplete_results":false,"items":[list_item(7)]}),
+            true,
+        );
+        let (status, stderr, stdout) = filtered(
+            &[
+                "search",
+                "issues",
+                "term",
+                "-R",
+                "o/r",
+                "--search-type",
+                kind,
+                "--json",
+                "number",
+            ],
+            vec![page],
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (3, "GitHub counted 40 matches and sent 1\n")
+        );
+        assert_eq!(stdout, b"[{\"number\":7}]\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_another_unique_issue_proves_a_filtered_list_left_out_a_match() {
+    let mut pull = list_item(2);
+    pull["pull_request"] = json!({});
+    for (last, next, note) in [
+        (pull.clone(), false, ""),
+        (
+            pull,
+            true,
+            "showing the first 1; there may be more matches. -L goes to 100\n",
+        ),
+        (
+            list_item(3),
+            false,
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+    ] {
+        let page = list_page(
+            "/repos/o/r/issues?state=open&page=1&per_page=100",
+            json!([list_item(1), list_item(1), last]),
+            next,
+        );
+        let (status, stderr, stdout) = filtered(
+            &["issue", "list", "-R", "o/r", "-L", "1", "--json", "number"],
+            vec![page],
+            None,
+        )
+        .await;
+        assert_eq!((status, stderr.as_str()), (0, note));
+        assert_eq!(stdout, b"[{\"number\":1}]\n");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!([{"number":1}])
+        );
+    }
+    let page = list_page(
+        "/repos/o/r/issues?state=open&labels=bug&page=2&per_page=20",
+        json!([list_item(1)]),
+        true,
+    );
+    let (status, stderr, stdout) = invoke(
+        "gh.issue.list",
+        json!({"owner":"o","repo":"r","page":2,"label":["bug"]}),
+        vec![page],
+    )
+    .await;
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    let direct: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(direct["page"], 2);
+    assert_eq!(direct["hasMore"], true);
+    assert_eq!(direct["issues"][0]["number"], 1);
+    assert_eq!(
+        direct["note"],
+        "showing 1 on page 2; there may be more matches"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_identify_their_scope_and_discard_all_rows_on_a_second_page_refusal() {
+    let repo = json!({"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"default_branch":"main","private":false,"fork":false,"updated_at":"2026-01-02T00:00:00Z"});
+    for (id, path, item, field, output, note) in [
+        (
+            "gh.pull-request.list",
+            "/repos/o/r/pulls?state=open",
+            list_item(1),
+            "number",
+            "[{\"number\":1}]\n",
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+        (
+            "gh.issue.list",
+            "/repos/o/r/issues?state=open",
+            list_item(1),
+            "number",
+            "[{\"number\":1}]\n",
+            "showing the first 1; there may be more matches. -L goes to 100\n",
+        ),
+        (
+            "gh.repo.list",
+            "/users/o/repos?type=owner",
+            repo,
+            "name",
+            "[{\"name\":\"r\"}]\n",
+            "public repositories only\nshowing the first 1; there are more. -L goes to 100\n",
+        ),
+        (
+            "gh.search.prs",
+            "/search/issues?q=repo%3Ao%2Fr%20is%3Apr",
+            list_item(1),
+            "number",
+            "[{\"number\":1}]\n",
+            "showing 1 of 412; -L goes to 100\n",
+        ),
+    ] {
+        let mut input = json!({"owner":"o","_cliLimit":1,"_cliOutput":field});
+        if id != "gh.repo.list" {
+            input["repo"] = json!("r");
+        }
+        let search = id == "gh.search.prs";
+        let page = |n, limit, empty| {
+            let size = if id == "gh.issue.list" { 100 } else { limit };
+            let items = if empty { json!([]) } else { json!([item]) };
+            let body = if search {
+                json!({"total_count":if empty {0} else {412},"incomplete_results":false,"items":items})
+            } else {
+                items
+            };
+            list_page(&format!("{path}&page={n}&per_page={size}"), body, !empty)
+        };
+        if id == "gh.repo.list" {
+            let mut last = page(1, 30, false);
+            last["response"]["headers"] = json!({});
+            let (status, stderr, stdout) = invoke(id, json!({"owner":"o"}), vec![last]).await;
+            assert_eq!((status, stderr.as_str()), (0, ""));
+            let direct: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(direct["note"], "public repositories only");
+            assert_eq!(direct["repositories"][0]["name"], "r");
+        }
+        let (status, stderr, stdout) = invoke(id, input.clone(), vec![page(1, 1, false)]).await;
+        assert_eq!(
+            (status, stderr.as_str(), stdout.as_slice()),
+            (0, note, output.as_bytes()),
+            "{id}"
+        );
+        let (status, stderr, stdout) = invoke(id, input.clone(), vec![page(1, 1, true)]).await;
+        let empty = match id {
+            "gh.search.prs" => "no results among repositories this login can see\n",
+            "gh.repo.list" => "public repositories only\nno matches for o\n",
+            _ => "no matches in o/r\n",
+        };
+        assert_eq!(
+            (status, stderr.as_str(), stdout.as_slice()),
+            (0, empty, b"[]\n".as_slice()),
+            "{id}"
+        );
+        input["_cliLimit"] = json!(2);
+        let mut failure = page(2, 2, true);
+        failure["response"]["status"] = json!(502);
+        let (status, stderr, stdout) = invoke(id, input, vec![page(1, 2, false), failure]).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (
+                3,
+                "HTTP 502: GitHub failed, not your request; running it again may work\n"
+            ),
+            "{id}"
+        );
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_lists_keep_matches_and_point_to_a_scoped_search() {
+    for (id, path, hint) in [
+        (
+            "gh.issue.list",
+            "/repos/o/r/issues?state=open",
+            "issues -R o/r",
+        ),
+        (
+            "gh.pull-request.list",
+            "/repos/o/r/pulls?state=open",
+            "prs -R o/r",
+        ),
+        (
+            "gh.repo.list",
+            "/users/o/repos?type=owner",
+            "repos --owner o",
+        ),
+    ] {
+        let repo = id == "gh.repo.list";
+        let mut input = if repo {
+            json!({"owner":"o","language":"Rust","_cliOutput":"name"})
+        } else {
+            json!({"owner":"o","repo":"r","_cliOutput":"number"})
+        };
+        if id == "gh.pull-request.list" {
+            input["author"] = json!("dev");
+        }
+        let steps = (1..=10)
+            .map(|page| {
+                let items = if repo {
+                    json!([{
+                        "id": page, "name": "r", "full_name": "o/r", "owner": {"login":"o"},
+                        "language": if page == 1 { "Rust" } else { "Go" },
+                        "default_branch":"main", "private":false, "fork":false,
+                        "updated_at":"2026-01-02T00:00:00Z"
+                    }])
+                } else if id == "gh.issue.list" {
+                    json!(vec![list_item(1); 100])
+                } else {
+                    json!([list_item(1)])
+                };
+                list_page(&format!("{path}&page={page}&per_page=100"), items, true)
+            })
+            .collect();
+        let (status, stderr, stdout) = invoke(id, input, steps).await;
+        let count = if id == "gh.issue.list" { "1,000" } else { "10" };
+        let scope = if repo {
+            "public repositories only\n"
+        } else {
+            ""
+        };
+        assert_eq!(status, 3, "{stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "{scope}stopped after {count} items; there may be more matches. gh search {hint} filters on GitHub's side\n"
+            )
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            if repo {
+                json!([{"name":"r"}])
+            } else {
+                json!([{"number":1}])
+            }
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_searches_count_received_hits_before_deduplication() {
+    let page = list_page(
+        "/search/issues?q=repo%3Ao%2Fr%20is%3Apr&page=1&per_page=30",
+        json!({"total_count":40,"incomplete_results":false,"items":[list_item(7),list_item(7)]}),
+        false,
+    );
+    let (status, stderr, stdout) = filtered(
+        &["search", "prs", "-R", "o/r", "--json", "number"],
+        vec![page],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (3, "GitHub counted 40 matches and sent 2\n")
+    );
+    assert_eq!(stdout, b"[{\"number\":7}]\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_files_and_cut_text_keep_their_payloads_free_of_notices() {
+    let body = json!({"sha":"a".repeat(40),"files":vec![json!({"filename":"demo.rs"});300]});
+    let path = "repos/o/r/commits/main";
+    let (status, stderr, stdout) = filtered(
+        &["api", path],
+        vec![list_page(&format!("/{path}"), body.clone(), true)],
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (0, "showing the first 300 files; there are more\n")
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), body);
+    let text = "a".repeat(196607) + "é";
+    for selected in [true, false] {
+        let mut args = vec!["repo", "read-file", "big", "-R", "o/r"];
+        if selected {
+            args.extend(["--json", "content"]);
+        }
+        let body = json!({"type":"file","path":"big","sha":"abc","encoding":"base64","content":base64::engine::general_purpose::STANDARD.encode(&text)});
+        let (status, stderr, stdout) = filtered(
+            &args,
+            vec![list_page("/repos/o/r/contents/big", body, false)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (
+                0,
+                "showing 196607 of 196609 bytes; a git clone has the whole file\n"
+            )
+        );
+        if selected {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&stdout).unwrap(),
+                json!({"content":"a".repeat(196607)})
+            );
+        } else {
+            assert_eq!(stdout, vec![b'a'; 196607]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_search_lists_compare_the_last_page_offset_and_raw_hits_with_the_total() {
+    for (id, kind, key) in [
+        ("gh.issue.list", "issue", "issues"),
+        ("gh.pull-request.list", "pr", "pullRequests"),
+    ] {
+        let path = format!(
+            "/search/issues?q=bug%20repo%3Ao%2Fr%20is%3A{kind}%20is%3Aopen&page=2&per_page=20"
+        );
+        let items = (21..=37).map(list_item).collect::<Vec<_>>();
+        for (total, exit, note) in [
+            (37, 0, ""),
+            (40, 3, "GitHub counted 40 matches and sent 37\n"),
+        ] {
+            let page = list_page(
+                &path,
+                json!({"total_count":total,"incomplete_results":false,"items":items}),
+                false,
+            );
+            let (status, stderr, stdout) = invoke(
+                id,
+                json!({"owner":"o","repo":"r","search":"bug","page":2,"perPage":20}),
+                vec![page],
+            )
+            .await;
+            assert_eq!((status, stderr.as_str()), (exit, note), "{id}");
+            let result: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(result["page"], 2);
+            assert_eq!(result["hasMore"], false);
+            assert_eq!(result.get("note"), direct_search_note(kind, note).as_ref());
+            if kind == "pr" {
+                assert_eq!(result[key][0].get("mergedAt"), Some(&Value::Null));
+            }
+            let numbers = result[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["number"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(numbers, (21..=37).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_issues_and_pulls_need_only_identity_and_filter_fields() {
+    let mut second = list_item(2);
+    second["labels"] = json!(vec![json!({"name":"bug"}); 21]);
+    for (id, path, filter) in [
+        ("gh.issue.list", "issues", json!({})),
+        ("gh.pull-request.list", "pulls", json!({"author":"dev"})),
+        ("gh.pull-request.list", "pulls", json!({"draft":false})),
+    ] {
+        let mut input = filter;
+        input["owner"] = json!("o");
+        input["repo"] = json!("r");
+        input["_cliLimit"] = json!(1);
+        input["_cliOutput"] = json!("labels");
+        let mut first = list_item(1);
+        first["draft"] = json!(false);
+        second["draft"] = json!(false);
+        let page = list_page(
+            &format!("/repos/o/r/{path}?state=open&page=1&per_page=100"),
+            json!([first, second]),
+            false,
+        );
+        let (status, stderr, stdout) = invoke(id, input, vec![page]).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (0, "showing the first 1; there are more. -L goes to 100\n"),
+            "{id}"
+        );
+        assert_eq!(stdout, b"[{\"labels\":[]}]\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_repositories_need_only_identity_and_filter_fields() {
+    let first = json!({"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"language":"Rust",
+        "default_branch":"main","private":false,"fork":false,"updated_at":"2026-01-02T00:00:00Z"});
+    let page = list_page(
+        "/users/o/repos?type=owner&page=1&per_page=100",
+        json!([first,{"id":2,"language":"Go"},{"id":3,"language":"Rust"}]),
+        false,
+    );
+    let (status, stderr, stdout) = invoke(
+        "gh.repo.list",
+        json!({"owner":"o","language":"Rust","_cliLimit":1,"_cliOutput":"name"}),
+        vec![page],
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (
+            0,
+            "public repositories only\nshowing the first 1; there are more. -L goes to 100\n"
+        )
+    );
+    assert_eq!(stdout, b"[{\"name\":\"r\"}]\n");
+}
+
+async fn assert_read(words: &[&str], steps: Vec<Value>, expected: Value, note: &str) {
+    let (status, stderr, stdout) = filtered(words, steps, None).await;
+    assert_eq!((status, stderr.as_str()), (0, note), "{words:?}");
+    if let Some(text) = expected.as_str() {
+        assert_eq!(stdout, text.as_bytes(), "{words:?}");
+    } else {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            expected,
+            "{words:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_prs_distinguishes_merged_from_closed_in_one_page() {
+    let mut closed = list_item(2);
+    closed["state"] = json!("closed");
+    closed["pull_request"] = json!({"merged_at":null});
+    let mut merged = list_item(3);
+    merged["state"] = json!("closed");
+    merged["pull_request"] = json!({"merged_at":"2026-01-03T00:00:00Z"});
+    let page = list_page(
+        "/search/issues?q=repo%3Ao%2Fr%20is%3Apr&page=1&per_page=30",
+        json!({"total_count":3,"incomplete_results":false,"items":[list_item(1),closed,merged]}),
+        false,
+    );
+    assert_read(
+        &["search", "prs", "-R", "o/r", "--json", "state"],
+        vec![page],
+        json!([{"state":"open"},{"state":"closed"},{"state":"merged"}]),
+        "",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_views_keep_the_pull_state_with_and_without_comments() {
+    for (state, merged_at, draft, header, selected) in [
+        (
+            "closed",
+            json!("2026-01-03T00:00:00Z"),
+            false,
+            "MERGED",
+            "MERGED",
+        ),
+        ("open", Value::Null, true, "DRAFT", "OPEN"),
+        ("closed", Value::Null, true, "CLOSED", "CLOSED"),
+    ] {
+        let mut item = list_item(7);
+        item["state"] = json!(state);
+        item["pull_request"] = json!({"merged_at":merged_at});
+        item["draft"] = json!(draft);
+        item["body"] = json!("Details");
+        let issue = list_page("/repos/o/r/issues/7", item, false);
+        let mut args = vec!["issue", "view", "7", "-R", "o/r"];
+        let text = format!("title:\tFix\nstate:\t{header}\nauthor:\tdev\nurl:\t-\n--\nDetails\n");
+        assert_read(&args, vec![issue.clone()], json!(text), "").await;
+        args.push("--comments");
+        let comments = list_page(
+            "/repos/o/r/issues/7/comments?per_page=100",
+            json!([{"user":{"login":"reed"},"created_at":"2026-01-02T00:00:00Z","body":"Ready"}]),
+            false,
+        );
+        assert_read(
+            &args,
+            vec![issue.clone(), comments],
+            json!(format!("{text}reed\tReady\n")),
+            "",
+        )
+        .await;
+        args.pop();
+        args.extend(["--json", "state"]);
+        assert_read(&args, vec![issue], json!({"state":selected}), "").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_search_distinguishes_merged_pulls_from_closed_issues() {
+    let mut issue = list_item(1);
+    issue["state"] = json!("closed");
+    let mut pull = list_item(2);
+    pull["state"] = json!("closed");
+    pull["pull_request"] = json!({"merged_at":"2026-01-03T00:00:00Z"});
+    let page = list_page(
+        "/search/issues?q=repo%3Ao%2Fr&page=1&per_page=30",
+        json!({"total_count":2,"incomplete_results":false,"items":[issue,pull]}),
+        false,
+    );
+    let mut args = vec!["search", "issues", "-R", "o/r", "--include-prs"];
+    let repo = r#"{"name":"r","nameWithOwner":"o/r"}"#;
+    assert_read(
+        &args,
+        vec![page.clone()],
+        json!(format!("1\tFix\t{repo}\tclosed\n2\tFix\t{repo}\tmerged\n")),
+        "",
+    )
+    .await;
+    args.extend(["--json", "state"]);
+    assert_read(
+        &args,
+        vec![page],
+        json!([{"state":"closed"},{"state":"merged"}]),
+        "",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_search_backed_pull_lists_refuse_branch_fields_before_http() {
+    for (flag, fields, missing) in [
+        ("search", "headRefName", "headRefName"),
+        ("app", "headRefOid", "headRefOid"),
+        ("search", "baseRefName", "baseRefName"),
+        ("app", "baseRefOid", "baseRefOid"),
+        (
+            "search",
+            "state,headRefName,baseRefOid",
+            "headRefName,baseRefOid",
+        ),
+    ] {
+        let expected = format!(
+            "gh pr list --{flag} doesn't return {missing}; use gh pr view N -R OWNER/REPO --json {missing}"
+        );
+        let argv = [
+            "pr",
+            "list",
+            "-R",
+            "o/r",
+            &format!("--{flag}"),
+            "build",
+            "--json",
+            fields,
+        ]
+        .map(str::to_owned);
+        let CommandRunOutcome::Failed { error } = registry()
+            .await
+            .run_command("gh", &argv, false)
+            .await
+            .unwrap()
+        else {
+            panic!("must refuse before a proposal")
+        };
+        assert_eq!(error.code, "usage");
+        assert_eq!(error.message, expected);
+        let input = json!({"owner":"o","repo":"r",(flag):"build","_cliOutput":fields});
+        let (status, stderr, stdout) = invoke("gh.pull-request.list", input, vec![]).await;
+        assert_eq!((status, stderr, stdout), (2, expected + "\n", vec![]));
+    }
+    let page = list_page(
+        "/repos/o/r/pulls?state=open&page=1&per_page=30",
+        json!([list_item(7)]),
+        false,
+    );
+    assert_read(
+        &["pr", "list", "-R", "o/r", "--json", "headRefName"],
+        vec![page],
+        json!([{"headRefName":"topic"}]),
+        "",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_lists_distinguish_a_merge_time_from_null_and_an_omission_in_one_search() {
+    let time = "2026-01-02T00:00:00Z";
+    for (state, pull, expected, note) in [
+        (
+            "merged",
+            json!({"merged_at":time}),
+            json!({"state":"MERGED","mergedAt":time}),
+            "",
+        ),
+        (
+            "open",
+            json!({"merged_at":null}),
+            json!({"state":"OPEN","mergedAt":null}),
+            "",
+        ),
+        (
+            "open",
+            json!({}),
+            json!({"state":"OPEN","mergedAt":null}),
+            "GitHub's search didn't say when these were merged\n",
+        ),
+    ] {
+        let mut item = list_item(7);
+        let mut args = vec![
+            "pr",
+            "list",
+            "-R",
+            "o/r",
+            "--search",
+            "fix",
+            "--json",
+            "state,mergedAt",
+        ];
+        if state == "merged" {
+            args.extend(["--state", "merged"]);
+            item["state"] = json!("closed");
+        }
+        item["pull_request"] = pull;
+        let page = list_page(
+            &format!(
+                "/search/issues?q=fix%20repo%3Ao%2Fr%20is%3Apr%20is%3A{state}&page=1&per_page=30"
+            ),
+            json!({"total_count":1,"incomplete_results":false,"items":[item]}),
+            false,
+        );
+        assert_read(&args, vec![page], json!([expected]), note).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_search_hit_without_a_merge_time_warns_even_for_state_alone() {
+    let mut item = list_item(7);
+    item["state"] = json!("closed");
+    item["pull_request"] = json!({});
+    let page = list_page(
+        "/search/issues?q=fix%20repo%3Ao%2Fr%20is%3Apr%20is%3Amerged&page=1&per_page=30",
+        json!({"total_count":1,"incomplete_results":false,"items":[item]}),
+        false,
+    );
+    assert_read(
+        &[
+            "pr", "list", "-R", "o/r", "--search", "fix", "--state", "merged", "--json", "state",
+        ],
+        vec![page],
+        json!([{"state":"CLOSED"}]),
+        "GitHub's search didn't say when these were merged\n",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_branch_and_merge_time_each_keep_the_list_limit_notice() {
+    let page = list_page(
+        "/search/issues?q=fix%20repo%3Ao%2Fr%20is%3Apr%20is%3Aopen&page=1&per_page=1",
+        json!({"total_count":2,"incomplete_results":false,"items":[list_item(7)]}),
+        true,
+    );
+    let mut args = vec!["pr", "list", "-R", "o/r", "--search", "fix", "-L", "1"];
+    assert_read(
+        &args,
+        vec![page.clone()],
+        json!("7\tFix\t-\t2026-01-01T00:00:00Z\n"),
+        "showing 1 of 2; -L goes to 100\nGitHub's search doesn't return branch names\n",
+    )
+    .await;
+    args.extend(["--json", "mergedAt", "-q", ".[]"]);
+    assert_read(
+        &args,
+        vec![page],
+        json!({"mergedAt":null}),
+        "showing 1 of 2; -L goes to 100\nGitHub's search didn't say when these were merged\n",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_comments_identify_the_missing_reviews_in_text_and_direct_results() {
+    let steps = vec![
+        list_page("/repos/o/r/pulls/7", list_item(7), false),
+        list_page(
+            "/repos/o/r/issues/7/comments?per_page=100",
+            json!([{"user":{"login":"reed"},"created_at":"2026-01-02T00:00:00Z","body":"Looks good"}]),
+            false,
+        ),
+    ];
+    assert_read(
+        &["pr", "view", "7", "-R", "o/r", "--comments"],
+        steps.clone(),
+        json!("title:\tFix\nstate:\tOPEN\nauthor:\tdev\nurl:\t-\n--\n\nreed\tLooks good\n"),
+        "reviews are not shown; use --json reviews\n",
+    )
+    .await;
+    let (status, stderr, stdout) = invoke(
+        "gh.pull-request.read",
+        json!({"owner":"o","repo":"r","number":7,"comments":true}),
+        steps,
+    )
+    .await;
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    let direct: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(direct["note"], "reviews are not shown; use --json reviews");
+    assert_eq!(direct["comments"][0]["body"], "Looks good");
+}
+
+fn pull_query(selection: &str, reply: Value) -> Value {
+    let mut vars = json!({"owner":"o","repo":"r","number":7});
+    let cursor = if selection.contains("$cursor") {
+        vars["cursor"] = Value::Null;
+        ", $cursor:String"
+    } else {
+        ""
+    };
+    let query = format!(
+        "query PullView($owner:String!, $repo:String!, $number:Int!{cursor}) {{ repository(owner:$owner,name:$repo) {{ pullRequest(number:$number) {{ id number headRefOid {selection} }} }} }}"
+    );
+    exchange(
+        "/graphql",
+        "POST",
+        json!({"query":query,"variables":vars}),
+        reply,
+    )
+}
+
+fn pull_data(mut fields: Value) -> Value {
+    fields["number"] = json!(7);
+    fields["headRefOid"] = json!("a".repeat(40));
+    json!({"data":{"repository":{"pullRequest":fields}}})
+}
+
+const PROJECT_ITEMS: &str = r#"projectItems(first:100,after:$cursor){nodes{project{title} status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId name}}} pageInfo{endCursor hasNextPage}}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_comments_warn_only_when_json_shows_comments_without_reviews() {
+    let comments = "comments(first:100,after:$cursor){nodes{id author{login} authorAssociation body createdAt includesCreatedEdit isMinimized minimizedReason reactionGroups{content users{totalCount}} url viewerDidAuthor} pageInfo{endCursor hasNextPage}}";
+    let reviews = "reviews(first:100,after:$cursor){nodes{id author{login} authorAssociation submittedAt body state commit{oid} reactionGroups{content users{totalCount}}} pageInfo{endCursor hasNextPage}}";
+    let empty = json!({"nodes":[],"pageInfo":{"hasNextPage":false}});
+    let warning = "reviews are not shown; use --json reviews\n";
+    let get = list_page("/repos/o/r/pulls/7", list_item(7), false);
+    let comments_only = pull_query(comments, pull_data(json!({"comments":empty})));
+    let both = pull_query(
+        &format!("{comments} {reviews}"),
+        pull_data(json!({"comments":empty,"reviews":empty})),
+    );
+    let latest = pull_query(
+        &format!(
+            "{comments} latestReviews(first:100){{nodes{{author{{login}} authorAssociation submittedAt body state}} pageInfo{{hasNextPage}}}}"
+        ),
+        pull_data(json!({"comments":empty,"latestReviews":empty})),
+    );
+    let projects = pull_query(PROJECT_ITEMS, pull_data(json!({"projectItems":empty})));
+    for (fields, steps, expected, note) in [
+        (
+            "comments",
+            vec![get.clone(), comments_only.clone()],
+            json!({"comments":[]}),
+            warning,
+        ),
+        (
+            "comments,projectItems",
+            vec![get.clone(), comments_only, projects],
+            json!({"comments":[],"projectItems":[]}),
+            warning,
+        ),
+        (
+            "comments,reviews",
+            vec![get.clone(), both],
+            json!({"comments":[],"reviews":[]}),
+            "",
+        ),
+        (
+            "comments,latestReviews",
+            vec![get.clone(), latest],
+            json!({"comments":[],"latestReviews":[]}),
+            "",
+        ),
+    ] {
+        assert_read(
+            &[
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                fields,
+            ],
+            steps,
+            expected,
+            note,
+        )
+        .await;
+    }
+    assert_read(
+        &["pr", "view", "7", "-R", "o/r", "--json", "state"],
+        vec![get],
+        json!({"state":"OPEN"}),
+        "",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_project_list_names_only_a_known_scope_or_schema_fallback() {
+    let mut forbidden = pull_data(json!({"projectItems":null}));
+    forbidden["errors"] =
+        json!([{"type":"FORBIDDEN","path":["repository","pullRequest","projectItems"]}]);
+    let denied = "this login may not read projects; projectItems is empty for that reason\n";
+    for (reply, note) in [
+        (
+            pull_data(json!({"projectItems":{"nodes":[],"pageInfo":{"hasNextPage":false}}})),
+            "",
+        ),
+        (forbidden, denied),
+        (
+            json!({"errors":[{"type":"INSUFFICIENT_SCOPES","message":"field requires one of the following scopes: ['read:project']"}]}),
+            denied,
+        ),
+        (
+            json!({"errors":[{"extensions":{"code":"undefinedField","fieldName":"projectItems","typeName":"PullRequest"}}]}),
+            "this server does not support projectItems\n",
+        ),
+    ] {
+        let steps = vec![
+            list_page("/repos/o/r/pulls/7", list_item(7), false),
+            pull_query(PROJECT_ITEMS, reply),
+        ];
+        assert_read(
+            &["pr", "view", "7", "-R", "o/r", "--json", "projectItems"],
+            steps,
+            json!({"projectItems":[]}),
+            note,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_requests_count_only_skipped_entries_in_the_response_used() {
+    let mut pull = list_item(7);
+    pull["requested_reviewers"] = json!([{"type":"Bot"}]);
+    pull["requested_teams"] = json!([]);
+    let args = ["pr", "view", "7", "-R", "o/r", "--json", "reviewRequests"];
+    assert_read(
+        &args,
+        vec![list_page("/repos/o/r/pulls/7", pull.clone(), false)],
+        json!({"reviewRequests":[]}),
+        "1 requested reviewer left out: not a user or a team this login can see\n",
+    )
+    .await;
+    pull["requested_teams"] = json!([{"slug":"build"}]);
+    let selection = "reviewRequests(first:100){nodes{requestedReviewer{__typename ... on User{login} ... on Team{organization{login} name slug}}}}";
+    let reply = pull_data(json!({"reviewRequests":{"nodes":[
+        {"requestedReviewer":{"__typename":"Bot"}},
+        {"requestedReviewer":{"__typename":"User","login":"reed"}},
+        {"requestedReviewer":null},
+        {"requestedReviewer":{"__typename":"Team","organization":{"login":"o"},"slug":"build","name":"Build"}}
+    ]}}));
+    let steps = vec![
+        list_page("/repos/o/r/pulls/7", pull, false),
+        pull_query(selection, reply),
+    ];
+    assert_read(
+        &args, steps,
+        json!({"reviewRequests":[{"__typename":"User","login":"reed"},{"__typename":"Team","name":"Build","slug":"o/build"}]}),
+        "2 requested reviewers left out: not a user or a team this login can see\n",
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_null_author_is_ghost_and_a_bot_keeps_its_login() {
+    for (author, expected) in [
+        (Value::Null, json!({"login":"ghost","is_bot":false})),
+        (
+            json!({"login":"builder"}),
+            json!({"login":"app/builder","is_bot":true}),
+        ),
+    ] {
+        let steps = vec![
+            list_page("/repos/o/r/pulls/7", list_item(7), false),
+            pull_query(
+                "author{login ... on User{id name}}",
+                pull_data(json!({"author":author})),
+            ),
+        ];
+        assert_read(
+            &["pr", "view", "7", "-R", "o/r", "--json", "author"],
+            steps,
+            json!({"author":expected}),
+            "",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_binary_files_announce_base64_and_leave_the_printed_bytes_alone() {
+    for (encoded, text, note) in [
+        ("/wD+", "/wD+", "this file is binary; printed as base64\n"),
+        ("eA==", "x", ""),
+    ] {
+        let file = json!({"path":"sample","sha":"abc","type":"file","encoding":"base64","content":encoded});
+        let step = list_page("/repos/o/r/contents/sample", file, false);
+        assert_read(
+            &["repo", "read-file", "sample", "-R", "o/r"],
+            vec![step],
+            json!(text),
+            note,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_only_file_metadata_does_not_claim_to_have_printed_base64() {
+    let file = json!({"path":"sample","sha":"abc","type":"file","size":3,"encoding":"base64","content":"/wD+"});
+    assert_read(
+        &["repo", "read-file", "sample", "-R", "o/r", "--json", "size"],
+        vec![list_page("/repos/o/r/contents/sample", file, false)],
+        json!({"size":3}),
+        "",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_check_prints_cancelled_and_still_exits_zero() {
+    let sha = "a".repeat(40);
+    let steps = vec![
+        list_page("/repos/o/r/pulls/7", list_item(7), false),
+        list_page(
+            &format!("/repos/o/r/commits/{sha}/check-runs?filter=all&page=1&per_page=100"),
+            json!({"total_count":1,"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"cancelled"}]}),
+            false,
+        ),
+        list_page(
+            &format!("/repos/o/r/commits/{sha}/status?page=1&per_page=100"),
+            json!({"sha":sha,"total_count":0,"statuses":[]}),
+            false,
+        ),
+        list_page(
+            &format!("/repos/o/r/actions/runs?head_sha={sha}&page=1&per_page=100"),
+            json!({"total_count":0,"workflow_runs":[]}),
+            false,
+        ),
+    ];
+    let mut args = vec!["pr", "checks", "7", "-R", "o/r"];
+    assert_read(&args, steps.clone(), json!("build\tcancelled\t0\t\t\n"), "").await;
+    args.extend(["--json", "bucket"]);
+    assert_read(&args, steps, json!([{"bucket":"cancel"}]), "").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comment_views_keep_one_hundred_and_report_only_a_next_link() {
+    let comments = (1..=100).map(|id| json!({"user":{"login":"dev"},"body":format!("entry {id}"),"created_at":"2026-01-02T00:00:00Z"})).collect::<Vec<_>>();
+    let lines = (1..=100)
+        .map(|id| format!("dev\tentry {id}\n"))
+        .collect::<String>();
+    for (area, path) in [("issue", "issues"), ("pr", "pulls")] {
+        for next in [false, true] {
+            let mut item = list_item(7);
+            item["body"] = json!("Details");
+            item["comments"] = json!(if next { 101 } else { 100 });
+            let steps = vec![
+                list_page(&format!("/repos/o/r/{path}/7"), item, false),
+                list_page(
+                    "/repos/o/r/issues/7/comments?per_page=100",
+                    json!(comments),
+                    next,
+                ),
+            ];
+            let (exit, stderr, stdout) =
+                filtered(&[area, "view", "7", "-R", "o/r", "--comments"], steps, None).await;
+            let note = if next {
+                "showing the first 100 comments; there are more\n"
+            } else {
+                ""
+            };
+            let reviews = if area == "pr" {
+                "reviews are not shown; use --json reviews\n"
+            } else {
+                ""
+            };
+            assert_eq!((exit, stderr), (0, format!("{note}{reviews}")));
+            assert_eq!(
+                stdout,
+                format!("title:\tFix\nstate:\tOPEN\nauthor:\tdev\nurl:\t-\n--\nDetails\n{lines}")
+                    .as_bytes()
+            );
+        }
+    }
+}
+
+fn pull_labels() -> Vec<Value> {
+    (1..=26)
+        .map(|n| json!({"name":format!("tag-{n}")}))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_pull_reads_with_comments_keep_all_labels() {
+    let mut row = list_item(7);
+    row["labels"] = json!(pull_labels());
+    let steps = vec![
+        list_page("/repos/o/r/pulls/7", row, false),
+        list_page(
+            "/repos/o/r/issues/7/comments?per_page=100",
+            json!([]),
+            false,
+        ),
+    ];
+    let (exit, stderr, stdout) = invoke(
+        "gh.pull-request.read",
+        json!({"owner":"o","repo":"r","number":7,"comments":true}),
+        steps,
+    )
+    .await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    let result: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(result["labels"], json!(pull_labels()));
+    assert_eq!(result["comments"], json!([]));
+    assert_eq!(result["note"], "reviews are not shown; use --json reviews");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_filtered_pull_lists_keep_the_matching_label_beyond_twenty() {
+    let mut row = list_item(7);
+    row["labels"] = json!(pull_labels());
+    let page = list_page(
+        "/repos/o/r/pulls?state=open&page=1&per_page=20",
+        json!([row]),
+        false,
+    );
+    let (exit, stderr, stdout) = invoke(
+        "gh.pull-request.list",
+        json!({"owner":"o","repo":"r","label":["tag-26"]}),
+        vec![page],
+    )
+    .await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    let result: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(result["pullRequests"][0]["labels"], json!(pull_labels()));
+    assert!(result.get("note").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_and_pull_lists_limit_only_visible_members_after_filtering() {
+    let mut row = list_item(7);
+    let labels = pull_labels();
+    let users = (1..=51)
+        .map(|n| json!({"login":format!("dev-{n}")}))
+        .collect::<Vec<_>>();
+    row["labels"] = json!(labels);
+    row["assignees"] = json!(users);
+    row["body"] = json!("Details");
+    let note = "showing 20 of 26 labels\nshowing 50 of 51 assignees";
+    let bounded = json!({"labels":labels[..20],"assignees":users[..50]});
+    for (area, route, filter) in [
+        ("issue", "issues?state=open&page=1&per_page=100", vec![]),
+        (
+            "issue",
+            "issues?state=open&labels=tag-26&page=1&per_page=100",
+            vec!["--label", "tag-26"],
+        ),
+        ("pr", "pulls?state=open&page=1&per_page=30", vec![]),
+        (
+            "pr",
+            "pulls?state=open&page=1&per_page=100",
+            vec!["--label", "tag-26"],
+        ),
+    ] {
+        let page = list_page(&format!("/repos/o/r/{route}"), json!([row]), false);
+        let mut args = vec![area, "list", "-R", "o/r", "--json", "labels,assignees"];
+        args.extend(filter);
+        let (exit, stderr, stdout) = filtered(&args, vec![page], None).await;
+        assert_eq!((exit, stderr), (0, format!("{note}\n")));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!([bounded])
+        );
+    }
+    let search = list_page(
+        "/search/issues?q=bug%20repo%3Ao%2Fr%20is%3Apr%20is%3Aopen&page=1&per_page=20",
+        json!({"total_count":1,"incomplete_results":false,"items":[row]}),
+        false,
+    );
+    let (exit, stderr, stdout) = invoke(
+        "gh.pull-request.list",
+        json!({"owner":"o","repo":"r","search":"bug"}),
+        vec![search],
+    )
+    .await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    let search: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(
+        search["note"],
+        format!(
+            "{note}\nGitHub's search doesn't return branch names\nGitHub's search didn't say when these were merged"
+        )
+    );
+    assert_eq!(search["pullRequests"][0]["labels"], bounded["labels"]);
+    assert_eq!(search["pullRequests"][0]["assignees"], bounded["assignees"]);
+    let issue = list_page("/repos/o/r/issues/7", row.clone(), false);
+    let (exit, stderr, stdout) = filtered(
+        &[
+            "issue",
+            "view",
+            "7",
+            "-R",
+            "o/r",
+            "--json",
+            "labels,assignees",
+        ],
+        vec![issue.clone()],
+        None,
+    )
+    .await;
+    assert_eq!((exit, stderr), (0, format!("{note}\n")));
+    assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), bounded);
+    let (exit, stderr, stdout) = invoke(
+        "gh.issue.read",
+        json!({"owner":"o","repo":"r","number":7}),
+        vec![issue],
+    )
+    .await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    let direct: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(direct["note"], "showing 20 of 26 labels");
+    assert_eq!(direct["labels"].as_array().unwrap().len(), 20);
+    let pull = list_page("/repos/o/r/pulls/7", row, false);
+    let (exit, stderr, stdout) =
+        filtered(&["pr", "view", "7", "-R", "o/r"], vec![pull.clone()], None).await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    assert_eq!(
+        stdout,
+        b"title:\tFix\nstate:\tOPEN\nauthor:\tdev\nurl:\t-\n--\nDetails\n"
+    );
+    let (exit, stderr, stdout) = filtered(
+        &[
+            "pr",
+            "view",
+            "7",
+            "-R",
+            "o/r",
+            "--json",
+            "labels",
+            "-q",
+            ".labels | length",
+        ],
+        vec![pull],
+        None,
+    )
+    .await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    assert_eq!(stdout, b"26\n");
+}
+
+fn bounded_pull_steps(next: bool) -> Vec<Value> {
+    let mut detail = list_item(7);
+    detail["node_id"] = json!("P7");
+    let query = concat!(
+        "query PullView($owner:String!, $repo:String!, $number:Int!) { repository(owner:$owner,name:$repo) { pullRequest(number:$number) { id number headRefOid ",
+        "commits(first:100){nodes{commit{oid messageBody messageHeadline committedDate authoredDate authors(first:100){nodes{name email user{id login}}}}} pageInfo{hasNextPage}} ",
+        "latestReviews(first:100){nodes{author{login} authorAssociation submittedAt body state} pageInfo{hasNextPage}} } } }"
+    );
+    let commits = (1..=100)
+        .map(|id| json!({"commit":{"oid":format!("{id:040x}"),"authors":{"nodes":[]}}}))
+        .collect::<Vec<_>>();
+    let reviews = (1..=100)
+        .map(|id| json!({"body":format!("review {id}")}))
+        .collect::<Vec<_>>();
+    let pull = json!({"number":7,"id":"P7","headRefOid":"a".repeat(40),
+        "commits":{"nodes":commits,"pageInfo":{"hasNextPage":next}},
+        "latestReviews":{"nodes":reviews,"pageInfo":{"hasNextPage":next}}});
+    vec![
+        list_page("/repos/o/r/pulls/7", detail, false),
+        exchange(
+            "/graphql",
+            "POST",
+            json!({"query":query,"variables":{"owner":"o","repo":"r","number":7}}),
+            json!({"data":{"repository":{"pullRequest":pull}}}),
+        ),
+    ]
+}
+
+const BOUNDED_PULL: &[&str] = &[
+    "pr",
+    "view",
+    "7",
+    "-R",
+    "o/r",
+    "--json",
+    "commits,latestReviews",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_connections_report_successors_without_fetching_them() {
+    for next in [true, false] {
+        let (exit, stderr, stdout) = filtered(BOUNDED_PULL, bounded_pull_steps(next), None).await;
+        let note = if next {
+            "showing the first 100 commits; there are more\nshowing the first 100 latest reviews; there are more\n"
+        } else {
+            ""
+        };
+        assert_eq!((exit, stderr.as_str()), (0, note));
+        let result: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(result["commits"].as_array().unwrap().len(), 100);
+        assert_eq!(result["commits"][99]["oid"], format!("{:040x}", 100));
+        assert_eq!(result["latestReviews"].as_array().unwrap().len(), 100);
+        assert_eq!(result["latestReviews"][99]["body"], "review 100");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_valid_new_head_on_the_same_pull_request_invites_a_retry() {
+    let invalid = "endpoint returned an invalid resource\n";
+    for (id, head, exit, message) in [
+        (
+            "P7",
+            "b".repeat(40),
+            75,
+            "the pull request got a new commit while it was being read; run it again\n",
+        ),
+        ("P8", "b".repeat(40), 3, invalid),
+        ("P7", "bad".into(), 3, invalid),
+        ("P7", "a".repeat(40), 3, invalid),
+    ] {
+        let mut steps = bounded_pull_steps(false);
+        let pr = &mut steps[1]["response"]["body"]["json"]["data"]["repository"]["pullRequest"];
+        pr["id"] = json!(id);
+        pr["headRefOid"] = json!(head);
+        if head == "a".repeat(40) {
+            pr["commits"].as_object_mut().unwrap().remove("pageInfo");
+        }
+        let (status, stderr, stdout) = filtered(BOUNDED_PULL, steps, None).await;
+        assert_eq!((status, stderr.as_str()), (exit, message));
+        assert!(stdout.is_empty());
     }
 }

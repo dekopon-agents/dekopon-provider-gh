@@ -142,7 +142,8 @@ fields and the authority of mixed selections.
 
 Classic PAT and GitHub App setup, plus the credential error messages, are
 covered in the [provider authentication guide](../../README.md#credentials-and-authentication-status).
-`gh auth status --json limit,remaining,reset` uses the separate read-only `gh.auth.status` capability. This reviewer
+Use `gh auth status --json limit,remaining,reset` for core quota or `gh auth status --json limits`
+for all supplied core, search, code search and GraphQL quotas. Each uses the separate read-only `gh.auth.status` capability. This reviewer
 does not grant it: to enable it, an owner must add it to the catalog and policy and give it its own
 Low-risk, read-only constraint set with the same credential and one GET request. A successful
 quota check does not establish access to a particular repository.
@@ -216,7 +217,9 @@ dekopon-gatewayd --config gatewayd.yaml
 `capability.count: 0` is intentional. The startup probe asks what the gateway’s own direct identity
 may do; both Cedar statements require an attested sender and agent. The gateway reaches the eight
 capabilities only while vouching for an allowed Slack subject. `gh repo list OWNER` is a separate
-`gh.repo.list` read grant; this example does not grant it.
+`gh.repo.list` read grant outside this example. It lists public repositories only.
+Check stderr before quoting a list count. A filtered list can have more pages without
+knowing whether any more rows match.
 
 ## 6. Summarize and lint a pull request
 
@@ -228,6 +231,9 @@ A session typically proposes commands like these through the sandboxed `gh` buil
 $ gh pr view 7 -R owner/repo --json number,title,state,headRefOid,baseRefName,url
 {"baseRefName":"main","headRefOid":"4f2a91c8e3b7d05a6c1f8e2b9d4a70c3e5f81b26","number":7,"state":"OPEN",
  "title":"Cache the provider registry between invocations","url":"https://github.com/owner/repo/pull/7"}
+
+$ gh pr view 7 -R owner/repo --json title --jq .title
+Cache the provider registry between invocations
 
 $ gh pr diff 7 -R owner/repo
 diff --git a/... b/...
@@ -262,7 +268,8 @@ The comment capability pre-reads the pull request and pins the head it observed 
 The agent supplies the metadata head SHA using `--match-head-commit`, so a moved head refuses
 before the POST. A push between the provider pre-read and submission is not prevented. The agent’s orders
 say not to retry: the new revision needs a new review. Drafts may receive comments, but closed or
-merged pull requests are refused.
+merged pull requests are refused. On exit 5 the review may already be posted, even if the
+reply was unreadable or named another commit. Check the pull request before posting again.
 
 The final Slack answer reports what was posted and its review ID, after which the Agent session
 returns to `active` (or the fallback reaction is removed). On an internal failure it instead
@@ -327,9 +334,13 @@ A byte or request refusal fails the whole read without partial output.
 
 ## Batch 1 grant choices
 
-Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two GETs, so text
-`pr view --comments` can fetch its single comments page; the agent's normal metadata selection
-still makes one request. Diff name-only, patch and exclusions
+Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two requests.
+Text `pr view` shows the title, state, author and URL before the body in one GET.
+In text mode, `pr view --comments` uses the second GET for the first 100 issue comments. Stderr reports
+when there are more and points to `--json reviews`, which uses a GraphQL POST after the metadata GET.
+Only one page of reviews fits this grant. With `pr view --comments --json`, include `comments`
+in the field list or the command exits 2 before HTTP. The agent's normal metadata selection still makes one request.
+Diff name-only, patch and exclusions
 share the diff's grant of three requests: the diff, the base commit and one POST that looks up the guides.
 The COMMENT grant still allows one pre-read and one POST, with a 16384-byte request ceiling.
 Optional line-comment arrays fit that grant and require a positive line and validated content path;
@@ -348,7 +359,8 @@ external-write, Medium risk, Issues: Write, allowedMethods `[POST]`, allowedHost
 and up to eleven requests (ten lookup pages plus one mutation). PR numbers additionally need
 Pull requests: Read for GraphQL lookup. They use fixed documents and never accept a query or API path.
 They edit/delete issue comments and have no PR-head dependency. The compound edit-or-create id
-has its own grant because its fallback creates a comment. None of the three gives a read capability POST.
+has its own grant because its fallback creates a comment. Its receipt says `"action":"edited"`
+or `"action":"created"`. None of the three gives a read capability POST.
 
 ## Actions read grants
 
@@ -363,17 +375,25 @@ against the entire selected attempt's job count. Ordinary run reads fetch no log
 and separate from broker state and provider paths. It retains API-only credential destinations; storage redirects
 are native and unauthenticated. Allow 30 seconds for the shared request budget.
 Search with `gh run view 7 -R octo/hello --log-failed | grep FAILED`, or use `--log` for all jobs.
+If no job failed, stderr gives the selected attempt's conclusion.
 Each plain log line starts with the job name and a tab. The command reads backwards in
 64 KiB windows and prints each job in file order. Check stderr for `--job` commands for
 unread jobs (exit 3) and `--log-cursor` commands for earlier lines (exit 0 if otherwise
 successful). While other jobs still run, finished jobs are printed first, then stderr names
-the running ones (exit 8). Retry by job ID if hints were omitted. Signed storage is covered by scripted signed-download component tests and has no cassette.
+the running ones (exit 8). Retry by job ID if hints were omitted.
+If the log changed, start over without `--log-cursor`. If the download link expired or lost
+authorization, repeat the command to get a new link. Both cases exit 75.
+Signed storage is covered by scripted signed-download component tests and has no cassette.
 
 Caller-chosen run-list limits, including the default 20, stop collection once that many
-eligible runs are available and appear as coverage notes with exit 0. The 21-GET grant is
+eligible runs are available. Check stderr for a limit notice and the number of disabled
+workflows whose runs were omitted. Use `--all` to include them. A cut list retains its
+coverage note and exits 0 when otherwise complete. The 21-GET grant is
 a worst-case ceiling; a one-page workflow catalog and sufficient first-page runs use three
 GETs. Count mismatches, unread annotation successors, and a page bound reached before the
-requested count remain incomplete (exit 3). Unknown start times, and an end before its start,
+requested count remain incomplete (exit 3). If Checks access is refused during
+`run view`, the run and jobs still print. Check `annotationCoverage` and the reason on
+stderr before drawing conclusions from missing annotations. Unknown start times, and an end before its start,
 retain the read with null durations and explicit partial duration coverage.
 
 Received run pages are checked in full for identity/count consistency before returning at a

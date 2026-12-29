@@ -178,7 +178,7 @@ pub(crate) fn list(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input = serde_json::from_value::<RepoListInput>(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
     if input.cli.is_none() && input.cli_limit.is_some() {
@@ -199,16 +199,11 @@ pub(crate) fn list(
     for value in input.language.iter().chain(input.topic.iter().flatten()) {
         crate::qualifiers::free_text(value)?;
     }
+    crate::qualifiers::public_only(input.private == Some(true), input.visibility.as_deref())?;
     let visibility = input
         .visibility
         .as_deref()
-        .or(if input.private == Some(true) {
-            Some("private")
-        } else if input.public == Some(true) {
-            Some("public")
-        } else {
-            None
-        });
+        .or_else(|| (input.public == Some(true)).then_some("public"));
     let path = format!("/users/{}/repos?type=owner", percent_encode(&input.owner));
     let projection = crate::Projection::drops_rows_when(
         input.source == Some(true)
@@ -219,12 +214,45 @@ pub(crate) fn list(
             || input.language.is_some()
             || input.topic.is_some(),
     );
-    let rows = crate::collect_pages(
+    let pages = crate::collect_pages(
         send,
         base,
         &path,
         input.cli_limit.unwrap_or(30),
         projection,
+        |raw| {
+            let archived = raw["archived"] == true;
+            (input.source != Some(true) || raw["fork"] == false)
+                && (input.fork != Some(true) || raw["fork"] == true)
+                && (input.archived != Some(true) || archived)
+                && (input.no_archived != Some(true) || !archived)
+                && visibility.is_none_or(|visibility| {
+                    raw["visibility"]
+                        .as_str()
+                        .unwrap_or(if raw["private"] == true {
+                            "private"
+                        } else {
+                            "public"
+                        })
+                        == visibility
+                })
+                && input.language.as_deref().is_none_or(|language| {
+                    raw["language"]
+                        .as_str()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(language))
+                })
+                && input.topic.as_ref().is_none_or(|topics| {
+                    topics.iter().all(|topic| {
+                        raw["topics"].as_array().is_some_and(|values| {
+                            values.iter().any(|value| {
+                                value
+                                    .as_str()
+                                    .is_some_and(|value| value.eq_ignore_ascii_case(topic))
+                            })
+                        })
+                    })
+                })
+        },
         |raw| {
             let repo =
                 serde_json::from_value::<RawRepo>(raw.clone()).map_err(|_| invalid_response())?;
@@ -241,37 +269,7 @@ pub(crate) fn list(
             {
                 return Err(invalid_response());
             }
-            if (input.source == Some(true) && repo.fork)
-                || (input.fork == Some(true) && !repo.fork)
-                || (input.archived == Some(true) && !repo.archived)
-                || (input.no_archived == Some(true) && repo.archived)
-                || visibility.is_some_and(|visibility| {
-                    repo.visibility.as_deref().unwrap_or(if repo.private {
-                        "private"
-                    } else {
-                        "public"
-                    }) != visibility
-                })
-                || input.language.as_deref().is_some_and(|language| {
-                    !raw["language"]
-                        .as_str()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(language))
-                })
-                || input.topic.as_ref().is_some_and(|topics| {
-                    topics.iter().any(|topic| {
-                        !raw["topics"].as_array().is_some_and(|values| {
-                            values.iter().any(|value| {
-                                value
-                                    .as_str()
-                                    .is_some_and(|value| value.eq_ignore_ascii_case(topic))
-                            })
-                        })
-                    })
-                })
-            {
-                return Ok(None);
-            }
-            Ok(Some(json!({
+            Ok(json!({
                 "name": repo.name, "owner": raw["owner"]["login"],
                 "nameWithOwner": raw["full_name"], "url": raw["html_url"],
                 "createdAt": raw["created_at"], "isPrivate": repo.private,
@@ -280,10 +278,20 @@ pub(crate) fn list(
                 "description": marked_optional(repo.description.as_deref(), MAX_DESCRIPTION_OUT_BYTES),
                 "pushedAt": repo.pushed_at, "updatedAt": timestamp(&repo.updated_at)?,
                 "visibility": repo.visibility,
-            })))
+            }))
         },
     )?;
-    Ok(json!({"repositories": rows}))
+    let count = pages.rows.len();
+    let mut report = crate::Report::from(json!({"repositories": pages.rows}));
+    report.add("public repositories only");
+    pages.more.describe(
+        count,
+        1,
+        &format!("no matches for {}", input.owner),
+        &format!("gh search repos --owner {}", input.owner),
+        &mut report,
+    );
+    Ok(report)
 }
 
 pub(crate) fn branch(
@@ -366,10 +374,7 @@ pub(crate) fn execute_branch_list(
         let path = branch_list_path(&input.owner, &input.repo, Some(next), input.per_page);
         hint = format!("there are more branches; next page: gh api '{path}'\n");
     }
-    if !hint.is_empty() {
-        #[cfg(target_arch = "wasm32")]
-        dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(&hint);
-    }
+    crate::report::stderr(&hint);
     Ok(())
 }
 
@@ -396,7 +401,7 @@ pub(crate) fn commit(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input = serde_json::from_value::<CommitInput>(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
@@ -416,7 +421,15 @@ pub(crate) fn commit(
     if !body["sha"].as_str().is_some_and(is_sha) {
         return Err(invalid_response());
     }
-    Ok(body)
+    let mut report = crate::Report::from(body);
+    if has_next_link(&response) {
+        let count = report.value["files"]
+            .as_array()
+            .ok_or_else(invalid_response)?
+            .len();
+        report.add(&format!("showing the first {count} files; there are more"));
+    }
+    Ok(report)
 }
 
 pub(crate) fn self_user(

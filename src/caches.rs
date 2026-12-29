@@ -135,7 +135,7 @@ pub(crate) fn run(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     validate(id, input.clone())?;
     if id == crate::ids::CACHE_LIST {
         let i: ListInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
@@ -159,10 +159,15 @@ pub(crate) fn run(
             i.sort.wire(),
             i.order.wire()
         );
-        let (rows, coverage) =
-            actions::pages_with(&mut reads, &p, "actions_caches", 10, i.limit, true, |v| {
-                Ok(Some(row(v)?))
-            })?;
+        let (rows, coverage) = actions::pages_with(
+            &mut reads,
+            &p,
+            "actions_caches",
+            10,
+            actions::Collection::List(i.limit, crate::Projection::KeepsEveryRow),
+            |_, _| Ok(true),
+            row,
+        )?;
         let rows = if let Some(fields) = i.output.filter(|s| !s.is_empty()) {
             rows.iter()
                 .map(|r| crate::output::select(r, &fields, false))
@@ -170,7 +175,8 @@ pub(crate) fn run(
         } else {
             rows
         };
-        return Ok(json!({"caches":rows,"coverage":coverage.json(),"requestsUsed":reads.used}));
+        let value = json!({"caches":rows,"coverage":coverage.json(),"requestsUsed":reads.used});
+        return Ok(coverage.report(value, &i.owner, &i.repo));
     }
     let i: DeleteInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     let mut reads = Reads {
@@ -183,8 +189,13 @@ pub(crate) fn run(
     let root = actions::root(&i.owner, &i.repo);
     writes::repository(&mut reads, &root)?;
     let p = path(&root, i.key.as_deref(), i.reference.as_deref());
-    let (rows, coverage) =
-        actions::pages_with(&mut reads, &p, "actions_caches", 10, 1000, false, |v| {
+    let (rows, coverage) = actions::pages_with(
+        &mut reads,
+        &p,
+        "actions_caches",
+        10,
+        actions::Collection::Complete(1000),
+        |v, _| {
             row(v)?;
             let selected = if let Some(id) = i.cache_id {
                 v["id"] == id.0
@@ -200,14 +211,18 @@ pub(crate) fn run(
             {
                 return Err(invalid_response());
             }
-            Ok(selected.then(|| v.clone()))
-        })?;
+            Ok(selected)
+        },
+        |v| Ok(v.clone()),
+    )?;
     if coverage.json()["incomplete"] == true {
-        return Err(Outcome::Incomplete.into());
+        return Err(Outcome::IncompleteCacheList.into());
     }
     if rows.is_empty() {
         if i.succeed_on_no_caches {
-            return Ok(json!({"deletedIds":[],"outcome":"no-caches","requestsUsed":reads.used}));
+            return Ok(crate::Report::from(
+                json!({"deletedIds":[],"outcome":"no-caches","requestsUsed":reads.used}),
+            ));
         }
         return Err(Outcome::NotFound.into());
     }
@@ -216,13 +231,22 @@ pub(crate) fn run(
         all_bound(rows.len())?;
         for cache in rows {
             let id = actions::positive(&cache, "id")?;
-            writes::write(
+            if let Err(error) = writes::write(
                 &mut reads,
                 "DELETE",
                 &format!("{root}/actions/caches/{id}"),
                 None,
                 204,
-            )?;
+            ) {
+                let field = if error.outcome_unknown() {
+                    "unknown"
+                } else {
+                    "failed"
+                };
+                let mut report = crate::Report::from(json!({"deletedIds":deleted, (field):id}));
+                report.failure = Some(error);
+                return Ok(report);
+            }
             deleted.push(id);
         }
     } else if let Some(id) = i.cache_id {
@@ -245,22 +269,23 @@ pub(crate) fn run(
         }
         let response = writes::send(&mut reads, "DELETE", &target, None)?;
         if response.status != 200 {
-            return Err(writes::status(&response, false)
-                .map(ProviderError::from)
-                .unwrap_or_else(|| crate::status_error(&response)));
+            return Err(writes::refused(&response, crate::Access::Write, false));
         }
-        let response: Value = crate::decode(&response.body)?;
-        let caches = response["actions_caches"]
-            .as_array()
-            .ok_or_else(invalid_response)?;
-        if caches.len() > 1000 {
-            return Err(invalid_response());
-        }
-        for cache in caches {
-            deleted.push(actions::positive(cache, "id")?);
-        }
+        deleted = crate::Access::Write.reply(|| {
+            let response: Value = crate::decode(&response.body)?;
+            let caches = response["actions_caches"]
+                .as_array()
+                .filter(|items| items.len() <= 1000)
+                .ok_or_else(invalid_response)?;
+            caches
+                .iter()
+                .map(|cache| actions::positive(cache, "id"))
+                .collect()
+        })?;
     }
-    Ok(json!({"deletedIds":deleted,"outcome":"deleted","requestsUsed":reads.used}))
+    Ok(crate::Report::from(
+        json!({"deletedIds":deleted,"outcome":"deleted","requestsUsed":reads.used}),
+    ))
 }
 pub(crate) fn execute(
     id: &str,
@@ -273,29 +298,34 @@ pub(crate) fn execute(
         .get("_cliOutput")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let result = run(id, input, base, send)?;
+    let report = run(id, input, base, send)?;
+    let result = &report.value;
+    let incomplete = result["coverage"]["incomplete"] == true;
     let text = if selection.as_deref() == Some("") {
-        result["caches"]
-            .as_array()
-            .ok_or_else(invalid_response)?
-            .iter()
-            .map(|r| {
-                format!(
-                    "{}\t{}\t{}\t{}\n",
-                    r["id"],
-                    r["key"].as_str().unwrap_or(""),
-                    r["ref"].as_str().unwrap_or(""),
-                    r["sizeInBytes"]
-                )
-            })
-            .collect()
+        Some(
+            result["caches"]
+                .as_array()
+                .ok_or_else(invalid_response)?
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}\t{}\t{}\t{}\n",
+                        r["id"],
+                        r["key"].as_str().unwrap_or(""),
+                        r["ref"].as_str().unwrap_or(""),
+                        r["sizeInBytes"]
+                    )
+                })
+                .collect::<String>(),
+        )
+    } else if selection.is_some() {
+        Some(serde_json::to_string(result).map_err(|_| invalid_response())? + "\n")
     } else {
-        serde_json::to_string(&result).map_err(|_| invalid_response())? + "\n"
+        None
     };
-    out.write_all(text.as_bytes())
-        .map_err(|_| invalid_response())?;
-    if result["coverage"]["incomplete"] == true {
-        return Err(Outcome::Incomplete.into());
+    report.write(id, out, text.as_deref())?;
+    if incomplete {
+        return Err(actions::ActionError::Incomplete.into());
     }
     Ok(())
 }
@@ -325,8 +355,8 @@ pub(crate) fn unused(
 }
 
 fn all_bound(count: usize) -> Result<(), Outcome> {
-    if count > 20 {
-        Err(Outcome::Incomplete)
+    if count > writes::MAX_CACHE_DELETES {
+        Err(Outcome::TooManyCaches(count))
     } else {
         Ok(())
     }
@@ -334,10 +364,8 @@ fn all_bound(count: usize) -> Result<(), Outcome> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn native_bulk_delete_rejects_oversized_discovery_with_the_incomplete_variant() {
-        assert!(matches!(
-            super::all_bound(21),
-            Err(super::Outcome::Incomplete)
-        ));
+    fn native_bulk_delete_reports_the_number_of_matching_caches_over_the_limit() {
+        assert_eq!(super::all_bound(20), Ok(()));
+        assert_eq!(super::all_bound(38), Err(super::Outcome::TooManyCaches(38)));
     }
 }

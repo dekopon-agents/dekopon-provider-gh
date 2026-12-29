@@ -47,65 +47,88 @@ struct Cursor {
     total: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Job(JobId),
+    Run(crate::actions::RunId),
+}
+
+impl Input {
+    fn target(&self) -> Target {
+        self.job.map_or(Target::Run(self.run_id), Target::Job)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     JobRunning,
     ExpiredLogs,
     PermissionDenied,
     NotFoundOrNotVisible,
-    RateLimited,
     DownloadAuthorizationFailure,
     DownloadExpiry,
     IncompleteRead,
     AssetRead(dekopon_provider_sdk::asset::AssetErrorCode),
     SourceChanged,
-    RedirectRefused,
-    StorageError,
+    RedirectRefused(Option<u16>),
+    StorageError(Option<u16>),
     InvalidResponse,
     InvalidRequest,
-    Unauthorized,
-    Unprocessable,
-    UnexpectedStatus,
     HttpFailed(HttpErrorCode),
     RequestLimit,
 }
 impl Outcome {
-    fn error(self) -> ProviderError {
-        let (code, label) = match self {
-            Self::InvalidResponse => return crate::invalid_response(),
-            Self::InvalidRequest => (
+    fn error(self, target: Target) -> ProviderError {
+        let subject = match target {
+            Target::Job(job) => format!("job {job}"),
+            Target::Run(run) => format!("run {run}"),
+        };
+        let failure =
+            |code, message: &str| ProviderError::new(code, format!("{subject}: {message}"));
+        let link = "the download link stopped working before the log was read; run it again";
+        let storage = |code, status| {
+            let error = failure(code, "GitHub's log storage did not give the file");
+            match status {
+                Some(status) => error.with_context(format!("HTTP {status}")),
+                None => error,
+            }
+        };
+        let incomplete = || {
+            failure(
+                "incomplete-read",
+                "the log ended before all of it was read; what was printed is not the whole log",
+            )
+        };
+        match self {
+            Self::InvalidResponse => crate::invalid_response(),
+            Self::InvalidRequest => ProviderError::new(
                 "invalid-request",
                 "could not construct log metadata request",
             ),
-            Self::Unauthorized => (
-                "unauthorized",
-                "credential rejected: expired, revoked or malformed",
-            ),
-            Self::Unprocessable => ("unprocessable", "endpoint refused the request as invalid"),
-            Self::UnexpectedStatus => return crate::unexpected_status(),
-            Self::HttpFailed(code) => {
-                return crate::no_answer(code, "ask for one job with --job ID");
+            Self::HttpFailed(code) => crate::no_answer(code, "ask for one job with --job ID"),
+            Self::JobRunning => {
+                ProviderError::new("job-running", "job still running; logs not final.")
             }
-            Self::JobRunning => ("job-running", "job still running; logs not final."),
-            Self::ExpiredLogs => ("expired-logs", "expired-logs"),
-            Self::PermissionDenied => ("permission-denied", "permission-denied"),
-            Self::NotFoundOrNotVisible => ("not-found-or-not-visible", "not-found-or-not-visible"),
-            Self::RateLimited => ("rate-limited", "rate-limited"),
-            Self::DownloadAuthorizationFailure => (
-                "download-authorization-failure",
-                "download authorization failure",
+            Self::ExpiredLogs => failure("expired-logs", "GitHub has deleted this log"),
+            Self::PermissionDenied => ProviderError::new("permission-denied", "permission-denied"),
+            Self::NotFoundOrNotVisible => ProviderError::new(
+                "not-found-or-not-visible",
+                "job logs not found or not visible to this login",
             ),
-            Self::DownloadExpiry => ("download-expiry", "download expiry"),
-            Self::AssetRead(code) => {
-                return ProviderError::new("incomplete-read", format!("incomplete-read ({code})"));
+            Self::DownloadAuthorizationFailure => failure("download-authorization-failure", link),
+            Self::DownloadExpiry => failure("download-expiry", link),
+            Self::AssetRead(code) => incomplete().with_context(code.to_string()),
+            Self::IncompleteRead => incomplete(),
+            Self::SourceChanged => failure(
+                "source-changed",
+                "the log changed while it was being read. Read it again from the start, without --log-cursor",
+            ),
+            Self::RedirectRefused(status) => storage("redirect-refused", status),
+            Self::StorageError(status) => storage("storage-error", status),
+            Self::RequestLimit => {
+                ProviderError::new("request-ceiling", "log request reservation exhausted")
             }
-            Self::IncompleteRead => ("incomplete-read", "incomplete-read"),
-            Self::SourceChanged => ("source-changed", "source-changed"),
-            Self::RedirectRefused => ("redirect-refused", "redirect-refused"),
-            Self::StorageError => ("storage-error", "storage-error"),
-            Self::RequestLimit => ("request-ceiling", "log request reservation exhausted"),
-        };
-        ProviderError::new(code, label)
+        }
     }
 }
 
@@ -182,37 +205,56 @@ fn decode_cursor(raw: &str, input: &Input) -> Result<Cursor, ProviderError> {
 fn download_error(error: sd::DownloadError) -> Outcome {
     match error.code {
         sd::ErrorCode::Denied => Outcome::PermissionDenied,
-        sd::ErrorCode::RedirectRefused => Outcome::RedirectRefused,
+        sd::ErrorCode::RedirectRefused => Outcome::RedirectRefused(None),
         sd::ErrorCode::RequestLimit => Outcome::RequestLimit,
         sd::ErrorCode::Timeout => Outcome::HttpFailed(HttpErrorCode::Timeout),
         sd::ErrorCode::ResponseTooLarge | sd::ErrorCode::Incomplete => Outcome::IncompleteRead,
-        sd::ErrorCode::Storage | sd::ErrorCode::Internal => Outcome::StorageError,
+        sd::ErrorCode::Storage | sd::ErrorCode::Internal => Outcome::StorageError(None),
     }
 }
-fn api_response(response: &sd::ApiResponse) -> Outcome {
-    let limited = response.headers.iter().any(|header| {
-        (header.name.eq_ignore_ascii_case("x-ratelimit-remaining") && header.value == b"0")
-            || (header.name.eq_ignore_ascii_case("retry-after")
-                && header.value.iter().any(|byte| !byte.is_ascii_whitespace()))
-    });
-    match response.status {
-        401 => Outcome::Unauthorized,
-        410 => Outcome::ExpiredLogs,
-        403 if limited => Outcome::RateLimited,
-        403 => Outcome::PermissionDenied,
-        404 => Outcome::NotFoundOrNotVisible,
-        429 => Outcome::RateLimited,
-        301 | 302 | 303 | 307 | 308 => Outcome::RedirectRefused,
-        _ => Outcome::UnexpectedStatus,
+fn api_response(api: sd::ApiResponse, job: JobId) -> ProviderError {
+    let target = Target::Job(job);
+    match api.status {
+        410 => return Outcome::ExpiredLogs.error(target),
+        300..=399 => return Outcome::RedirectRefused(Some(api.status)).error(target),
+        _ => {}
     }
+    refused(
+        &Response {
+            status: api.status,
+            headers: api
+                .headers
+                .into_iter()
+                .map(|header| crate::Header {
+                    name: header.name,
+                    value: header.value,
+                })
+                .collect(),
+            body: api.body,
+        },
+        target,
+    )
+}
+
+fn refused(response: &Response, target: Target) -> ProviderError {
+    let specific = match response.status {
+        403 => Some(ProviderError::new(
+            "permission-denied",
+            crate::forbidden(response),
+        )),
+        404 => Some(Outcome::NotFoundOrNotVisible.error(target)),
+        300..=399 => Some(ProviderError::redirected("redirect-refused")),
+        _ => None,
+    };
+    crate::status_error(response, crate::Access::Read, specific)
 }
 fn storage_status(status: u16) -> Outcome {
     match status {
         403 => Outcome::DownloadAuthorizationFailure,
         410 => Outcome::DownloadExpiry,
-        301 | 302 | 303 | 307 | 308 => Outcome::RedirectRefused,
+        301 | 302 | 303 | 307 | 308 => Outcome::RedirectRefused(Some(status)),
         200 | 416 => Outcome::IncompleteRead,
-        _ => Outcome::StorageError,
+        _ => Outcome::StorageError(Some(status)),
     }
 }
 
@@ -281,7 +323,27 @@ impl Job {
         })
     }
 
-    fn fetch(&mut self, input: &Input, base: &Base, window: sd::Window) -> Result<(), Outcome> {
+    fn window_end(&mut self, total: u64) -> Result<u64, Outcome> {
+        match self.next {
+            Next::Earlier(prefix) if prefix.total != total => {
+                self.align();
+                self.next = Next::Tail;
+                Err(Outcome::SourceChanged)
+            }
+            Next::Earlier(prefix) => Ok(prefix.before),
+            Next::Tail => Ok(total),
+            Next::Running | Next::Done => Err(Outcome::IncompleteRead),
+        }
+    }
+
+    fn fetch(
+        &mut self,
+        input: &Input,
+        base: &Base,
+        window: sd::Window,
+    ) -> Result<(), ProviderError> {
+        let target = Target::Job(self.id);
+        let failure = |outcome: Outcome| outcome.error(target);
         let api_uri = crate::url(
             base,
             &format!(
@@ -289,45 +351,37 @@ impl Job {
                 input.owner, input.repo, self.id
             ),
         )
-        .map_err(|_| Outcome::InvalidRequest)?;
-        let response = sd::download(&sd::Request { api_uri, window }).map_err(download_error)?;
+        .map_err(|_| failure(Outcome::InvalidRequest))?;
+        let response = sd::download(&sd::Request { api_uri, window })
+            .map_err(|error| failure(download_error(error)))?;
         let (coverage, body) = match response {
-            sd::Response::Api(api) => return Err(api_response(&api)),
+            sd::Response::Api(api) => return Err(api_response(api, self.id)),
             sd::Response::Storage {
                 status,
                 coverage,
                 body,
             } => {
                 if status != 206 {
-                    return Err(storage_status(status));
+                    return Err(failure(storage_status(status)));
                 }
                 (
-                    coverage.ok_or(Outcome::IncompleteRead)?,
-                    body.ok_or(Outcome::IncompleteRead)?,
+                    coverage.ok_or_else(|| failure(Outcome::IncompleteRead))?,
+                    body.ok_or_else(|| failure(Outcome::IncompleteRead))?,
                 )
             }
         };
-        let end = match self.next {
-            Next::Earlier(prefix) => {
-                if prefix.total != coverage.total {
-                    return Err(Outcome::SourceChanged);
-                }
-                prefix.before
-            }
-            Next::Tail => coverage.total,
-            Next::Running | Next::Done => return Err(Outcome::IncompleteRead),
-        };
+        let end = self.window_end(coverage.total).map_err(failure)?;
         if end == 0
             || coverage.end_exclusive != end
             || coverage.start != end.saturating_sub(u64::from(WINDOW))
         {
-            return Err(Outcome::IncompleteRead);
+            return Err(failure(Outcome::IncompleteRead));
         }
         let mut bytes = body
             .read_all()
-            .map_err(|error| Outcome::AssetRead(error.code))?;
+            .map_err(|error| failure(Outcome::AssetRead(error.code)))?;
         if bytes.len() as u64 != end - coverage.start {
-            return Err(Outcome::IncompleteRead);
+            return Err(failure(Outcome::IncompleteRead));
         }
         bytes.append(&mut self.bytes);
         self.bytes = bytes;
@@ -405,7 +459,7 @@ fn collect(
     input: &Input,
     base: &Base,
     mut budget: Budget,
-) -> Result<(), Outcome> {
+) -> Result<(), ProviderError> {
     loop {
         let mut more = false;
         for job in &mut *jobs {
@@ -414,7 +468,7 @@ fn collect(
             };
             if let Err(error) = budget.reserve(&window) {
                 return if job.bytes.is_empty() {
-                    Err(error)
+                    Err(error.error(Target::Job(job.id)))
                 } else {
                     Ok(())
                 };
@@ -500,21 +554,21 @@ fn hints(
     Ok(text)
 }
 
-fn metadata_outcome(error: crate::actions::LogMetadataError) -> Outcome {
+pub(crate) fn metadata_error(
+    error: crate::actions::LogMetadataError,
+    input: &Input,
+) -> ProviderError {
     use crate::actions::LogMetadataError;
     match error {
+        LogMetadataError::Refused(response) => return refused(&response, input.target()),
         LogMetadataError::SourceChanged => Outcome::SourceChanged,
         LogMetadataError::NotFound => Outcome::NotFoundOrNotVisible,
-        LogMetadataError::PermissionDenied => Outcome::PermissionDenied,
-        LogMetadataError::RateLimited => Outcome::RateLimited,
         LogMetadataError::RequestLimit => Outcome::RequestLimit,
         LogMetadataError::Transport(code) => Outcome::HttpFailed(code),
         LogMetadataError::InvalidRequest => Outcome::InvalidRequest,
         LogMetadataError::InvalidResponse => Outcome::InvalidResponse,
-        LogMetadataError::Unauthorized => Outcome::Unauthorized,
-        LogMetadataError::Unprocessable => Outcome::Unprocessable,
-        LogMetadataError::UnexpectedStatus => Outcome::UnexpectedStatus,
     }
+    .error(input.target())
 }
 
 pub(crate) fn execute(
@@ -539,7 +593,7 @@ pub(crate) fn execute(
         base,
         send,
     )
-    .map_err(|error| metadata_outcome(error).error())?;
+    .map_err(|error| metadata_error(error, &input))?;
     let attempt = metadata["attempt"]
         .as_u64()
         .ok_or_else(crate::invalid_response)? as u32;
@@ -568,10 +622,10 @@ pub(crate) fn execute(
     jobs.sort_by_key(Job::running);
     let mut result = collect(&mut jobs, &input, base, budget);
     if result.is_ok() && jobs.iter().any(Job::running) {
-        result = Err(Outcome::JobRunning);
+        result = Err(Outcome::JobRunning.error(input.target()));
     }
     if result.is_ok() && metadata["coverage"]["incomplete"] == true {
-        result = Err(Outcome::IncompleteRead);
+        result = Err(Outcome::IncompleteRead.error(input.target()));
     }
     for job in &mut jobs {
         job.align();
@@ -579,12 +633,25 @@ pub(crate) fn execute(
     let printed = print_jobs(&jobs, out).map_err(|error| {
         ProviderError::new("incomplete-read", format!("cannot write job logs: {error}"))
     });
-    let error = printed.err().or(result.err().map(Outcome::error));
+    let error = printed.err().or(result.err());
     let limit = STDERR_LIMIT.saturating_sub(error.as_ref().map_or(0, |e| e.message().len() + 1));
     let hints = hints(&input, attempt, sha, &jobs, limit)?;
-    if !hints.is_empty() {
-        #[cfg(target_arch = "wasm32")]
-        dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(&hints);
+    crate::report::stderr(&hints);
+    if error.is_none() && input.mode == Mode::Failed && jobs.is_empty() {
+        let note = if let Some(job) = input.job {
+            let conclusion = metadata["jobs"][0]["conclusion"]
+                .as_str()
+                .ok_or_else(crate::invalid_response)?;
+            format!("job {job} did not fail (conclusion: {conclusion})")
+        } else if let Some(conclusion) = metadata["conclusion"].as_str() {
+            format!(
+                "no failed jobs in run {} (conclusion: {conclusion})",
+                input.run_id
+            )
+        } else {
+            format!("no failed jobs yet in run {}", input.run_id)
+        };
+        crate::report::stderr(&format!("{note}\n"));
     }
     error.map_or(Ok(()), Err)
 }
@@ -650,7 +717,7 @@ mod tests {
                 headers,
                 body: b"untrusted response text".to_vec(),
             };
-            assert_eq!(api_response(&response), Outcome::RateLimited);
+            assert_eq!(api_response(response, JobId(11)).code(), "rate-limited");
         }
         let response = sd::ApiResponse {
             status: 403,
@@ -660,7 +727,10 @@ mod tests {
             }],
             body: vec![],
         };
-        assert_eq!(api_response(&response), Outcome::PermissionDenied);
+        assert_eq!(
+            api_response(response, JobId(11)).code(),
+            "permission-denied"
+        );
     }
 
     #[test]
@@ -669,8 +739,6 @@ mod tests {
         for (error, outcome) in [
             (Error::SourceChanged, Outcome::SourceChanged),
             (Error::NotFound, Outcome::NotFoundOrNotVisible),
-            (Error::PermissionDenied, Outcome::PermissionDenied),
-            (Error::RateLimited, Outcome::RateLimited),
             (Error::RequestLimit, Outcome::RequestLimit),
             (
                 Error::Transport(HttpErrorCode::Tls),
@@ -678,12 +746,34 @@ mod tests {
             ),
             (Error::InvalidRequest, Outcome::InvalidRequest),
             (Error::InvalidResponse, Outcome::InvalidResponse),
-            (Error::Unauthorized, Outcome::Unauthorized),
-            (Error::Unprocessable, Outcome::Unprocessable),
-            (Error::UnexpectedStatus, Outcome::UnexpectedStatus),
         ] {
-            assert_eq!(metadata_outcome(error), outcome);
+            let input = validate(input()).unwrap();
+            assert_eq!(
+                metadata_error(error, &input).code(),
+                outcome.error(input.target()).code()
+            );
         }
+    }
+
+    #[test]
+    fn native_log_size_changes_keep_the_tail_without_a_stale_cursor_hint() {
+        let tail = b"part\nready\n";
+        let mut previous = cursor(20);
+        previous.before = previous.total - tail.len() as u64;
+        let mut job = Job::new(
+            &json!({"databaseId":11,"name":"build","status":"completed"}),
+            Some(&previous),
+        )
+        .unwrap();
+        job.bytes = tail.to_vec();
+        assert_eq!(job.window_end(21), Err(Outcome::SourceChanged));
+        job.align();
+        assert_eq!(job.bytes, b"ready\n");
+        let input = validate(input()).unwrap();
+        assert_eq!(
+            hints(&input, 2, &"a".repeat(40), &[job], STDERR_LIMIT).unwrap(),
+            ""
+        );
     }
 
     #[test]
@@ -735,47 +825,58 @@ mod tests {
 
     #[test]
     fn native_api_and_storage_failures_keep_distinct_closed_variants_and_exit_codes() {
-        for (status, exhausted, expected) in [
-            (410, false, Outcome::ExpiredLogs),
-            (403, false, Outcome::PermissionDenied),
-            (403, true, Outcome::RateLimited),
-            (404, false, Outcome::NotFoundOrNotVisible),
-            (429, false, Outcome::RateLimited),
-            (401, false, Outcome::Unauthorized),
-            (500, false, Outcome::UnexpectedStatus),
-            (200, false, Outcome::UnexpectedStatus),
+        for (status, expected, exit) in [
+            (410, "expired-logs", 3),
+            (403, "permission-denied", 3),
+            (404, "not-found-or-not-visible", 3),
+            (429, "rate-limited", 75),
+            (401, "unauthorized", 3),
+            (500, "unexpected-status", 3),
+            (200, "unexpected-status", 3),
         ] {
-            let response = sd::ApiResponse {
-                status,
-                headers: if exhausted {
-                    vec![sd::Header {
-                        name: "x-ratelimit-remaining".into(),
-                        value: b"0".to_vec(),
-                    }]
-                } else {
-                    vec![]
+            let error = api_response(
+                sd::ApiResponse {
+                    status,
+                    headers: vec![],
+                    body: vec![],
                 },
-                body: vec![],
-            };
-            assert_eq!(api_response(&response), expected);
-            assert_eq!(Failure::code(&expected.error()).status().get(), 3);
+                JobId(11),
+            );
+            assert_eq!(error.code(), expected);
+            assert_eq!(Failure::code(&error).status().get(), exit);
         }
         assert_eq!(storage_status(403), Outcome::DownloadAuthorizationFailure);
         assert_eq!(storage_status(410), Outcome::DownloadExpiry);
         for status in [301, 302, 303, 307, 308] {
-            assert_eq!(storage_status(status), Outcome::RedirectRefused);
+            assert_eq!(
+                storage_status(status),
+                Outcome::RedirectRefused(Some(status))
+            );
         }
         assert_eq!(storage_status(200), Outcome::IncompleteRead);
+        for outcome in [Outcome::RedirectRefused(None), Outcome::StorageError(None)] {
+            let error = outcome.error(Target::Job(JobId(13)));
+            assert_eq!(
+                error.message(),
+                "job 13: GitHub's log storage did not give the file"
+            );
+            assert_eq!(Failure::code(&error).status().get(), 3);
+        }
         assert_eq!(
-            Failure::code(&Outcome::JobRunning.error()).status().get(),
+            Failure::code(&Outcome::JobRunning.error(Target::Job(JobId(11))))
+                .status()
+                .get(),
             8
         );
         for (code, expected) in [
             (sd::ErrorCode::Incomplete, Outcome::IncompleteRead),
             (sd::ErrorCode::ResponseTooLarge, Outcome::IncompleteRead),
-            (sd::ErrorCode::RedirectRefused, Outcome::RedirectRefused),
+            (
+                sd::ErrorCode::RedirectRefused,
+                Outcome::RedirectRefused(None),
+            ),
             (sd::ErrorCode::RequestLimit, Outcome::RequestLimit),
-            (sd::ErrorCode::Storage, Outcome::StorageError),
+            (sd::ErrorCode::Storage, Outcome::StorageError(None)),
             (
                 sd::ErrorCode::Timeout,
                 Outcome::HttpFailed(HttpErrorCode::Timeout),

@@ -116,6 +116,10 @@ fn the_real_component_root_is_complete_below_the_core_help_limit() {
         );
     }
     assert!(root.contains("no raw REST passthrough"));
+    assert!(root.contains("Use @tsv or @csv for rows."));
+    assert!(
+        root.contains("env, now, $ENV, input, inputs, IN, INDEX and tostream are unavailable.")
+    );
     for route in [
         "user",
         "users/LOGIN",
@@ -251,6 +255,7 @@ fn refused(
     {
         CommandRunOutcome::Failed { error } => {
             assert_eq!(error.code, "usage", "{argv:?}");
+            assert_eq!(provider::Code::USAGE.status().get(), 2);
             error.message
         }
         other => panic!("{argv:?} must refuse: {other:?}"),
@@ -264,6 +269,10 @@ fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
     let release =
         "gh release: not available here. For versions, read CHANGELOG.md with gh repo read-file.";
     for (command, line) in [
+        (
+            "pr comment 7 -R o/r",
+            "gh pr comment: not available here. Use gh issue comment N; it works on pull requests.",
+        ),
         ("release list", release),
         ("release list -R octo/hello", release),
         ("release ls --json tagName --limit 3", release),
@@ -413,8 +422,8 @@ fn non_help_usage_and_refusal_selection_remain_unchanged_in_the_real_component()
             "gh pr view --web: not available in this environment (needs a browser or local application)",
         ),
         (
-            vec!["pr", "view", "7", "-R", "octo/hello", "--jq", "--web"],
-            "gh pr view --jq: not available in this environment (by policy)",
+            vec!["pr", "view", "7", "-R", "octo/hello", "--jq", ".title"],
+            "cannot use `--jq` without specifying `--json`",
         ),
         (
             vec!["search", "prs", "term"],
@@ -509,9 +518,86 @@ fn flags_the_real_gh_has_and_this_grammar_does_not_declare_are_named_on_their_he
 }
 
 #[test]
+fn jq_help_covers_every_json_output_command_and_explains_bare_lists() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for command in [
+        "api",
+        "auth status",
+        "run list",
+        "run view",
+        "workflow list",
+        "cache list",
+        "pr list",
+        "pr view",
+        "pr checks",
+        "issue list",
+        "issue view",
+        "repo read-file",
+        "repo read-dir",
+        "repo view",
+        "repo list",
+        "search prs",
+        "search issues",
+        "search repos",
+        "search code",
+        "search commits",
+    ] {
+        let argv: Vec<_> = command.split_whitespace().chain(["--help"]).collect();
+        let help = page(&runtime, &registry, &argv);
+        assert!(
+            help.contains("-q, --jq <EXPR>")
+                && help.contains("Filter the JSON with a jq expression"),
+            "{help}"
+        );
+        assert!(!help.contains("Pipe the output to jq"));
+        if matches!(command, "pr list" | "issue list" | "repo list")
+            || command.starts_with("search ")
+        {
+            assert!(
+                help.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("A note on stderr tells when there is more"),
+                "{help}"
+            );
+        }
+        if matches!(command, "run list" | "workflow list" | "cache list") {
+            assert!(
+                help.contains(
+                    "--jq filters the list of selected rows without the coverage envelope."
+                ),
+                "{help}"
+            );
+        }
+    }
+}
+
+#[test]
 fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
+    for (group, command, limit) in [
+        ("issue", "comment", "4096 bytes"),
+        ("pr", "merge", "4096 bytes"),
+        ("pr", "review", "4096 bytes"),
+        ("repo", "write-file", "4096 bytes"),
+        ("pr", "list", "512 bytes"),
+        ("issue", "list", "512 bytes"),
+        ("search", "prs", "512 bytes"),
+        ("search", "issues", "512 bytes"),
+        ("search", "repos", "512 bytes"),
+        ("search", "commits", "512 bytes"),
+        ("search", "code", "512 bytes"),
+    ] {
+        let help = page(&runtime, &registry, &[group, command, "--help"]);
+        assert!(help.contains(limit), "{help}");
+    }
+    let create = page(&runtime, &registry, &["pr", "create", "--help"]);
+    assert!(
+        create.contains("16 KiB") && !create.contains("Body text, up to 4096"),
+        "{create}"
+    );
     for (argv, phrases) in [
         (
             &["api", "--help"][..],
@@ -529,23 +615,24 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
                 "Reviews by a User are the human ones",
                 "reviewDecision is whether the branch's rules still require an approval",
                 "(not yet limited by operation or repository)",
-                "Pipe the output to jq instead of --jq.",
+                "Filter the JSON with a jq expression",
             ][..],
         ),
         (
             &["pr", "list", "--help"],
             &[
                 "--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.",
-                "With --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.",
+                "With --search or --app, --json cannot return headRefName, headRefOid, baseRefName, baseRefOid. Use gh pr view 7 -R o/r --json headRefName (one GET).",
                 "At most 100; 30 if omitted",
-                "Pipe the output to jq instead of --jq.",
+                "Filter the JSON with a jq expression",
             ],
         ),
         (
             &["pr", "view", "--help"],
             &[
                 "These --json fields need gh.pull-request.read-linked, and one of them makes the whole read need it:\n  statusCheckRollup (or use gh pr checks NUMBER -R OWNER/REPO), commits, closingIssuesReferences, projectCards, projectItems\n",
-                "--json reviewRequests leaves out a team this credential can't see, as the real gh does.",
+                "--json reviewRequests reports how many requested reviewers it left out.",
+                "--comments shows issue comments only. Use --json reviews for reviews.",
             ],
         ),
         (
@@ -559,12 +646,16 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             ],
         ),
         (
+            &["auth", "status", "--help"],
+            &["One GET reports the quotas shared by this login. Try gh auth status --json limits"],
+        ),
+        (
             &["repo", "read-file", "--help"],
             &[
                 "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:",
-                "\"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.",
-                "\"this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.",
-                "\"not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.",
+                "\"HTTP 404: OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.",
+                "\"HTTP 404: this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.",
+                "\"HTTP 404: not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.",
                 "\"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.",
             ],
         ),
@@ -572,9 +663,9 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             &["repo", "read-dir", "--help"],
             &[
                 "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:",
-                "\"OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.",
-                "\"this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.",
-                "\"not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.",
+                "\"HTTP 404: OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.",
+                "\"HTTP 404: this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.",
+                "\"HTTP 404: not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.",
                 "\"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.",
             ],
         ),
@@ -620,12 +711,26 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         ),
         (
             &["cache", "list", "--help"],
-            &["At most 100; 30 if omitted"],
+            &[
+                "At most 100; 30 if omitted",
+                "Use --json id to see coverage.",
+            ],
+        ),
+        (
+            &["cache", "delete", "--help"],
+            &["Up to 11 reads and 20 deletes.", "check deletedIds"],
+        ),
+        (
+            &["issue", "comment", "--help"],
+            &["Up to 10 lookups and one mutation.", "edited or created"],
         ),
         (&["run", "list", "--help"], &["At most 100; 20 if omitted"]),
         (
             &["workflow", "list", "--help"],
-            &["At most 100; 50 if omitted"],
+            &[
+                "At most 100; 50 if omitted",
+                "Use --json id to see coverage.",
+            ],
         ),
     ] {
         let help = page(&runtime, &registry, argv);

@@ -34,6 +34,8 @@ struct Input {
     paginate: bool,
     slurp: bool,
     silent: bool,
+    #[serde(rename = "_cliJq")]
+    jq: Option<String>,
 }
 
 fn usage(message: &str) -> ProviderError {
@@ -50,7 +52,8 @@ pub(crate) fn schema() -> Value {
             "_stdinQuery":{"type":"boolean","const":true},
             "paginate":{"type":"boolean"},
             "slurp":{"type":"boolean"},
-            "silent":{"type":"boolean"}
+            "silent":{"type":"boolean"},
+            "_cliJq":{"type":"string"}
         }),
         &[],
     );
@@ -242,6 +245,36 @@ fn page_info(data: &Value) -> Option<&Value> {
     }
 }
 
+fn pagination_hint() -> ProviderError {
+    ProviderError::new(
+        "incomplete-results",
+        "--paginate needs a query that takes $endCursor: String, passes it as after:, and selects pageInfo { hasNextPage endCursor }",
+    )
+}
+
+fn next_cursor<'a>(
+    data: &'a Value,
+    seen: &mut HashSet<String>,
+) -> Result<Option<&'a str>, ProviderError> {
+    let Some(info) = page_info(data) else {
+        return Ok(None);
+    };
+    let info = info.as_object().ok_or_else(invalid_response)?;
+    let more = info.get("hasNextPage").ok_or_else(pagination_hint)?;
+    if !more.as_bool().ok_or_else(invalid_response)? {
+        return Ok(None);
+    }
+    let cursor = info.get("endCursor").ok_or_else(pagination_hint)?;
+    let cursor = cursor
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .ok_or_else(invalid_response)?;
+    if !seen.insert(cursor.to_owned()) {
+        return Err(pagination_hint());
+    }
+    Ok(Some(cursor))
+}
+
 pub(crate) fn execute(
     input: Value,
     base: &Base,
@@ -249,9 +282,20 @@ pub(crate) fn execute(
     out: &mut dyn Write,
 ) -> Result<(), ProviderError> {
     let mut options: Input = serde_json::from_value(input).map_err(|_| invalid_input())?;
+    if options.jq.is_some() && (options.silent || options.slurp) {
+        return Err(usage("--jq cannot be used with --silent or --slurp"));
+    }
+    let filter = options
+        .jq
+        .as_deref()
+        .map(crate::jq::Filter::compile)
+        .transpose()?;
     let mut payload = options.payload()?;
     let mut seen = HashSet::new();
-    let mut first = true;
+    if let Some(Value::String(cursor)) = payload.variables.get("endCursor") {
+        seen.insert(cursor.clone());
+    }
+    let mut array_open = false;
     loop {
         let body = serde_json::to_value(&payload).map_err(|_| invalid_input())?;
         let request =
@@ -259,55 +303,62 @@ pub(crate) fn execute(
         if request.body.len() > MAX_BODY {
             return Err(usage("request exceeds 64 KiB"));
         }
-        let response = crate::graphql::post(&payload.query, request, send)?;
-        let envelope: Value = crate::decode(&response.body)?;
-        let errors = envelope
-            .get("errors")
-            .is_some_and(|e| !e.as_array().is_some_and(Vec::is_empty));
-        if !errors && envelope.get("data").is_none() {
-            return Err(invalid_response());
-        }
-        let next = if options.paginate && !errors {
-            page_info(&envelope["data"])
-        } else {
-            None
-        };
-        let cursor = match next {
-            Some(info) if info["hasNextPage"] == true => Some(
-                info["endCursor"]
-                    .as_str()
-                    .filter(|c| !c.is_empty())
-                    .ok_or_else(invalid_response)?,
-            ),
-            _ => None,
-        };
-        if !options.silent {
-            if options.slurp {
-                out.write_all(if first { b"[" } else { b"," })
+        let cursor = crate::graphql::post(&payload.query, request, send, |response| {
+            let envelope: Value = crate::decode(&response.body)?;
+            let reported = envelope["errors"].as_array().map_or(&[][..], Vec::as_slice);
+            let errors = envelope
+                .get("errors")
+                .is_some_and(|e| !e.as_array().is_some_and(Vec::is_empty));
+            let page = crate::graphql::check_rate_limit(response, reported).and_then(|()| {
+                if errors {
+                    return Ok(None);
+                }
+                if !envelope["data"].is_object() {
+                    return Err(invalid_response());
+                }
+                if options.paginate {
+                    next_cursor(&envelope["data"], &mut seen)
+                } else {
+                    Ok(None)
+                }
+            });
+            let cursor = match page {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    if array_open && let Err(cause) = out.write_all(b"]\n") {
+                        return Err(
+                            error.with_context(format!("could not close page array: {cause}"))
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            let failure = errors.then(|| crate::graphql::reported(reported));
+            if let Some(filter) = filter.as_ref().filter(|_| failure.is_none()) {
+                filter.apply(
+                    &response.body,
+                    crate::graphql::mentions_mutation(&payload.query),
+                    out,
+                )?;
+            } else if !options.silent {
+                if options.slurp {
+                    out.write_all(if array_open { b"," } else { b"[" })
+                        .map_err(|_| invalid_response())?;
+                    array_open = true;
+                }
+                out.write_all(&response.body)
                     .map_err(|_| invalid_response())?;
+                if array_open && cursor.is_none() {
+                    out.write_all(b"]").map_err(|_| invalid_response())?;
+                }
+                out.write_all(b"\n").map_err(|_| invalid_response())?;
             }
-            out.write_all(&response.body)
-                .map_err(|_| invalid_response())?;
-            if options.slurp && cursor.is_none() {
-                out.write_all(b"]").map_err(|_| invalid_response())?;
+            if let Some(error) = failure {
+                return Err(error);
             }
-            out.write_all(b"\n").map_err(|_| invalid_response())?;
-        }
-        first = false;
-        if errors {
-            return Err(crate::graphql::reported(
-                envelope["errors"].as_array().map_or(&[], Vec::as_slice),
-            ));
-        }
+            Ok(cursor.map(str::to_owned))
+        })?;
         let Some(cursor) = cursor else { return Ok(()) };
-        if !seen.insert(cursor.to_owned())
-            || payload.variables.get("endCursor").and_then(Value::as_str) == Some(cursor)
-        {
-            return Err(ProviderError::new(
-                "incomplete-results",
-                "GitHub repeated a pagination cursor",
-            ));
-        }
         payload.variables.insert("endCursor".into(), json!(cursor));
     }
 }

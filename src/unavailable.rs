@@ -115,6 +115,7 @@ fn parse_entry(line: &'static str) -> Result<Entry, EntryError> {
         "W13" => "needs a local configuration store",
         "W14" => "needs a host-shell completion hook",
         "B1" => "not built",
+        "R2" => "Use gh issue comment N; it works on pull requests.",
         "R1" => "For versions, read CHANGELOG.md with gh repo read-file.",
         "X1" | "X2" | "X3" | "X4" | "X5" | "X6" | "X7" => "by policy",
         _ => return Err(EntryError::Invalid("reason")),
@@ -261,7 +262,6 @@ fn below(path: &str, ancestor: &str) -> bool {
 
 fn exclusion_help<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
     let mut help = String::new();
-    let mut jq = false;
     for entry in entries {
         let path = entry.command;
         match entry.kind {
@@ -270,7 +270,6 @@ fn exclusion_help<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
             Kind::Flag | Kind::Unlisted => {
                 for &flag in &entry.flags {
                     let name = flag.name;
-                    jq |= name == "jq";
                     let short = flag
                         .short
                         .map_or(String::new(), |short| format!("/-{short}"));
@@ -286,9 +285,6 @@ fn exclusion_help<'a>(entries: impl Iterator<Item = &'a Entry>) -> String {
                 help.push_str(&format!("  gh {path} without {scope} ({})\n", entry.reason));
             }
         }
-    }
-    if jq {
-        help.push_str("Pipe the output to jq instead of --jq.\n");
     }
     if help.is_empty() {
         help

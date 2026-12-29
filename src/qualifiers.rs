@@ -49,6 +49,16 @@ pub(crate) fn repo_args() -> Vec<Arg> {
     args
 }
 
+pub(crate) fn public_only(private: bool, visibility: Option<&str>) -> Result<(), ProviderError> {
+    if private || matches!(visibility, Some("private" | "internal")) {
+        return Err(ProviderError::new(
+            "usage",
+            "gh repo list reads public repositories only",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn repo_dispatch(
     matches: &ArgMatches,
     input: &mut Map<String, Value>,
@@ -73,12 +83,15 @@ pub(crate) fn repo_dispatch(
             ));
         }
     }
+    public_only(
+        matches.get_flag("private"),
+        matches.get_one::<String>("visibility").map(String::as_str),
+    )?;
     for (flag, field) in [
         ("source", "source"),
         ("fork", "fork"),
         ("archived", "archived"),
         ("no-archived", "noArchived"),
-        ("private", "private"),
         ("public", "public"),
     ] {
         if matches.get_flag(flag) {
@@ -1011,8 +1024,8 @@ pub(crate) fn args(command: &str) -> Vec<Arg> {
                 | Kind::Team
                 | Kind::Project
                 | Kind::Reviewer
-                | Kind::App
-                | Kind::Search => arg,
+                | Kind::App => arg,
+                Kind::Search => arg.help(query_help()),
             };
             if field.repeat {
                 arg = arg.action(ArgAction::Append).value_delimiter(',');
@@ -1041,9 +1054,18 @@ pub(crate) fn args(command: &str) -> Vec<Arg> {
         .collect()
 }
 
-pub(crate) enum ValidationError {
+pub(crate) const MAX_QUERY_BYTES: usize = 512;
+
+pub(crate) fn query_help() -> String {
+    format!("This plugin limits the query with its flags to {MAX_QUERY_BYTES} bytes")
+}
+
+enum ValidationError {
     Value(&'static str),
-    Scope,
+    Scope(&'static str),
+    Or,
+    QuerySize(usize),
+    UnlockedPulls,
     Conflict(&'static str, &'static str),
 }
 
@@ -1098,30 +1120,57 @@ pub(crate) fn dispatch(
         input.insert(field.property.into(), value);
     }
     let value = Value::Object(input.clone());
-    validate(command, &value).map_err(|error| match error {
-        ValidationError::Scope => ProviderError::new(
-            "usage",
-            format!("gh {command} --search: query cannot change the structural scope"),
-        ),
-        ValidationError::Conflict(a, b) => ProviderError::new(
-            "usage",
-            format!("gh {command}: --{a} and --{b} cannot be used together"),
-        ),
-        ValidationError::Value(flag) => {
-            ProviderError::new("usage", format!("gh {command} --{flag}: invalid value"))
-        }
-    })?;
-    Ok(())
+    validate(command, &value).map_err(|error| error.usage(command))
 }
 
-pub(crate) fn scope_word(text: &str) -> bool {
-    text.split_whitespace().any(|word| {
-        let word = word.to_ascii_lowercase();
-        word == "or"
-            || ["repo:", "org:", "user:", "owner:"]
-                .iter()
-                .any(|scope| word.contains(scope))
+impl ValidationError {
+    fn usage(self, command: &str) -> ProviderError {
+        let message = match self {
+            Self::Scope(scope) => {
+                let flags = match command {
+                    "search repos" => "--owner",
+                    "pr list" | "issue list" => "-R OWNER/REPO",
+                    _ => "-R OWNER/REPO or --owner",
+                };
+                format!("{scope} isn't allowed in the query; use {flags}")
+            }
+            Self::Or => r#"the word "or" isn't allowed in the query: GitHub reads it as an operator that could widen the search. Search for each side by itself"#.into(),
+            Self::QuerySize(bytes) => format!("the query is {bytes} bytes with its flags; the limit is {MAX_QUERY_BYTES}"),
+            Self::UnlockedPulls => "gh search prs can't search for unlocked pull requests".into(),
+            Self::Conflict(a, b) => format!("gh {command}: --{a} and --{b} cannot be used together"),
+            Self::Value(flag) => format!("gh {command} --{flag}: invalid value"),
+        };
+        ProviderError::new("usage", message)
+    }
+}
+
+pub(crate) fn validate_input(command: &str, input: &Value) -> Result<(), ProviderError> {
+    validate(command, input).map_err(|error| match error {
+        ValidationError::Value(_) | ValidationError::Conflict(..) => invalid_input(),
+        ValidationError::Scope(_)
+        | ValidationError::Or
+        | ValidationError::QuerySize(_)
+        | ValidationError::UnlockedPulls => error.usage(command),
     })
+}
+
+pub(crate) fn check_keywords(command: &str, text: &str) -> Result<(), ProviderError> {
+    check_words(text).map_err(|error| error.usage(command))
+}
+
+fn check_words(text: &str) -> Result<(), ValidationError> {
+    for word in text.split_whitespace() {
+        let word = word.to_ascii_lowercase();
+        if word == "or" {
+            return Err(ValidationError::Or);
+        }
+        for scope in ["repo:", "org:", "user:", "owner:"] {
+            if word.contains(scope) {
+                return Err(ValidationError::Scope(scope));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn atom(value: &str, date: bool) -> bool {
@@ -1179,12 +1228,15 @@ fn token(value: &str, kind: Kind) -> bool {
                 && n.parse::<u64>().is_ok_and(|n| n > 0)
         }),
         Kind::Choice(values) => values.contains(&value),
-        Kind::Search => value.len() <= 512 && !value.chars().any(char::is_control),
+        Kind::Search => !value.chars().any(char::is_control),
         Kind::Bool | Kind::NullableBool | Kind::Locked | Kind::Merged | Kind::Missing => false,
     }
 }
 
-pub(crate) fn validate(command: &str, input: &Value) -> Result<(), ValidationError> {
+fn validate(command: &str, input: &Value) -> Result<(), ValidationError> {
+    if command == "search prs" && input["locked"] == false {
+        return Err(ValidationError::UnlockedPulls);
+    }
     if input.get("author").is_some_and(|v| !v.is_null())
         && input.get("app").is_some_and(|v| !v.is_null())
     {
@@ -1257,8 +1309,11 @@ pub(crate) fn validate(command: &str, input: &Value) -> Result<(), ValidationErr
             bytes += value.as_str().unwrap_or("").len();
         }
     }
-    if input["search"].as_str().is_some_and(scope_word) {
-        return Err(ValidationError::Scope);
+    for text in [input["query"].as_str(), input["search"].as_str()]
+        .into_iter()
+        .flatten()
+    {
+        check_words(text)?;
     }
     let terms = terms(command, input);
     let list = command == "pr list" || command == "issue list";
@@ -1291,20 +1346,9 @@ pub(crate) fn validate(command: &str, input: &Value) -> Result<(), ValidationErr
     for term in terms {
         bytes += term.len() + usize::from(bytes != 0);
     }
-    if bytes > 512 {
-        let flag = if input.get("search").is_some_and(|v| !v.is_null()) {
-            "search"
-        } else {
-            fields(command)
-                .iter()
-                .filter(|field| input.get(field.property).is_some_and(|v| !v.is_null()))
-                .map(|field| field.flag)
-                .next_back()
-                .unwrap_or("search")
-        };
-        return Err(ValidationError::Value(flag));
+    if bytes > MAX_QUERY_BYTES {
+        return Err(ValidationError::QuerySize(bytes));
     }
-
     Ok(())
 }
 
@@ -1332,10 +1376,8 @@ pub(crate) fn terms(command: &str, input: &Value) -> Vec<String> {
                 Kind::Locked => {
                     if value == true {
                         "is:locked".into()
-                    } else if command == "search issues" {
-                        "is:unlocked".into()
                     } else {
-                        continue;
+                        "is:unlocked".into()
                     }
                 }
                 Kind::Merged => {

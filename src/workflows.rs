@@ -194,15 +194,19 @@ pub(crate) fn execute(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let yaml = input["yaml"] == true;
-    let result = run(id, input, base, send)?;
+    let report = run(id, input, base, send)?;
+    let result = &report.value;
+    let incomplete = result["coverage"]["incomplete"] == true;
     let text = if yaml {
-        result["yaml"]
-            .as_str()
-            .ok_or_else(invalid_response)?
-            .to_owned()
-            + "\n"
+        Some(
+            result["yaml"]
+                .as_str()
+                .ok_or_else(invalid_response)?
+                .to_owned()
+                + "\n",
+        )
     } else if let Some(fields) = selection {
-        if fields.is_empty() {
+        Some(if fields.is_empty() {
             result["workflows"]
                 .as_array()
                 .ok_or_else(invalid_response)?
@@ -218,15 +222,14 @@ pub(crate) fn execute(
                 })
                 .collect()
         } else {
-            serde_json::to_string(&result).map_err(|_| invalid_response())? + "\n"
-        }
+            serde_json::to_string(result).map_err(|_| invalid_response())? + "\n"
+        })
     } else {
-        serde_json::to_string(&result).map_err(|_| invalid_response())? + "\n"
+        None
     };
-    out.write_all(text.as_bytes())
-        .map_err(|_| invalid_response())?;
-    if result["coverage"]["incomplete"] == true {
-        return Err(Outcome::Incomplete.into());
+    report.write(id, out, text.as_deref())?;
+    if incomplete {
+        return Err(actions::ActionError::Incomplete.into());
     }
     Ok(())
 }
@@ -235,7 +238,7 @@ pub(crate) fn run(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     validate(id, input.clone())?;
     if id == crate::ids::WORKFLOW_LIST {
         let input: ListInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
@@ -253,12 +256,9 @@ pub(crate) fn run(
             &format!("{root}/actions/workflows?"),
             "workflows",
             10,
-            input.limit,
-            true,
-            |v| {
-                let row = row(v)?;
-                Ok((input.all || row["state"] == "active").then_some(row))
-            },
+            actions::Collection::List(input.limit, crate::Projection::drops_rows_when(!input.all)),
+            |v, _| Ok(input.all || v["state"] == "active"),
+            row,
         )?;
         let rows = if let Some(fields) = input.output.filter(|s| !s.is_empty()) {
             rows.iter()
@@ -267,7 +267,8 @@ pub(crate) fn run(
         } else {
             rows
         };
-        return Ok(json!({"workflows":rows,"coverage":coverage.json(),"requestsUsed":reads.used}));
+        let value = json!({"workflows":rows,"coverage":coverage.json(),"requestsUsed":reads.used});
+        return Ok(coverage.report(value, &input.owner, &input.repo));
     }
     let input: Input = serde_json::from_value(input).map_err(|_| invalid_input())?;
     if input.stdin_inputs {
@@ -362,14 +363,21 @@ pub(crate) fn run(
             result["coverage"] = json!({"scope":"recent-runs","returnedCount":returned,"total_count":total,"incomplete":incomplete,"reasons":if incomplete {vec!["count-mismatch"]} else {vec![]},"notes":["recent-three-only"]});
         }
         result["requestsUsed"] = json!(reads.used);
-        return Ok(result);
+        return Ok(result.into());
     }
     let active = workflow["state"] == "active";
     if (id == crate::ids::WORKFLOW_ENABLE && (active || workflow["state"] == "deleted"))
         || (id == crate::ids::WORKFLOW_DISABLE && !active)
         || (id == crate::ids::WORKFLOW_RUN && !active)
     {
-        return Err(Outcome::Conflict.into());
+        let state = workflow["state"].as_str().ok_or_else(invalid_response)?;
+        return Err(ProviderError::new(
+            "actions-conflict",
+            format!(
+                "workflow {} is already {state}; nothing was changed",
+                workflow["id"]
+            ),
+        ));
     }
     let (method, suffix, body) = match id {
         crate::ids::WORKFLOW_ENABLE => ("PUT", "enable", None),
@@ -389,7 +397,9 @@ pub(crate) fn run(
         _ => return Err(invalid_input()),
     };
     writes::write(&mut reads, method, &format!("{path}/{suffix}"), body, 204)?;
-    Ok(json!({"workflow":workflow,"outcome":"accepted","requestsUsed":reads.used}))
+    Ok(crate::Report::from(
+        json!({"workflow":workflow,"outcome":"accepted","requestsUsed":reads.used}),
+    ))
 }
 pub(crate) fn schema(id: &str) -> Value {
     let mut p = json!({});

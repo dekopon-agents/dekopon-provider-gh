@@ -41,6 +41,30 @@ fn input_schema(value: Value) -> Schema {
     }
 }
 
+fn rest_api(id: &str) -> bool {
+    use crate::ids::*;
+    matches!(id, USER_SELF_READ | USER_READ | BRANCH_READ | COMMIT_READ)
+}
+
+fn valid_output(id: &str, input: &Value) -> bool {
+    if id == crate::ids::USER_SELF_READ
+        && !input
+            .as_object()
+            .is_some_and(|obj| obj.keys().all(|key| key == "_cliJq"))
+    {
+        return false;
+    }
+    let fields = input.get("_cliOutput");
+    input.get("_cliJq").is_none_or(|expr| {
+        expr.is_string()
+            && (rest_api(id)
+                || fields
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()))
+    }) && input.get("_cli").is_none()
+        && crate::output::validate_selection(id, fields, input.get("_cliKind")).is_ok()
+}
+
 // The established per-capability schemas remain the model-facing contract. Each typed input
 // has its own schema and keeps the existing native validation at the HTTP boundary.
 macro_rules! capability {
@@ -51,10 +75,7 @@ macro_rules! capability {
         impl<'de> Deserialize<'de> for $input {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let input = Value::deserialize(deserializer)?;
-                if (matches!($id, crate::ids::USER_SELF_READ) && input != Value::Object(Default::default()))
-                    || input.get("_cli").is_some()
-                    || crate::output::validate_selection($id, input.get("_cliOutput"), input.get("_cliKind")).is_err()
-                {
+                if !valid_output($id, &input) {
                     return Err(serde::de::Error::custom("invalid gh output selection"));
                 }
                 Ok(Self(input))
@@ -78,6 +99,9 @@ macro_rules! capability {
                         schema["properties"]["_cliKind"] = serde_json::json!({"type": "string", "enum": ["read-file", "read-dir"]});
                     }
                 }
+                if rest_api($id) || ($id != crate::ids::PR_DIFF && schema["properties"].get("_cliOutput").is_some()) {
+                    schema["properties"]["_cliJq"] = serde_json::json!({"type": "string"});
+                }
                 if has_piped_body($id) {
                     schema["properties"][STDIN_BODY_FIELD] = serde_json::json!({
                         "type": "boolean", "const": true,
@@ -95,7 +119,14 @@ macro_rules! capability {
                 send: &mut dyn FnMut(crate::Request) -> Result<crate::Response, crate::HttpError>,
                 out: &mut dyn Write,
             ) -> Result<(), ProviderError> {
-                let mut input = input.0;
+                crate::jq::command($id, input.0, out, |input, out| Self::unfiltered(input, settings, send, out))
+            }
+            fn unfiltered(
+                mut input: Value,
+                settings: &GhSettings,
+                send: &mut dyn FnMut(crate::Request) -> Result<crate::Response, crate::HttpError>,
+                out: &mut dyn Write,
+            ) -> Result<(), ProviderError> {
                 let base = settings.base()?;
                 if $id == crate::ids::RUN_DELETE { let result=crate::action_writes::run($id,input,base,send)?; serde_json::to_writer(&mut *out,&result).map_err(|_|crate::invalid_response())?; out.write_all(b"\n").map_err(|_|crate::invalid_response())?; return Ok(()); }
                 if $id == crate::ids::RUN_RERUN { let result=crate::action_writes::run($id,input,base,send)?; serde_json::to_writer(&mut *out,&result).map_err(|_|crate::invalid_response())?; out.write_all(b"\n").map_err(|_|crate::invalid_response())?; return Ok(()); }
@@ -126,7 +157,7 @@ macro_rules! capability {
                 let mut render_input = input.clone();
                 if let Some(kind) = kind { render_input["_cliKind"] = kind; }
                 if let Some(Value::String(fields)) = selection.as_ref().filter(|_| $id != crate::ids::AUTH_STATUS) {
-                    if matches!($id, "gh.repo.read" | "gh.content.read") {
+                    if $id == crate::ids::REPO_READ {
                         input["_cli"] = Value::Bool(true);
                     } else if $id.starts_with("gh.search.") {
                         input["_cliOutput"] = Value::String(fields.clone());
@@ -134,25 +165,18 @@ macro_rules! capability {
                         input["_cli"] = Value::String(fields.clone());
                     }
                 }
-                let result = $handler(input, base, send $(, $operation, out)?)?;
+                let report: crate::Report = $handler(input, base, send $(, $operation, out)?)?.into();
+                let result = &report.value;
                 if $id == crate::ids::PR_STATUS {
-                    crate::output::require_checks(&result)?;
+                    crate::output::require_checks(result)?;
                 }
-                if let Some(Value::String(selection)) = selection {
-                    let rendered = crate::output::render($id, &render_input, &result, &selection)?;
-                    out.write_all(rendered.as_bytes()).map_err(|_| crate::invalid_response())?;
-                    if $id == crate::ids::PR_STATUS && selection.is_empty() {
-                        return crate::output::checks_verdict(&result);
-                    }
-                    return Ok(());
-                }
-                serde_json::to_writer(&mut *out, &result).map_err(|_| {
-                    ProviderError::new("invalid-response", "could not write output")
-                })?;
-                out.write_all(b"\n").map_err(|_| {
-                    ProviderError::new("invalid-response", "could not write output")
-                })?;
-                Ok(())
+                let rendered = selection.as_ref().and_then(Value::as_str)
+                    .map(|fields| crate::output::render($id, &render_input, result, fields)).transpose()?;
+                let verdict = if $id == crate::ids::PR_STATUS && selection.as_ref().and_then(Value::as_str) == Some("") {
+                    crate::output::checks_verdict(result)
+                } else { Ok(()) };
+                report.write($id, out, rendered.as_deref())?;
+                verdict
             }
         }
         impl Capability for $name {
@@ -205,7 +229,13 @@ fn read_piped_body(id: &str, input: &mut Value) -> Result<(), ProviderError> {
         return Err(if id == crate::ids::PR_CREATE {
             crate::proposals::pull_too_large()
         } else {
-            crate::invalid_input()
+            ProviderError::new(
+                "invalid-input",
+                format!(
+                    "body is at least {} bytes; the limit is {limit}",
+                    body.len()
+                ),
+            )
         });
     }
     input["body"] = Value::String(String::from_utf8(body).map_err(|_| crate::invalid_input())?);
@@ -262,7 +292,7 @@ capability!(
     AuthStatusInput,
     crate::ids::AUTH_STATUS,
     "auth.status",
-    "Reads the credential core quota, token expiration, and scopes",
+    "Reads core, search, code search and GraphQL quotas, token expiration, and scopes",
     crate::auth::status,
     EffectKind::ReadOnly,
     RiskLevel::Low
@@ -442,7 +472,7 @@ capability!(
     RepoListInput,
     crate::ids::REPO_LIST,
     "repo.list",
-    "Lists repositories belonging to a named owner",
+    "Lists public repositories belonging to a named owner",
     crate::repos::list,
     EffectKind::ReadOnly,
     RiskLevel::Low

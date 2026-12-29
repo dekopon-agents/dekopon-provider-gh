@@ -97,11 +97,8 @@ pub(crate) fn read(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
-    let mut input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
-    if input.comments && input.cli.is_none() {
-        input.cli = Some(String::new());
-    }
+) -> Result<crate::Report, ProviderError> {
+    let input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     validate_number(input.number)?;
@@ -121,19 +118,22 @@ pub(crate) fn read(
     if issue.number != input.number {
         return Err(invalid_response());
     }
-    if let Some(fields) = input.cli.as_deref() {
-        let mut projected = cli_issue(&issue, &raw, fields)?;
-        if input.comments || fields.split(',').any(|field| field == "comments") {
+    if input.comments || input.cli.is_some() {
+        let fields = input.cli.as_deref();
+        let mut report = crate::Report::bounded_row(cli_issue(&issue, &raw)?, fields);
+        if fields == Some("") && issue.pull_request.is_some() {
+            report.value["isDraft"] = raw["draft"].clone();
+        }
+        if input.comments || fields.is_some_and(|s| s.split(',').any(|field| field == "comments")) {
             let path = format!(
                 "/repos/{}/{}/issues/{}/comments?per_page=100",
                 percent_encode(&input.owner),
                 percent_encode(&input.repo),
                 input.number
             );
-            projected["comments"] = json!(crate::view_items(send, base, &path, &["created_at"])?
-                .into_iter().map(|comment| json!({"author": comment["user"]["login"].as_str().map(|login| json!({"login": login})), "body": comment["body"], "createdAt": comment["created_at"]})).collect::<Vec<_>>());
+            crate::view_comments(send, base, &path, &mut report)?;
         }
-        return Ok(projected);
+        return Ok(report);
     }
 
     let (title, _) = truncate_text(&issue.title, MAX_TITLE_OUT_BYTES);
@@ -144,7 +144,7 @@ pub(crate) fn read(
         .take(MAX_LABELS)
         .map(|label| truncate_text(&label.name, MAX_TITLE_OUT_BYTES).0)
         .collect::<Vec<_>>();
-    Ok(json!({
+    let mut report = crate::Report::from(json!({
         "number": issue.number,
         "title": title,
         "state": issue.state,
@@ -156,30 +156,28 @@ pub(crate) fn read(
         "isPullRequest": issue.pull_request.is_some(),
         "createdAt": timestamp(&issue.created_at)?,
         "updatedAt": timestamp(&issue.updated_at)?,
-    }))
+    }));
+    report.shown("labels", labels.len(), issue.labels.len());
+    Ok(report)
 }
 
-pub(crate) fn cli_issue(
-    issue: &RawIssue,
-    raw: &Value,
-    fields: &str,
-) -> Result<Value, ProviderError> {
+pub(crate) fn is_merged(raw: &Value) -> bool {
+    !raw["pull_request"]["merged_at"].is_null()
+}
+
+pub(crate) fn cli_issue(issue: &RawIssue, raw: &Value) -> Result<Value, ProviderError> {
     let title = marked_text(&issue.title, MAX_TITLE_OUT_BYTES);
     let body = marked_optional(issue.body.as_deref(), MAX_PR_BODY_OUT_BYTES);
-    if (fields.split(',').any(|field| field == "assignees")
-        && raw["assignees"]
-            .as_array()
-            .is_some_and(|items| items.len() > MAX_LIST_ITEMS))
-        || ((fields.is_empty() || fields.split(',').any(|field| field == "labels"))
-            && raw["labels"]
-                .as_array()
-                .is_some_and(|items| items.len() > MAX_LABELS))
-    {
-        return Err(invalid_response());
-    }
+    let state = if is_merged(raw) {
+        "MERGED"
+    } else if issue.state == "closed" {
+        "CLOSED"
+    } else {
+        "OPEN"
+    };
     Ok(json!({
         "number": issue.number, "title": title, "body": body,
-        "state": if issue.state == "closed" { "CLOSED" } else { "OPEN" },
+        "state": state,
         "author": raw["user"]["login"].as_str().map(|login| json!({"login": login})),
         "assignees": raw["assignees"].as_array().map(|users| users.iter()
             .filter_map(|user| user["login"].as_str().map(|login| json!({"login": login})))
@@ -194,7 +192,7 @@ pub(crate) fn list(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let mut input = input;
     crate::qualifiers::remove_nulls("issue list", &mut input);
     if crate::qualifiers::has_values("issue list", &input) {
@@ -204,7 +202,7 @@ pub(crate) fn list(
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     let state = validate_state(input.state.as_deref())?;
-    if input.cli.is_some() {
+    if let Some(fields) = input.cli.as_deref() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
@@ -213,23 +211,25 @@ pub(crate) fn list(
             percent_encode(&input.owner),
             percent_encode(&input.repo)
         );
-        let fields = input.cli.as_deref().unwrap_or_default();
         let items = crate::collect_pages(
             send,
             base,
             &path,
             input.cli_limit.unwrap_or(30),
             crate::Projection::MayDropRows,
+            |raw| raw["pull_request"].is_null(),
             |raw| {
                 let issue = serde_json::from_value::<RawIssue>(raw.clone())
                     .map_err(|_| invalid_response())?;
-                if issue.pull_request.is_some() {
-                    return Ok(None);
-                }
-                cli_issue(&issue, &raw, fields).map(Some)
+                cli_issue(&issue, &raw)
             },
         )?;
-        return Ok(json!({"issues": items}));
+        return Ok(items.repository(
+            crate::RepositoryList::Issues,
+            &input.owner,
+            &input.repo,
+            crate::RepositoryOutput::Cli(fields),
+        ));
     }
     if input.cli_limit.is_some() {
         return Err(invalid_input());
@@ -255,9 +255,6 @@ pub(crate) fn list(
         .map(|raw| {
             let issue =
                 serde_json::from_value::<RawIssue>(raw.clone()).map_err(|_| invalid_response())?;
-            if let Some(fields) = input.cli.as_deref() {
-                return cli_issue(&issue, &raw, fields);
-            }
             let (title, _) = truncate_text(&issue.title, MAX_TITLE_OUT_BYTES);
             Ok(json!({
                 "number": issue.number,
@@ -272,11 +269,19 @@ pub(crate) fn list(
         })
         .collect::<Result<Vec<_>, ProviderError>>()?;
 
-    Ok(json!({
-        "issues": items,
-        "page": page,
-        "hasMore": has_more,
-    }))
+    Ok(crate::Pages {
+        rows: items,
+        more: crate::Projection::KeepsEveryRow.remaining(false, has_more, None),
+    }
+    .repository(
+        crate::RepositoryList::Issues,
+        &input.owner,
+        &input.repo,
+        crate::RepositoryOutput::Direct {
+            page,
+            next: has_more,
+        },
+    ))
 }
 
 pub(crate) fn comment(
@@ -303,19 +308,21 @@ pub(crate) fn comment(
     let response = send(github_json_request(method::POST, uri, &body)?)
         .map_err(|error| crate::write_failed(error.code))?;
     if response.status != 201 {
-        return Err(status_error(&response));
+        return Err(status_error(&response, crate::Access::Write, None));
     }
 
-    let comment = decode::<RawComment>(&response.body)?;
-    if comment.id == 0 {
-        return Err(invalid_response());
-    }
-    Ok(json!({
-        "commentId": comment.id,
-        "issueNumber": input.number,
-        "author": login_out(comment.user.as_ref()),
-        "createdAt": timestamp(&comment.created_at)?,
-    }))
+    crate::Access::Write.reply(|| {
+        let comment = decode::<RawComment>(&response.body)?;
+        if comment.id == 0 {
+            return Err(invalid_response());
+        }
+        Ok(json!({
+            "commentId": comment.id,
+            "issueNumber": input.number,
+            "author": login_out(comment.user.as_ref()),
+            "createdAt": timestamp(&comment.created_at)?,
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -344,46 +351,49 @@ mod tests {
     }
 
     #[test]
-    fn native_issue_view_comments_complete_or_refuse_the_same_read() {
-        let issue = issue(5, false);
-        let id = capability("gh.issue.read");
-        let input = json!({"owner":"octo","repo":"hello","number":5,"_cli":"comments"});
-        for status in [200, 500] {
+    fn native_issue_view_comments_keep_the_first_page_and_propagate_refusals() {
+        for (status, next) in [(200, false), (200, true), (500, false)] {
+            let mut calls = 0;
             let result = invoke_with(
-                &id,
-                input.clone(),
-                scripted(vec![
-                    step(
-                        |request| {
-                            assert_eq!(
-                                request.uri,
-                                "https://api.github.com/repos/octo/hello/issues/5"
-                            )
-                        },
-                        json_response(200, &issue),
-                    ),
-                    step(
-                        |request| {
-                            assert_eq!(
-                                request.uri,
-                                "https://api.github.com/repos/octo/hello/issues/5/comments?per_page=100"
-                            )
-                        },
-                        json_response(
-                            status,
-                            &json!([{"user":{"login":"dev"},"body":"done","created_at":"2026-01-03T00:00:00Z"}]),
-                        ),
-                    ),
-                ]),
+                &capability("gh.issue.read"),
+                json!({"owner":"octo","repo":"hello","number":5,"comments":true}),
+                |request| {
+                    calls += 1;
+                    crate::testutil::assert_standard_headers(&request);
+                    if calls == 1 {
+                        assert_eq!(
+                            request.uri,
+                            "https://api.github.com/repos/octo/hello/issues/5"
+                        );
+                        return json_response(200, &issue(5, false));
+                    }
+                    assert_eq!(
+                        request.uri,
+                        "https://api.github.com/repos/octo/hello/issues/5/comments?per_page=100"
+                    );
+                    let link = if next {
+                        "<next>; rel=\"next\""
+                    } else {
+                        "<first>; rel=\"first\""
+                    };
+                    let row = json!({"user":{"login":"dev"},"body":"done","created_at":"2026-01-03T00:00:00Z"});
+                    crate::testutil::response_with_headers(
+                        status,
+                        &[("link", link)],
+                        &json!(vec![row; 100]),
+                    )
+                },
             );
+            assert_eq!(calls, 2);
             if status == 200 {
-                let output = result.expect("comments complete");
-                assert_eq!(output["comments"][0]["author"]["login"], "dev");
-            } else {
+                let output = result.unwrap();
+                assert_eq!(output["comments"][99]["author"]["login"], "dev");
                 assert_eq!(
-                    result.expect_err("late error must not succeed").code(),
-                    "unexpected-status"
+                    output.get("note").and_then(Value::as_str),
+                    next.then_some("showing the first 100 comments; there are more")
                 );
+            } else {
+                assert_eq!(result.unwrap_err().code(), "unexpected-status");
             }
         }
     }

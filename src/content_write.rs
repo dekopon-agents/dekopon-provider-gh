@@ -7,7 +7,7 @@ use crate::{
     MAX_BODY_IN_BYTES, MAX_PATH_BYTES, MAX_REF_BYTES, decode, encode_path,
     error::{ProviderError, WriteOutcome},
     github_json_request, invalid_input, percent_encode, repo_schema, status_error, url,
-    validate_body, validate_expected_sha, validate_login, validate_path, validate_ref,
+    validate_expected_sha, validate_login, validate_message, validate_path, validate_ref,
     validate_repo,
 };
 
@@ -119,7 +119,7 @@ pub(crate) fn validate_target(
 ) -> Result<(), ProviderError> {
     validate_file_path(path)?;
     validate_branch(branch)?;
-    validate_body(message)
+    validate_message(message)
 }
 
 pub(crate) fn validate_file_path(path: &str) -> Result<(), ProviderError> {
@@ -173,9 +173,7 @@ pub(crate) fn write(
     validate_login(&file.owner)?;
     validate_repo(&file.repo)?;
     validate_target(&file.path, &file.branch, &file.message)?;
-    if file.body.len() > MAX_BODY_IN_BYTES {
-        return Err(invalid_input());
-    }
+    crate::validate_body_size(&file.body)?;
     let mut body = json!({"branch":file.branch,"message":file.message,"content":STANDARD.encode(file.body.as_bytes())});
     let expected_status = match change {
         Change::Create => 201,
@@ -201,28 +199,26 @@ pub(crate) fn write(
             "the file write request would exceed 16384 bytes",
         ));
     }
-    let response = send(request).map_err(|_| ProviderError::write(WriteOutcome::Unknown))?;
-    if response.status == 409 {
-        return Err(ProviderError::write(WriteOutcome::Conflict));
-    }
+    let response = send(request).map_err(|error| crate::write_failed(error.code))?;
     if response.status != expected_status {
-        if !(400..=499).contains(&response.status) || matches!(response.status, 408 | 499) {
-            return Err(ProviderError::write(WriteOutcome::Unknown));
+        let conflict =
+            (response.status == 409).then(|| ProviderError::write(WriteOutcome::Conflict));
+        return Err(status_error(&response, crate::Access::Write, conflict));
+    }
+    crate::Access::Write.reply(|| {
+        let written = decode::<Written>(&response.body)?;
+        if written.content.path != file.path
+            || written.content.kind != "file"
+            || !crate::is_sha(&written.content.sha)
+            || !crate::is_sha(&written.commit.sha)
+        {
+            return Err(crate::invalid_response());
         }
-        return Err(status_error(&response));
-    }
-    let written = decode::<Written>(&response.body)
-        .map_err(|_| ProviderError::write(WriteOutcome::Unknown))?;
-    if written.content.path != file.path
-        || written.content.kind != "file"
-        || !crate::is_sha(&written.content.sha)
-        || !crate::is_sha(&written.commit.sha)
-    {
-        return Err(ProviderError::write(WriteOutcome::Unknown));
-    }
-    Ok(
-        json!({"owner":file.owner,"repo":file.repo,"path":file.path,"branch":file.branch,"blobSha":written.content.sha,"commitSha":written.commit.sha}),
-    )
+        Ok(json!({
+            "owner":file.owner,"repo":file.repo,"path":file.path,"branch":file.branch,
+            "blobSha":written.content.sha,"commitSha":written.commit.sha
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -230,6 +226,60 @@ mod tests {
     use super::*;
     use crate::testutil::{json_response, scripted, step};
     use dekopon_provider_sdk::provider::HttpErrorCode;
+
+    #[test]
+    fn native_file_writes_distinguish_a_failed_connection_from_a_lost_reply() {
+        use dekopon_provider_sdk::provider::Failure;
+        let base = Base::parse("https://api.example.test/gh").expect("base");
+        for (code, status, message) in [
+            (
+                HttpErrorCode::Dns,
+                3,
+                "the connection to GitHub failed (dns)",
+            ),
+            (
+                HttpErrorCode::Connect,
+                3,
+                "the connection to GitHub failed (connect)",
+            ),
+            (
+                HttpErrorCode::Tls,
+                3,
+                "the connection to GitHub failed (tls)",
+            ),
+            (
+                HttpErrorCode::Denied,
+                3,
+                "request to GitHub failed (denied)",
+            ),
+            (
+                HttpErrorCode::Protocol,
+                5,
+                "write outcome is unknown, read state first (protocol)",
+            ),
+            (
+                HttpErrorCode::Timeout,
+                5,
+                "write outcome is unknown, read state first (timeout)",
+            ),
+        ] {
+            let mut calls = 0;
+            let error = write(
+                json!({"owner":"octo","repo":"config","path":"theme","branch":"topic","message":"update","mode":"create","body":"dark"}),
+                &base,
+                &mut |request| {
+                    calls += 1;
+                    crate::testutil::assert_standard_headers(&request);
+                    assert_eq!(request.method, "PUT");
+                    assert_eq!(request.uri, "https://api.example.test/gh/repos/octo/config/contents/theme");
+                    Err(HttpError { code, message: "synthetic failure".into() })
+                },
+            ).expect_err("no reply");
+            assert_eq!(calls, 1);
+            assert_eq!(Failure::code(&error).status().get(), status);
+            assert_eq!(error.message(), message);
+        }
+    }
 
     #[test]
     fn native_file_write_errors_keep_their_provider_names() {

@@ -22,7 +22,7 @@ struct Input {
     #[serde(default, rename = "ref")]
     reference: Option<String>,
     #[serde(default, rename = "_cli")]
-    cli: bool,
+    cli: Option<String>,
     #[serde(default, rename = "allowEscapeSequences")]
     _allow_escape_sequences: bool,
 }
@@ -92,7 +92,7 @@ pub(crate) fn read(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input = serde_json::from_value::<Input>(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
@@ -116,18 +116,26 @@ pub(crate) fn read(
     let response = send(request).map_err(|error| http_failed(error.code))?;
     match response.status {
         200 => {}
-        404 => return Err(not_found(&input, lookup(&input, base, send))),
-        _ => return Err(status_error(&response)),
+        404 => {
+            return Err(status_error(
+                &response,
+                crate::Access::Read,
+                Some(not_found(&input, lookup(&input, base, send))),
+            ));
+        }
+        _ => return Err(status_error(&response, crate::Access::Read, None)),
     }
 
     let value = serde_json::from_slice::<Value>(&response.body)
         .map_err(|_| invalid(&endpoint, Fault::NotJson))?;
     if let Value::Array(entries) = value {
-        return project_directory(&input.path, &entries, input.cli)
+        return project_directory(&input.path, &entries, input.cli.is_some())
+            .map(crate::Report::from)
             .map_err(|fault| invalid(&endpoint, fault));
     }
-    let mut projected = project_content(&input.path, &value, input.cli, &endpoint)?;
-    if input.cli && projected["type"] == "file" {
+    let mut report = project_content(&input.path, &value, input.cli.as_deref(), &endpoint)?;
+    let projected = &mut report.value;
+    if input.cli.is_some() && projected["type"] == "file" {
         let name = input.path.rsplit('/').next().unwrap_or_default();
         projected["name"] = json!(name);
         projected["gitSHA"] = projected["sha"].clone();
@@ -136,7 +144,7 @@ pub(crate) fn read(
         projected["gitUrl"] = value["git_url"].clone();
         projected["downloadUrl"] = value["download_url"].clone();
     }
-    Ok(projected)
+    Ok(report)
 }
 
 fn lookup(
@@ -161,7 +169,7 @@ fn lookup(
     match response.status {
         200 => {}
         404 => return Lookup::Unseen,
-        _ => return Lookup::Failed(status_error(&response)),
+        _ => return Lookup::Failed(status_error(&response, crate::Access::Read, None)),
     }
     let endpoint = format!("GET {route}");
     match repository(&input.repo, &response.body) {
@@ -272,9 +280,9 @@ fn project_directory(path: &str, raw: &[Value], cli: bool) -> Result<Value, Faul
 fn project_content(
     requested_path: &str,
     value: &Value,
-    cli: bool,
+    cli: Option<&str>,
     endpoint: &str,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let bad = |fault| invalid(endpoint, fault);
     let kind = text(value, "", "type").map_err(bad)?;
     let path = text(value, "", "path").map_err(bad)?;
@@ -301,7 +309,8 @@ fn project_content(
                 "type": kind,
                 "path": path,
                 "target": target,
-            }))
+            })
+            .into())
         }
         _ => Err(bad(Fault::Rejected(
             "type".to_owned(),
@@ -325,9 +334,9 @@ fn project_file(
     path: &str,
     sha: &str,
     size: Option<u64>,
-    cli: bool,
+    cli: Option<&str>,
     endpoint: &str,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let bad = |fault| invalid(endpoint, fault);
     match optional_text(value, "", "encoding").map_err(bad)? {
         Some("base64") => {}
@@ -356,14 +365,14 @@ fn project_file(
         ))
     })?;
 
-    let (encoding, mut text, kept) = match core::str::from_utf8(&bytes) {
+    let (encoding, text, kept) = match core::str::from_utf8(&bytes) {
         Ok(text) => {
             let (bounded, _) = truncate_text(text, MAX_CONTENT_OUT_BYTES);
             let kept = bounded.len();
             ("utf-8", bounded, kept)
         }
         Err(_) => {
-            if cli && bytes.len() > MAX_CONTENT_OUT_BYTES {
+            if cli.is_some() && bytes.len() > MAX_CONTENT_OUT_BYTES {
                 return Err(ProviderError::new(
                     "invalid-response",
                     format!(
@@ -377,11 +386,7 @@ fn project_file(
         }
     };
     let truncated = kept < bytes.len();
-    if cli && encoding == "utf-8" && truncated {
-        text.push_str(&crate::truncation_marker(kept, bytes.len()));
-    }
-
-    Ok(json!({
+    let mut report = crate::Report::from(json!({
         "type": "file",
         "path": path,
         "sha": sha,
@@ -389,7 +394,21 @@ fn project_file(
         "encoding": encoding,
         "content": text,
         "contentTruncated": truncated,
-    }))
+    }));
+    if encoding == "base64"
+        && cli.is_none_or(|fields| {
+            fields.is_empty() || fields.split(',').any(|field| field == "content")
+        })
+    {
+        report.add("this file is binary; printed as base64");
+    }
+    if truncated {
+        report.add(&format!(
+            "showing {kept} of {} bytes; a git clone has the whole file",
+            bytes.len()
+        ));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -483,14 +502,22 @@ mod tests {
     }
 
     #[test]
-    fn oversize_text_truncates_on_the_exact_boundary() {
+    fn native_oversize_text_reports_the_exact_byte_boundary() {
         let text = "a".repeat(crate::MAX_CONTENT_OUT_BYTES + 1);
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &text);
         let output = invoke_with(
             &capability("gh.content.read"),
             json!({"owner": "octo", "repo": "hello", "path": "big.txt"}),
             scripted(vec![step(
-                |_| {},
+                |req| {
+                    assert_eq!(
+                        req.uri,
+                        format!(
+                            "{}/repos/octo/hello/contents/big.txt",
+                            crate::GITHUB_API.as_str()
+                        )
+                    )
+                },
                 json_response(
                     200,
                     &json!({
@@ -508,6 +535,10 @@ mod tests {
 
         assert_eq!(output["contentTruncated"], true);
         assert_eq!(
+            output["note"],
+            "showing 196608 of 196609 bytes; a git clone has the whole file"
+        );
+        assert_eq!(
             output["content"].as_str().expect("string").len(),
             crate::MAX_CONTENT_OUT_BYTES
         );
@@ -523,7 +554,7 @@ mod tests {
             let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
             let output = invoke_with(
                 &capability("gh.content.read"),
-                json!({"owner":"octo","repo":"hello","path":"logo.bin","_cli":cli}),
+                json!({"owner":"octo","repo":"hello","path":"logo.bin","_cli":cli.then_some("")}),
                 scripted(vec![step(
                     move |request| {
                         assert_eq!(request.method, "GET");
@@ -555,6 +586,13 @@ mod tests {
         let typed = read(&big, false).expect("direct typed envelope keeps truncation metadata");
         assert_eq!(typed["contentTruncated"], true);
         assert_eq!(typed["encoding"], "base64");
+        assert_eq!(
+            typed["note"],
+            format!(
+                "this file is binary; printed as base64\nshowing {bound} of {} bytes; a git clone has the whole file",
+                big.len()
+            )
+        );
         let decoded = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             typed["content"].as_str().expect("base64 string"),
@@ -580,13 +618,10 @@ mod tests {
         assert_eq!(text_cli["encoding"], "utf-8");
         assert_eq!(text_cli["contentTruncated"], true);
         let rendered = text_cli["content"].as_str().expect("UTF-8 string");
+        assert_eq!(rendered, "é".repeat(bound / 2));
         assert_eq!(
-            rendered,
-            format!(
-                "{}\n[dekopon: truncated to {bound} bytes of {}]",
-                "é".repeat(bound / 2),
-                text.len()
-            )
+            text_cli["note"],
+            "showing 196608 of 196610 bytes; a git clone has the whole file"
         );
         let selection_input = json!({"_cliKind":"read-file"});
         let plain = crate::output::render("gh.content.read", &selection_input, &text_cli, "")
@@ -634,7 +669,7 @@ mod tests {
         let checked = Rc::clone(&seen);
         let output = invoke_with(
             &capability("gh.content.read"),
-            json!({"owner": "octo", "repo": "hello", "path": "db/migrate", "_cli": cli}),
+            json!({"owner": "octo", "repo": "hello", "path": "db/migrate", "_cli": cli.then_some("")}),
             scripted(vec![step(
                 move |request| {
                     assert_eq!(request.method, "GET");
@@ -694,7 +729,7 @@ mod tests {
         let counted = Rc::clone(&seen);
         let error = invoke_with(
             &capability("gh.content.read"),
-            json!({"owner": "octo", "repo": "hello", "path": "swagger.json", "_cli": true}),
+            json!({"owner": "octo", "repo": "hello", "path": "swagger.json", "_cli": ""}),
             scripted(vec![step(
                 move |request| {
                     counted.set(counted.get() + 1);
@@ -816,7 +851,7 @@ mod tests {
         assert_eq!(error.code(), "not-found");
         assert_eq!(
             error.message(),
-            "octo/hello is visible to this credential, but path src/gone.rs is not at ref feature/x (default branch main): check the path and the ref"
+            "HTTP 404: octo/hello is visible to this credential, but path src/gone.rs is not at ref feature/x (default branch main): check the path and the ref"
         );
 
         let error = counted(
@@ -832,7 +867,7 @@ mod tests {
         .expect_err("empty repository has no root");
         assert_eq!(
             error.message(),
-            "octo/hello is visible to this credential, but the repository root is not on the default branch main: check the path"
+            "HTTP 404: octo/hello is visible to this credential, but the repository root is not on the default branch main: check the path; GitHub says: This repository is empty."
         );
     }
 
@@ -849,13 +884,13 @@ mod tests {
         assert_eq!(error.code(), "not-found");
         assert_eq!(
             error.message(),
-            "this credential does not see repository octo/hello: check the owner and name, and the credential's repository access"
+            "HTTP 404: this credential does not see repository octo/hello: check the owner and name, and the credential's repository access"
         );
     }
 
     #[test]
     fn a_lookup_that_fails_another_way_keeps_the_ambiguous_answer_and_says_why() {
-        let ambiguous = "not found, or not visible to this credential; the repository lookup that would tell which failed: ";
+        let ambiguous = "HTTP 404: not found, or not visible to this credential; the repository lookup that would tell which failed: ";
         for (reply, cause) in [
             (
                 crate::testutil::response_with_headers(
@@ -863,11 +898,15 @@ mod tests {
                     &[("x-accepted-github-permissions", "metadata=read")],
                     &json!({}),
                 ),
-                "credential lacks a permission this call needs; GitHub accepts: metadata=read",
+                "HTTP 403: GitHub refused this call. This endpoint accepts: metadata=read. GitHub gave no reason.",
+            ),
+            (
+                json_response(429, &json!({})),
+                "HTTP 429: GitHub is throttling this login. It asks for at least one minute before the next request. Every agent on this login shares it.",
             ),
             (
                 json_response(500, &json!({})),
-                "endpoint returned an unexpected status",
+                "HTTP 500: GitHub failed, not your request; running it again may work",
             ),
             (
                 Err(dekopon_provider_sdk::provider::HttpError {
@@ -886,12 +925,18 @@ mod tests {
             ),
         ] {
             let error = counted(
-                vec![(READ, json_response(404, &json!({}))), (LOOKUP, reply)],
+                vec![(READ, json_response(404, &json!({"message":"Not Found"}))), (LOOKUP, reply)],
                 json!({"owner": "octo", "repo": "hello", "path": "src/gone.rs", "ref": "feature/x"}),
             )
             .expect_err("missing path fails");
             assert_eq!(error.code(), "not-found");
             assert_eq!(error.message(), format!("{ambiguous}{cause}"));
+            assert_eq!(
+                dekopon_provider_sdk::provider::Failure::code(&error)
+                    .status()
+                    .get(),
+                3
+            );
         }
     }
 

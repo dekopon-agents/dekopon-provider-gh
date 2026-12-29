@@ -27,7 +27,7 @@ pub(crate) fn fields(area: &str, verb: &str) -> Option<String> {
         ("cache", "list") => crate::caches::FIELDS,
         ("run", "list") => crate::actions::LIST_FIELDS,
         ("run", "view") => crate::actions::READ_FIELDS,
-        ("auth", "status") => "limit,remaining,reset,tokenExpiration,scopes",
+        ("auth", "status") => "limit,remaining,reset,limits,tokenExpiration,scopes",
         ("pr", "list" | "view") => PR,
         ("issue", "list" | "view") => ISSUE,
         ("repo", "view" | "list") => REPO,
@@ -166,7 +166,11 @@ pub(crate) fn render(
             let bucket = check["bucket"]
                 .as_str()
                 .ok_or_else(crate::invalid_response)?;
-            let printed_bucket = if bucket == "cancel" { "fail" } else { bucket };
+            let printed_bucket = if bucket == "cancel" {
+                "cancelled"
+            } else {
+                bucket
+            };
             text.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\n",
                 check["name"].as_str().ok_or_else(crate::invalid_response)?,
@@ -192,9 +196,18 @@ pub(crate) fn render(
             | "gh.search.commits"
     ) || (id == "gh.content.read" && input.get("_cliKind") == Some(&json!("read-dir")));
     if id == "gh.content.read" {
-        let expected = if list { "dir" } else { "file" };
-        if value["type"] != expected {
-            return Err(crate::invalid_response());
+        let path = value["path"].as_str().ok_or_else(crate::invalid_response)?;
+        let message = match (list, value["type"].as_str()) {
+            (true, Some("dir")) | (false, Some("file")) => None,
+            (false, Some("dir")) => Some(format!("{path} is a folder; use gh repo read-dir")),
+            (true, Some("file")) => Some(format!("{path} is a file; use gh repo read-file")),
+            (false, Some(kind @ ("symlink" | "submodule"))) => {
+                Some(format!("{path} is a {kind}, not a file"))
+            }
+            _ => return Err(crate::invalid_response()),
+        };
+        if let Some(message) = message {
+            return Err(ProviderError::new("invalid-request", message));
         }
     }
     let source = match id {
@@ -227,6 +240,39 @@ pub(crate) fn render(
             .ok_or_else(crate::invalid_response)?;
         return Ok(text.to_owned());
     }
+    if matches!(id, crate::ids::PR_READ | crate::ids::ISSUE_READ) {
+        let state = match source["state"]
+            .as_str()
+            .ok_or_else(crate::invalid_response)?
+        {
+            "OPEN" if source["isDraft"] == true => "DRAFT",
+            state => state,
+        };
+        let mut output = format!(
+            "title:\t{}\nstate:\t{state}\nauthor:\t{}\nurl:\t{}\n--\n{}\n",
+            source["title"]
+                .as_str()
+                .ok_or_else(crate::invalid_response)?,
+            source["author"]["login"].as_str().unwrap_or("-"),
+            source["url"].as_str().unwrap_or("-"),
+            source["body"].as_str().unwrap_or(""),
+        );
+        if input["comments"] == true {
+            for comment in source["comments"]
+                .as_array()
+                .ok_or_else(crate::invalid_response)?
+            {
+                output.push_str(comment["author"]["login"].as_str().unwrap_or(""));
+                output.push('\t');
+                output.push_str(&crate::marked_text(
+                    comment["body"].as_str().unwrap_or(""),
+                    crate::MAX_PR_BODY_OUT_BYTES,
+                ));
+                output.push('\n');
+            }
+        }
+        return Ok(output);
+    }
     let rows = if list {
         source
             .as_array()
@@ -257,8 +303,6 @@ pub(crate) fn render(
                 output.push('\n');
                 continue;
             }
-            "gh.pull-request.read" => &["title", "body"],
-            "gh.issue.read" => &["title", "body"],
             "gh.content.read" => &["name", "type", "size"],
             _ => return Err(crate::invalid_input()),
         };
@@ -273,6 +317,7 @@ pub(crate) fn render(
             };
             match value {
                 Value::String(text) => output.push_str(text),
+                Value::Null if *field == "headRefName" => output.push('-'),
                 Value::Null => {}
                 Value::Array(items) => output.push_str(
                     &items
@@ -285,20 +330,6 @@ pub(crate) fn render(
             }
         }
         output.push('\n');
-        if input["comments"] == true && matches!(id, "gh.pull-request.read" | "gh.issue.read") {
-            for comment in row["comments"]
-                .as_array()
-                .ok_or_else(crate::invalid_response)?
-            {
-                output.push_str(comment["author"]["login"].as_str().unwrap_or(""));
-                output.push('\t');
-                output.push_str(&crate::marked_text(
-                    comment["body"].as_str().unwrap_or(""),
-                    crate::MAX_PR_BODY_OUT_BYTES,
-                ));
-                output.push('\n');
-            }
-        }
     }
     if cut_listing {
         output.push_str(&format!("[dekopon: {DIR_CAP_SENTENCE}]\n"));
@@ -489,7 +520,7 @@ mod tests {
             ("forbidden", 3),
             ("not-found", 3),
             ("unprocessable", 3),
-            ("rate-limited", 3),
+            ("rate-limited", 75),
             ("http-failed", 3),
             ("usage", 2),
         ] {

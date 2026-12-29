@@ -42,6 +42,7 @@ pub fn repository_node(
         &variables,
         base,
         send,
+        Ok,
     )?;
     let node = data.repository;
     if node.id.is_empty() || node.id.len() > 256 || node.id.chars().any(char::is_control) {
@@ -50,25 +51,32 @@ pub fn repository_node(
     Ok(node)
 }
 
-pub(crate) fn execute<V: Serialize, T: serde::de::DeserializeOwned>(
+pub(crate) fn execute<V: Serialize, T: serde::de::DeserializeOwned, R>(
     document: &str,
     variables: &V,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<T, ProviderError> {
-    serde_json::from_value(request(document, variables, base, send)?.complete()?)
-        .map_err(|_| crate::invalid_response())
+    confirm: impl FnOnce(T) -> Result<R, ProviderError>,
+) -> Result<R, ProviderError> {
+    request(document, variables, base, send, |envelope| {
+        let data =
+            serde_json::from_value(envelope.complete()?).map_err(|_| crate::invalid_response())?;
+        confirm(data)
+    })
 }
 
-pub(crate) fn request<V: Serialize>(
+pub(crate) fn request<V: Serialize, T>(
     document: &str,
     variables: &V,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Envelope, ProviderError> {
+    read: impl FnOnce(Envelope) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
     let body = json!({"query":document,"variables":variables});
     let request = crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
-    crate::decode(&post(document, request, send)?.body)
+    post(document, request, send, |response| {
+        read(Envelope::decode(response)?)
+    })
 }
 
 pub(crate) fn api_base(base: &Base) -> Result<Base, ProviderError> {
@@ -80,25 +88,31 @@ pub(crate) fn api_base(base: &Base) -> Result<Base, ProviderError> {
     }
 }
 
-pub(crate) fn post(
+pub(crate) fn post<T>(
     document: &str,
     request: Request,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Response, ProviderError> {
+    read: impl FnOnce(&Response) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
+    let access = if mentions_mutation(document) {
+        crate::Access::Write
+    } else {
+        crate::Access::Read
+    };
     let response = send(request).map_err(|error| {
-        if mentions_mutation(document) {
+        if access == crate::Access::Write {
             crate::write_failed(error.code)
         } else {
             crate::http_failed(error.code)
         }
     })?;
     if response.status != 200 {
-        return Err(crate::status_error(&response));
+        return Err(crate::status_error(&response, access, None));
     }
-    Ok(response)
+    access.reply(|| read(&response))
 }
 
-fn mentions_mutation(document: &str) -> bool {
+pub(crate) fn mentions_mutation(document: &str) -> bool {
     document
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|word| word == "mutation")
@@ -127,7 +141,26 @@ pub(crate) fn reported(errors: &[serde_json::Value]) -> ProviderError {
     ProviderError::new("graphql-error", message)
 }
 
+pub(crate) fn check_rate_limit(
+    response: &Response,
+    errors: &[serde_json::Value],
+) -> Result<(), ProviderError> {
+    if errors
+        .iter()
+        .any(|error| matches!(error["type"].as_str(), Some("RATE_LIMIT" | "RATE_LIMITED")))
+    {
+        return Err(crate::rate_limited(response));
+    }
+    Ok(())
+}
+
 impl Envelope {
+    pub(crate) fn decode(response: &Response) -> Result<Self, ProviderError> {
+        let envelope: Self = crate::decode(&response.body)?;
+        check_rate_limit(response, &envelope.errors)?;
+        Ok(envelope)
+    }
+
     pub(crate) fn complete(self) -> Result<serde_json::Value, ProviderError> {
         if !self.errors.is_empty() {
             return Err(reported(&self.errors));

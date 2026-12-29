@@ -6,29 +6,41 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(crate) const MAX_CACHE_DELETES: usize = 20;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    Permission,
+    RepositoryNotVisible,
     NotFound,
     Conflict,
-    Validation,
-    RateLimit,
     Incomplete,
+    IncompleteCacheList,
+    TooManyCaches(usize),
 }
 impl From<Outcome> for ProviderError {
     fn from(value: Outcome) -> Self {
         let (code, message) = match value {
-            Outcome::Permission => (
+            Outcome::RepositoryNotVisible => (
                 "forbidden",
-                "repository is invisible or Actions permission is insufficient",
+                "repository not found or not visible to this login",
             ),
             Outcome::NotFound => ("not-found", "Actions target was not found"),
             Outcome::Conflict => (
                 "actions-conflict",
                 "operation does not apply to the observed target state",
             ),
-            Outcome::Validation => ("unprocessable", "GitHub rejected the workflow inputs"),
-            Outcome::RateLimit => ("rate-limited", "Actions rate limit is exhausted"),
+            Outcome::IncompleteCacheList => (
+                "incomplete-results",
+                "the cache list could not be read whole; nothing was deleted",
+            ),
+            Outcome::TooManyCaches(count) => {
+                return Self::new(
+                    "incomplete-results",
+                    format!(
+                        "{count} caches match; at most {MAX_CACHE_DELETES} per call. Nothing was deleted."
+                    ),
+                );
+            }
             Outcome::Incomplete => (
                 "incomplete-results",
                 "Actions discovery is incomplete; no further writes attempted",
@@ -37,22 +49,18 @@ impl From<Outcome> for ProviderError {
         Self::new(code, message)
     }
 }
-pub(crate) fn status(response: &Response, repository: bool) -> Option<Outcome> {
-    match response.status {
-        403 if crate::rate_limit_exhausted(response)
-            || crate::header_text(response, "retry-after")
-                .is_some_and(|v| !v.trim().is_empty()) =>
-        {
-            Some(Outcome::RateLimit)
-        }
-        403 => Some(Outcome::Permission),
-        404 if repository => Some(Outcome::Permission),
+pub(crate) fn refused(
+    response: &Response,
+    access: crate::Access,
+    repository: bool,
+) -> ProviderError {
+    let specific = match response.status {
+        404 if repository => Some(Outcome::RepositoryNotVisible),
         404 => Some(Outcome::NotFound),
         409 => Some(Outcome::Conflict),
-        422 => Some(Outcome::Validation),
-        429 => Some(Outcome::RateLimit),
         _ => None,
-    }
+    };
+    crate::status_error(response, access, specific.map(ProviderError::from))
 }
 pub(crate) fn get(
     reads: &mut Reads<'_>,
@@ -64,9 +72,7 @@ pub(crate) fn get(
 }
 fn decoded(response: &Response, repository: bool) -> Result<Value, ProviderError> {
     if response.status != 200 {
-        return Err(status(response, repository)
-            .map(ProviderError::from)
-            .unwrap_or_else(|| crate::status_error(response)));
+        return Err(refused(response, crate::Access::Read, repository));
     }
     crate::decode(&response.body)
 }
@@ -110,9 +116,7 @@ pub(crate) fn write(
     if response.status == expected {
         return Ok(());
     }
-    Err(status(&response, false)
-        .map(ProviderError::from)
-        .unwrap_or_else(|| crate::status_error(&response)))
+    Err(refused(&response, crate::Access::Write, false))
 }
 pub(crate) fn repository(reads: &mut Reads<'_>, root: &str) -> Result<Value, ProviderError> {
     let value = get(reads, root, true)?;
@@ -240,14 +244,25 @@ pub(crate) fn run(
             "run head differs from expected SHA",
         ));
     }
-    let completed = run["status"] == "completed";
+    let status = run["status"].as_str().ok_or_else(invalid_response)?;
+    let number = input.run_id.0;
+    let conflict = |message| ProviderError::new("actions-conflict", message);
     if input.failed && run["conclusion"] == "success" {
-        return Err(Outcome::Conflict.into());
+        return Err(conflict(format!(
+            "run {number} succeeded; no failed jobs to rerun"
+        )));
     }
-    if ((id == crate::ids::RUN_CANCEL || id == crate::ids::RUN_FORCE_CANCEL) && completed)
-        || ((id == crate::ids::RUN_RERUN || id == crate::ids::RUN_DELETE) && !completed)
+    if status == "completed" && matches!(id, crate::ids::RUN_CANCEL | crate::ids::RUN_FORCE_CANCEL)
     {
-        return Err(Outcome::Conflict.into());
+        let conclusion = run["conclusion"].as_str().ok_or_else(invalid_response)?;
+        return Err(conflict(format!(
+            "run {number} already completed ({conclusion}); nothing to cancel"
+        )));
+    }
+    if status != "completed" && matches!(id, crate::ids::RUN_RERUN | crate::ids::RUN_DELETE) {
+        return Err(conflict(format!(
+            "run {number} is {status}; wait for completion before trying again"
+        )));
     }
     let (method, target, expected, body) = match id {
         crate::ids::RUN_CANCEL => ("POST", format!("{path}/cancel"), 202, None),
@@ -265,7 +280,11 @@ pub(crate) fn run(
                     return Err(invalid_response());
                 }
                 if raw["status"] != "completed" {
-                    return Err(Outcome::Conflict.into());
+                    let state = actions::text(&raw, "status", 64)?.replace('\n', " ");
+                    return Err(conflict(format!(
+                        "job {} is {state}; wait for completion before rerunning",
+                        job.0
+                    )));
                 }
                 format!("{job_path}/rerun")
             } else {
@@ -452,25 +471,27 @@ mod tests {
     }
     #[test]
     fn native_actions_outcomes_match_variants_without_printed_error_dispatch() {
-        for (code, repository, expected) in [
-            (403, false, Outcome::Permission),
-            (404, true, Outcome::Permission),
-            (404, false, Outcome::NotFound),
-            (409, false, Outcome::Conflict),
-            (422, false, Outcome::Validation),
-            (429, false, Outcome::RateLimit),
+        use dekopon_provider_sdk::provider::Failure;
+        for (status, repository, code, exit) in [
+            (403, false, "forbidden", 3),
+            (404, true, "forbidden", 3),
+            (404, false, "not-found", 3),
+            (409, false, "actions-conflict", 3),
+            (422, false, "unprocessable", 3),
+            (429, false, "rate-limited", 75),
+            (502, false, "write-outcome-unknown", 5),
         ] {
-            assert_eq!(
-                status(
-                    &Response {
-                        status: code,
-                        headers: vec![],
-                        body: vec![]
-                    },
-                    repository
-                ),
-                Some(expected)
+            let error = refused(
+                &Response {
+                    status,
+                    headers: vec![],
+                    body: vec![],
+                },
+                crate::Access::Write,
+                repository,
             );
+            assert_eq!(error.code(), code);
+            assert_eq!(Failure::code(&error).status().get(), exit);
         }
     }
 }

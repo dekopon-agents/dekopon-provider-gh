@@ -51,17 +51,17 @@ command	send-telemetry	X6
 command	copilot	W12	remove:bool	pass-through
 flag	auth status	X3	hostname/h:value
 flag	auth status	X2	show-token/t:bool
-flag	auth status	X7	jq/q:value template:value
-flag	api	X1	hostname:value method/X:value header/H:value preview/p:value include/i:bool template/t:value jq/q:value cache:value verbose:bool allow-escape-sequences:bool
+flag	auth status	X7	template:value
+flag	api	X1	hostname:value method/X:value header/H:value preview/p:value include/i:bool template/t:value cache:value verbose:bool allow-escape-sequences:bool
 flag	issue comment	W2	editor/e:bool
 flag	issue comment	W5	web/w:bool
 flag	issue list	W5	web/w:bool		ls
-flag	issue list	X7	jq/q:value template/t:value
+flag	issue list	X7	template/t:value
 flag	issue view	W5	web/w:bool
-flag	issue view	X7	jq/q:value template/t:value
+flag	issue view	X7	template/t:value
 flag	pr checks	W5	web/w:bool
 flag	pr checks	W6	watch:bool fail-fast:bool interval/i:value
-flag	pr checks	X7	jq/q:value template/t:value
+flag	pr checks	X7	template/t:value
 flag	pr create	W2	editor/e:bool		new
 flag	pr create	W5	web/w:bool
 flag	pr create	W1	fill/f:bool fill-first:bool fill-verbose:bool
@@ -69,31 +69,31 @@ flag	pr create	W8	recover:value
 flag	pr diff	W2	color:value
 flag	pr diff	W5	web/w:bool
 flag	pr list	W5	web/w:bool		ls
-flag	pr list	X7	jq/q:value template/t:value
+flag	pr list	X7	template/t:value
 flag	pr view	W5	web/w:bool
-flag	pr view	X7	jq/q:value template/t:value
-flag	repo list	X7	jq/q:value template/t:value		ls
-flag	repo read-dir	X7	jq/q:value template/t:value
+flag	pr view	X7	template/t:value
+flag	repo list	X7	template/t:value		ls
+flag	repo read-dir	X7	template/t:value
 flag	repo read-file	W8	clobber:bool
-flag	repo read-file	X7	jq/q:value template/t:value
+flag	repo read-file	X7	template/t:value
 flag	repo view	W5	web/w:bool
-flag	repo view	X7	jq/q:value template/t:value
-flag	run list	X7	jq/q:value template/t:value		ls
+flag	repo view	X7	template/t:value
+flag	run list	X7	template/t:value		ls
 flag	run view	W5	web/w:bool
-flag	run view	X7	jq/q:value template/t:value
-flag	workflow list	X7	jq/q:value template/t:value		ls
+flag	run view	X7	template/t:value
+flag	workflow list	X7	template/t:value		ls
 flag	workflow view	W5	web/w:bool
-flag	cache list	X7	jq/q:value template/t:value		ls
+flag	cache list	X7	template/t:value		ls
 flag	search code	W5	web/w:bool
-flag	search code	X7	jq/q:value template/t:value
+flag	search code	X7	template/t:value
 flag	search commits	W5	web/w:bool
-flag	search commits	X7	jq/q:value template/t:value
+flag	search commits	X7	template/t:value
 flag	search issues	W5	web/w:bool
-flag	search issues	X7	jq/q:value template/t:value
+flag	search issues	X7	template/t:value
 flag	search prs	W5	web/w:bool
-flag	search prs	X7	jq/q:value template/t:value
+flag	search prs	X7	template/t:value
 flag	search repos	W5	web/w:bool
-flag	search repos	X7	jq/q:value template/t:value
+flag	search repos	X7	template/t:value
 flag	accessibility	W5	web/w:bool		a11y
 flag	issue comment	W8-upload	attach:value
 flag	pr create	W8-upload	attach:value
@@ -153,7 +153,7 @@ absent	issue transfer	-
 absent	issue unlock	-
 absent	issue unpin	-
 absent	pr close	-
-absent	pr comment	-
+absent	pr comment	R2
 absent	pr lock	-
 absent	pr ready	-
 absent	pr reopen	-

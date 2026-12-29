@@ -5,6 +5,35 @@ use dekopon_provider_sdk::provider::{HttpError, Request, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(crate) const BRANCH_FIELDS: [&str; 4] =
+    ["headRefName", "headRefOid", "baseRefName", "baseRefOid"];
+
+pub(crate) fn check_pr_fields(
+    input: &serde_json::Map<String, Value>,
+    fields: &str,
+) -> Result<(), ProviderError> {
+    let Some(flag) = ["search", "app"]
+        .into_iter()
+        .find(|key| input.get(*key).is_some_and(Value::is_string))
+    else {
+        return Ok(());
+    };
+    let unavailable = fields
+        .split(',')
+        .filter(|field| BRANCH_FIELDS.contains(field))
+        .collect::<Vec<_>>()
+        .join(",");
+    if !unavailable.is_empty() {
+        return Err(ProviderError::new(
+            "usage",
+            format!(
+                "gh pr list --{flag} doesn't return {unavailable}; use gh pr view N -R OWNER/REPO --json {unavailable}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Input {
@@ -36,8 +65,8 @@ pub(crate) fn run(
     value: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
-    crate::qualifiers::validate(command, &value).map_err(|_| invalid_input())?;
+) -> Result<crate::Report, ProviderError> {
+    crate::qualifiers::validate_input(command, &value)?;
     let input: Input = serde_json::from_value(value.clone()).map_err(|_| invalid_input())?;
     crate::validate_login(&input.owner)?;
     crate::validate_repo(&input.repo)?;
@@ -148,36 +177,39 @@ pub(crate) fn run(
             || input.label.is_some()
     });
     let fields = input.cli.as_deref().unwrap_or("");
-    let project = |raw: Value| -> Result<Option<Value>, ProviderError> {
+    if pr && search {
+        check_pr_fields(value.as_object().ok_or_else(invalid_input)?, fields)?;
+    }
+    let eligible = |raw: &Value| {
         if !pr && !raw["pull_request"].is_null() {
-            return Ok(None);
+            return false;
         }
         if search
             && numeric_milestone
                 .is_some_and(|number| raw["milestone"]["number"].as_u64() != Some(number))
         {
-            return Ok(None);
+            return false;
         }
         if !search && pr {
             if state == "merged" && raw["merged_at"].is_null() && raw["merged"] != true {
-                return Ok(None);
+                return false;
             }
             if input
                 .head
                 .as_deref()
                 .is_some_and(|head| raw["head"]["ref"].as_str() != Some(head))
             {
-                return Ok(None);
+                return false;
             }
             if input.draft.is_some_and(|draft| raw["draft"] != draft) {
-                return Ok(None);
+                return false;
             }
             if input.author.as_deref().is_some_and(|author| {
                 !raw["user"]["login"]
                     .as_str()
                     .is_some_and(|login| login.eq_ignore_ascii_case(author))
             }) {
-                return Ok(None);
+                return false;
             }
             if input.assignee.as_deref().is_some_and(|assignee| {
                 !raw["assignees"].as_array().is_some_and(|users| {
@@ -188,7 +220,7 @@ pub(crate) fn run(
                     })
                 })
             }) {
-                return Ok(None);
+                return false;
             }
             if input.label.as_ref().is_some_and(|labels| {
                 labels.iter().any(|label| {
@@ -201,86 +233,107 @@ pub(crate) fn run(
                     })
                 })
             }) {
-                return Ok(None);
+                return false;
             }
         }
-        if pr && !search {
+        true
+    };
+    let show_time = input.cli.is_none() || fields.split(',').any(|field| field == "mergedAt");
+    let show_state = fields.split(',').any(|field| field == "state");
+    let mut missing_merge_time = false;
+    let kind = if pr && search {
+        crate::RepositoryList::PullRequestSearch
+    } else if pr {
+        crate::RepositoryList::PullRequests
+    } else {
+        crate::RepositoryList::Issues
+    };
+    let project = |raw: Value| {
+        if let crate::RepositoryList::PullRequests = kind {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
-            return crate::pulls::cli_pull(&pull, &raw, fields).map(Some);
+            return crate::pulls::cli_pull(&pull, &raw);
         }
         let issue = serde_json::from_value::<crate::issues::RawIssue>(raw.clone())
             .map_err(|_| invalid_response())?;
-        let mut row = crate::issues::cli_issue(&issue, &raw, fields)?;
+        let mut row = crate::issues::cli_issue(&issue, &raw)?;
         if pr {
             row["isDraft"] = raw["draft"].clone();
-            row["state"] = json!(if !raw["pull_request"]["merged_at"].is_null() {
-                "MERGED"
-            } else if raw["state"] == "closed" {
-                "CLOSED"
-            } else {
-                "OPEN"
-            });
+            let merged_at = raw["pull_request"].get("merged_at");
+            missing_merge_time |=
+                merged_at.is_none() && (show_time || (show_state && row["state"] == "CLOSED"));
+            row["mergedAt"] = json!(merged_at);
         }
-        Ok(Some(row))
+        Ok(row)
     };
-    let rows = if input.cli.is_some() {
+    let extract = |body: &[u8]| {
+        if search {
+            crate::Page::search(body)
+        } else {
+            crate::decode(body).map(crate::Page::plain)
+        }
+    };
+    let mut report = if let Some(fields) = input.cli.as_deref() {
         if input.page.is_some() || input.per_page.is_some() {
             return Err(invalid_input());
         }
-        crate::collect_pages_with(
+        let pages = crate::collect_pages_with(
             send,
             base,
             &path,
             crate::Listing {
+                max_pages: crate::MAX_LIST_REQUESTS,
                 limit: input.limit.unwrap_or(30),
                 projection,
+                eligible,
                 accept: crate::ACCEPT_JSON,
             },
-            |body| {
-                let raw: Value = crate::decode(body)?;
-                response_items(raw, search)
-            },
+            extract,
             |row| row["id"].as_u64().map(|id| id.to_string()),
             project,
-        )?
+        )?;
+        pages.repository(
+            kind,
+            &input.owner,
+            &input.repo,
+            crate::RepositoryOutput::Cli(fields),
+        )
     } else {
         let (page, per_page) = crate::validate_page(input.page, input.per_page)?;
-        let uri = crate::url(
-            base,
-            &format!("{path}&page={page}&per_page={}", per_page.unwrap_or(20)),
-        )?;
+        let per_page = per_page.unwrap_or(20);
+        let uri = crate::url(base, &format!("{path}&page={page}&per_page={per_page}"))?;
         let response = crate::send_get(send, uri, crate::ACCEPT_JSON)?;
-        let raw: Value = crate::decode(&response.body)?;
-        response_items(raw, search)?
+        let next = crate::has_next_link(&response);
+        let raw = extract(&response.body)?;
+        let more = if raw.incomplete {
+            crate::More::Early
+        } else if !next && raw.items.len() < per_page as usize {
+            let offset = (page - 1) * per_page;
+            crate::More::exhausted(raw.total, offset as usize + raw.items.len())
+        } else {
+            projection.remaining(false, next, raw.total)
+        };
+        let rows = raw
+            .items
             .into_iter()
             .take(crate::MAX_LIST_ITEMS)
+            .filter(eligible)
             .map(project)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        crate::Pages { rows, more }.repository(
+            kind,
+            &input.owner,
+            &input.repo,
+            crate::RepositoryOutput::Direct { page, next },
+        )
     };
-    Ok(if pr {
-        json!({"pullRequests":rows})
-    } else {
-        json!({"issues":rows})
-    })
-}
-
-fn response_items(raw: Value, search: bool) -> Result<Vec<Value>, ProviderError> {
-    if search {
-        if raw["incomplete_results"] != false {
-            return Err(ProviderError::new(
-                "incomplete-results",
-                "search indexing is incomplete; results are not exhaustive",
-            ));
+    if pr && search {
+        if fields.is_empty() && report.value["pullRequests"].get(0).is_some() {
+            report.add("GitHub's search doesn't return branch names");
         }
-        raw["items"]
-            .as_array()
-            .cloned()
-            .ok_or_else(invalid_response)
-    } else {
-        raw.as_array().cloned().ok_or_else(invalid_response)
+        if missing_merge_time {
+            report.add("GitHub's search didn't say when these were merged");
+        }
     }
+    Ok(report)
 }

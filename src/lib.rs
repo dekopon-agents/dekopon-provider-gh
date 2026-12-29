@@ -24,6 +24,7 @@
 //! component bindings contain `unsafe` by construction. No hand-written code here is unsafe.
 
 use crate::error::ProviderError;
+use crate::report::{More, Pages, Report, RepositoryList, RepositoryOutput};
 use dekopon_provider_sdk::CapabilityId;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{Header, HttpError, HttpErrorCode, Request, Response, method};
@@ -48,6 +49,7 @@ mod graphql_api;
 mod guides;
 mod issue_comments;
 mod issues;
+mod jq;
 mod labels;
 mod list_filters;
 mod logs;
@@ -56,6 +58,7 @@ mod pr_view;
 mod proposals;
 mod pulls;
 mod qualifiers;
+mod report;
 mod repos;
 mod reviews;
 mod search;
@@ -278,27 +281,28 @@ where
     let send: &mut dyn FnMut(Request) -> Result<Response, HttpError> = &mut send;
     let base = &GITHUB_API;
     match capability.as_str() {
-        ids::CACHE_DELETE => caches::run(ids::CACHE_DELETE, input, base, send),
-        ids::CACHE_LIST => caches::run(ids::CACHE_LIST, input, base, send),
-        ids::WORKFLOW_DISABLE => workflows::run(ids::WORKFLOW_DISABLE, input, base, send),
-        ids::WORKFLOW_ENABLE => workflows::run(ids::WORKFLOW_ENABLE, input, base, send),
-        ids::WORKFLOW_RUN => workflows::run(ids::WORKFLOW_RUN, input, base, send),
-        ids::WORKFLOW_READ => workflows::run(ids::WORKFLOW_READ, input, base, send),
-        ids::WORKFLOW_LIST => workflows::run(ids::WORKFLOW_LIST, input, base, send),
+        id @ (ids::CACHE_DELETE | ids::CACHE_LIST) => {
+            caches::run(id, input, base, send).and_then(Report::complete)
+        }
+        id @ (ids::WORKFLOW_DISABLE
+        | ids::WORKFLOW_ENABLE
+        | ids::WORKFLOW_RUN
+        | ids::WORKFLOW_READ
+        | ids::WORKFLOW_LIST) => workflows::run(id, input, base, send).and_then(Report::complete),
         ids::RUN_DELETE => action_writes::run(ids::RUN_DELETE, input, base, send),
         ids::RUN_RERUN => action_writes::run(ids::RUN_RERUN, input, base, send),
         ids::RUN_FORCE_CANCEL => action_writes::run(ids::RUN_FORCE_CANCEL, input, base, send),
         ids::RUN_CANCEL => action_writes::run(ids::RUN_CANCEL, input, base, send),
-        ids::RUN_LIST => actions::list(input, base, send),
-        ids::RUN_READ => actions::read(input, base, send),
-        ids::CONTENT_READ => content::read(input, base, send),
+        ids::RUN_LIST => actions::list(input, base, send).and_then(Report::complete),
+        ids::RUN_READ => actions::read(input, base, send).and_then(Report::complete),
+        ids::CONTENT_READ => content::read(input, base, send).and_then(Report::complete),
         ids::BRANCH_CREATE => proposals::branch(input, base, send),
         ids::COMMIT_CREATE => proposals::commit(input, base, send),
         ids::PR_CREATE => proposals::pull(input, base, send),
         ids::CONTENT_WRITE => content_write::write(input, base, send),
-        ids::PR_LIST => pulls::list(input, base, send),
-        ids::PR_LINKED => pulls::read_linked(input, base, send),
-        ids::PR_READ => pulls::read(input, base, send),
+        ids::PR_LIST => pulls::list(input, base, send).and_then(Report::complete),
+        ids::PR_LINKED => pulls::read_linked(input, base, send).and_then(Report::complete),
+        ids::PR_READ => pulls::read(input, base, send).and_then(Report::complete),
         ids::PR_DIFF => pulls::diff(input, base, send),
         ids::PR_STATUS => pulls::status(input, base, send),
         ids::PR_APPROVE => reviews::approve(input, base, send),
@@ -306,19 +310,21 @@ where
         ids::PR_REQUEST_CHANGES => reviews::request_changes(input, base, send),
         ids::PR_MERGE => reviews::merge(input, base, send),
         ids::REPO_READ => repos::repo(input, base, send),
-        ids::REPO_LIST => repos::list(input, base, send),
+        ids::REPO_LIST => repos::list(input, base, send).and_then(Report::complete),
         ids::SEARCH_PRS
         | ids::SEARCH_ISSUES
         | ids::SEARCH_REPOS
         | ids::SEARCH_CODE
-        | ids::SEARCH_COMMITS => search::run(capability.as_str(), input, base, send),
+        | ids::SEARCH_COMMITS => {
+            search::run(capability.as_str(), input, base, send).and_then(Report::complete)
+        }
         ids::BRANCH_READ => repos::branch(input, base, send),
-        ids::COMMIT_READ => repos::commit(input, base, send),
+        ids::COMMIT_READ => repos::commit(input, base, send).and_then(Report::complete),
         ids::USER_READ => repos::user(input, base, send),
         ids::USER_SELF_READ => repos::self_user(input, base, send),
         ids::AUTH_STATUS => auth::status(input, base, send),
-        ids::ISSUE_READ => issues::read(input, base, send),
-        ids::ISSUE_LIST => issues::list(input, base, send),
+        ids::ISSUE_READ => issues::read(input, base, send).and_then(Report::complete),
+        ids::ISSUE_LIST => issues::list(input, base, send).and_then(Report::complete),
         ids::ISSUE_COMMENT_EDIT => issue_comments::edit(input, base, send),
         ids::ISSUE_COMMENT_DELETE => issue_comments::delete(input, base, send),
         ids::ISSUE_COMMENT_EDIT_OR_CREATE => issue_comments::edit_or_create(input, base, send),
@@ -775,7 +781,7 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
 
 fn search_schema(id: &str) -> Value {
     let mut properties = json!({
-        "query": {"type": "string", "minLength": 1, "maxLength": 512},
+        "query": {"type": "string", "minLength": 1, "maxLength": qualifiers::MAX_QUERY_BYTES},
         "owner": {"type": "string", "maxLength": MAX_OWNER_BYTES},
     });
     if id != ids::SEARCH_REPOS {
@@ -939,9 +945,29 @@ fn validate_path(value: &str) -> Result<(), ProviderError> {
     Ok(())
 }
 
-fn validate_body(value: &str) -> Result<(), ProviderError> {
+fn validate_message(value: &str) -> Result<(), ProviderError> {
     if value.is_empty() || value.len() > MAX_BODY_IN_BYTES {
         return Err(invalid_input());
+    }
+    Ok(())
+}
+
+fn validate_body(value: &str) -> Result<(), ProviderError> {
+    if value.is_empty() {
+        return Err(invalid_input());
+    }
+    validate_body_size(value)
+}
+
+fn validate_body_size(value: &str) -> Result<(), ProviderError> {
+    if value.len() > MAX_BODY_IN_BYTES {
+        return Err(ProviderError::new(
+            "invalid-input",
+            format!(
+                "body is {} bytes; the limit is {MAX_BODY_IN_BYTES}",
+                value.len()
+            ),
+        ));
     }
     Ok(())
 }
@@ -1056,64 +1082,135 @@ fn send_get(
     let response =
         send(github_request(method::GET, uri, accept)?).map_err(|error| http_failed(error.code))?;
     if response.status != 200 {
-        return Err(status_error(&response));
+        return Err(status_error(&response, Access::Read, None));
     }
     Ok(response)
 }
 
-fn view_items(
+fn view_comments(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
     path: &str,
-    required: &[&str],
-) -> Result<Vec<Value>, ProviderError> {
+    report: &mut Report,
+) -> Result<(), ProviderError> {
     let response = send_get(send, url(base, path)?, ACCEPT_JSON)?;
-    if header_values(&response, "link").next().is_some() {
-        return Err(invalid_response());
-    }
     let items = decode::<Vec<Value>>(&response.body)?;
-    if items.len() > 100
-        || items
-            .iter()
-            .any(|item| required.iter().any(|key| item[*key].is_null()))
-    {
+    if items.len() > MAX_REST_PAGE || items.iter().any(|item| item["created_at"].is_null()) {
         return Err(invalid_response());
     }
-    Ok(items)
+    if has_next_link(&response) {
+        report.first_page("comments", items.len());
+    }
+    report.value["comments"] = Value::Array(items.into_iter().map(|comment| json!({
+        "author": comment["user"]["login"].as_str().map(|login| json!({"login": login})),
+        "body": comment["body"], "createdAt": comment["created_at"]
+    })).collect());
+    Ok(())
 }
 
-/// Maps a non-success GitHub status to a stable, model-safe error code.
-fn status_error(response: &Response) -> ProviderError {
-    match response.status {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
+fn refusal(response: &Response) -> Value {
+    serde_json::from_slice(&response.body).unwrap_or(Value::Null)
+}
+
+fn status_error(
+    response: &Response,
+    access: Access,
+    specific: Option<ProviderError>,
+) -> ProviderError {
+    let status = response.status;
+    if access == Access::Write && (!(400..=499).contains(&status) || matches!(status, 408 | 499)) {
+        return ProviderError::unconfirmed(format_args!("HTTP {status}"));
+    }
+    if status == 429 {
+        return rate_limited(response);
+    }
+    if (300..400).contains(&status) {
+        return specific
+            .unwrap_or_else(|| ProviderError::redirected("unexpected-status"))
+            .http(status, None);
+    }
+    let body = refusal(response);
+    if status == 403
+        && (rate_limit_exhausted(response)
+            || header_text(response, "retry-after").is_some()
+            || body["message"]
+                .as_str()
+                .is_some_and(|text| text.to_ascii_lowercase().contains("rate limit")))
+    {
+        return rate_limited(response);
+    }
+    let mut why = reason(&body);
+    let error = specific.unwrap_or_else(|| match status {
         401 => ProviderError::new(
             "unauthorized",
             "credential rejected: expired, revoked or malformed",
         ),
-        403 if rate_limit_exhausted(response) || header_text(response, "retry-after").is_some() => {
-            rate_limited(response)
-        }
-        403 => forbidden(response),
+        403 => ProviderError::new("forbidden", forbidden(response)),
         404 => ProviderError::new("not-found", "not found, or not visible to this credential"),
         422 => ProviderError::new("unprocessable", "endpoint refused the request as invalid"),
-        429 => rate_limited(response),
-        _ => unexpected_status(),
+        400..=499 => ProviderError::new("unexpected-status", "GitHub refused this call."),
+        500..=599 => match rate_limit_number(response, "retry-after") {
+            Some(seconds) => ProviderError::retry_after(seconds),
+            None => ProviderError::new(
+                "unexpected-status",
+                "GitHub failed, not your request; running it again may work",
+            ),
+        },
+        _ => ProviderError::new(
+            "unexpected-status",
+            "GitHub returned an unexpected HTTP status",
+        ),
+    });
+    if status == 404 && why.as_deref() == Some("Not Found") {
+        why = None;
+    } else if (400..=499).contains(&status) && why.is_none() {
+        return error.http(status, Some("GitHub gave no reason."));
     }
+    error.http(
+        status,
+        why.map(|text| format!("GitHub says: {text}")).as_deref(),
+    )
 }
 
-fn forbidden(response: &Response) -> ProviderError {
-    let message = if let Some(permissions) = header_text(response, "x-accepted-github-permissions")
-    {
-        format!("credential lacks a permission this call needs; GitHub accepts: {permissions}")
+fn forbidden(response: &Response) -> String {
+    let mut message = "GitHub refused this call.".to_owned();
+    if let Some(permissions) = header_text(response, "x-accepted-github-permissions") {
+        if permissions.contains("allows_permissionless_access=true") {
+            message.push_str(" This endpoint needs no permission.");
+        } else {
+            message.push_str(&format!(" This endpoint accepts: {permissions}."));
+        }
     } else if let Some(accepted) = header_text(response, "x-accepted-oauth-scopes") {
         let held = header_text(response, "x-oauth-scopes").unwrap_or("not reported");
-        format!("credential lacks a scope; GitHub accepts: {accepted}; credential has: {held}")
-    } else {
-        "credential is not permitted to make this call".to_owned()
+        message.push_str(&format!(
+            " This endpoint accepts scopes: {accepted}; this login has: {held}."
+        ));
+    }
+    actions::clean(&message, 512).replace('\n', " ")
+}
+
+fn reason(refusal: &Value) -> Option<String> {
+    use graphql::{MAX_ERROR_BYTES, line};
+    let errors = refusal["errors"].as_array().map_or(&[][..], Vec::as_slice);
+    let message = |from: &Value| line(from, "message", MAX_ERROR_BYTES);
+    let code = |key: &str| {
+        errors.iter().find_map(|error| {
+            let place = line(error, key, 64)?;
+            Some(format!("{place}: {}", line(error, "code", 64)?))
+        })
     };
-    ProviderError::new(
-        "forbidden",
-        truncate_text(&message, MAX_MESSAGE_OUT_BYTES).0,
-    )
+    errors
+        .iter()
+        .find_map(message)
+        .or_else(|| code("field"))
+        .or_else(|| code("resource"))
+        .or_else(|| message(refusal))
 }
 
 fn header_text<'a>(response: &'a Response, name: &'a str) -> Option<&'a str> {
@@ -1126,16 +1223,21 @@ fn rate_limited(response: &Response) -> ProviderError {
     let bucket = rate_limit_bucket(response);
     let message = if let Some(seconds) = rate_limit_number(response, "retry-after") {
         format!(
-            "GitHub is throttling this account{bucket}. Wait {seconds} s before the next request."
+            "GitHub is throttling this login{bucket}. Wait {seconds} s before the next request."
         )
     } else if let Some(refill) = rate_limit_refill(response) {
-        format!("GitHub API quota used up for this account{bucket}. It refills {refill}.")
+        format!("GitHub API quota used up for this login{bucket}. It refills {refill}.")
     } else {
-        format!("GitHub asks for at least one minute before retrying{bucket}.")
+        format!(
+            "GitHub is throttling this login{bucket}. It asks for at least one minute before the next request."
+        )
     };
     ProviderError::new(
         "rate-limited",
-        truncate_text(&message, MAX_MESSAGE_OUT_BYTES).0,
+        format!(
+            "HTTP {}: {message} Every agent on this login shares it.",
+            response.status
+        ),
     )
 }
 
@@ -1234,15 +1336,16 @@ impl Projection {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Listing {
+struct Listing<F> {
+    eligible: F,
+    max_pages: usize,
     limit: usize,
     projection: Projection,
     accept: &'static str,
 }
 
-impl Listing {
-    fn per_page(self) -> usize {
+impl<F> Listing<F> {
+    fn per_page(&self) -> usize {
         match self.projection {
             Projection::KeepsEveryRow => self.limit.min(MAX_REST_PAGE),
             Projection::MayDropRows => MAX_REST_PAGE,
@@ -1250,16 +1353,46 @@ impl Listing {
     }
 }
 
-/// Collects complete REST pages under one capability; no row is returned until every needed
-/// request, projection and cursor has succeeded.
+struct Page {
+    items: Vec<Value>,
+    total: Option<u64>,
+    incomplete: bool,
+}
+
+impl Page {
+    fn plain(items: Vec<Value>) -> Self {
+        Self {
+            items,
+            total: None,
+            incomplete: false,
+        }
+    }
+
+    fn search(body: &[u8]) -> Result<Self, ProviderError> {
+        #[derive(serde::Deserialize)]
+        struct Search {
+            items: Vec<Value>,
+            total_count: u64,
+            incomplete_results: bool,
+        }
+        let page: Search = decode(body)?;
+        Ok(Self {
+            items: page.items,
+            total: Some(page.total_count),
+            incomplete: page.incomplete_results,
+        })
+    }
+}
+
 fn collect_pages(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
     path: &str,
     limit: usize,
     projection: Projection,
-    project: impl FnMut(Value) -> Result<Option<Value>, ProviderError>,
-) -> Result<Vec<Value>, ProviderError> {
+    eligible: impl Fn(&Value) -> bool,
+    project: impl FnMut(Value) -> Result<Value, ProviderError>,
+) -> Result<Pages, ProviderError> {
     if !(1..=MAX_CLI_LIMIT).contains(&limit) {
         return Err(invalid_input());
     }
@@ -1268,11 +1401,13 @@ fn collect_pages(
         base,
         path,
         Listing {
+            eligible,
+            max_pages: MAX_LIST_REQUESTS,
             limit,
             projection,
             accept: ACCEPT_JSON,
         },
-        decode::<Vec<Value>>,
+        |body| decode(body).map(Page::plain),
         list_key,
         project,
     )
@@ -1282,11 +1417,11 @@ fn collect_pages_with(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
     path: &str,
-    listing: Listing,
-    mut extract: impl FnMut(&[u8]) -> Result<Vec<Value>, ProviderError>,
+    listing: Listing<impl Fn(&Value) -> bool>,
+    mut extract: impl FnMut(&[u8]) -> Result<Page, ProviderError>,
     mut identity: impl FnMut(&Value) -> Option<String>,
-    mut project: impl FnMut(Value) -> Result<Option<Value>, ProviderError>,
-) -> Result<Vec<Value>, ProviderError> {
+    mut project: impl FnMut(Value) -> Result<Value, ProviderError>,
+) -> Result<Pages, ProviderError> {
     let limit = listing.limit;
     if !(1..=MAX_CLI_LIMIT * MAX_LIST_REQUESTS).contains(&limit) {
         return Err(invalid_input());
@@ -1294,32 +1429,46 @@ fn collect_pages_with(
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let per_page = listing.per_page();
-    for page in 1..=MAX_LIST_REQUESTS {
+    let mut received = 0;
+    for page in 1..=listing.max_pages {
         let uri = url(base, &format!("{path}&page={page}&per_page={per_page}"))?;
         let response = send_get(send, uri, listing.accept)?;
-        let items = extract(&response.body)?;
+        let Page {
+            items,
+            total,
+            incomplete,
+        } = extract(&response.body)?;
         if items.len() > per_page {
             return Err(invalid_response());
         }
+        received += items.len();
+        let mut extra = false;
         for item in items {
             let key = identity(&item).ok_or_else(invalid_response)?;
-            if seen.insert(key)
-                && let Some(row) = project(item)?
-            {
-                rows.push(row);
+            if seen.insert(key) && (listing.eligible)(&item) {
                 if rows.len() == limit {
-                    return Ok(rows);
+                    extra = true;
+                    break;
                 }
+                rows.push(project(item)?);
             }
         }
-        if !has_next_link(&response) {
-            return Ok(rows);
-        }
+        let next = has_next_link(&response);
+        let more = if incomplete {
+            More::Early
+        } else if rows.len() == limit {
+            listing.projection.remaining(extra, next, total)
+        } else if next && listing.max_pages > 1 {
+            continue;
+        } else {
+            More::exhausted(total, received)
+        };
+        return Ok(Pages { rows, more });
     }
-    Err(ProviderError::new(
-        "request-ceiling",
-        "list exceeded ten requests",
-    ))
+    Ok(Pages {
+        rows,
+        more: More::Bound(received),
+    })
 }
 
 fn list_key(item: &Value) -> Option<String> {
@@ -1453,14 +1602,6 @@ fn http_failed(code: HttpErrorCode) -> ProviderError {
     no_answer(code, "ask for fewer items or fields")
 }
 
-fn write_status_error(response: &Response) -> ProviderError {
-    if !(400..=499).contains(&response.status) || matches!(response.status, 408 | 499) {
-        ProviderError::unconfirmed(format_args!("HTTP {}", response.status))
-    } else {
-        status_error(response)
-    }
-}
-
 fn write_failed(code: HttpErrorCode) -> ProviderError {
     match code {
         HttpErrorCode::Timeout
@@ -1477,13 +1618,6 @@ fn write_failed(code: HttpErrorCode) -> ProviderError {
         | HttpErrorCode::Denied
         | HttpErrorCode::HostCallLimit => http_failed(code),
     }
-}
-
-fn unexpected_status() -> ProviderError {
-    ProviderError::new(
-        "unexpected-status",
-        "endpoint returned an unexpected status",
-    )
 }
 
 fn invalid_response() -> ProviderError {
@@ -1650,7 +1784,7 @@ mod tests {
     };
 
     #[test]
-    fn native_lists_stage_sparse_matches_and_refuse_bad_cursors_and_ceilings() {
+    fn native_lists_keep_sparse_matches_and_count_items_at_the_page_bound() {
         use super::testutil::{json_response, response_with_headers};
         let prefix = "https://api.github.com/repos/octo/hello/pulls?state=open";
         let pull = |number: u64, login: &str| {
@@ -1677,10 +1811,13 @@ mod tests {
             input.clone(),
             scripted(vec![
                 step(
-                    |_| {},
+                    move |req| assert_eq!(req.uri, format!("{prefix}&page=1&per_page=100")),
                     response_with_headers(200, &[("link", &next)], &json!([pull(2, "dev")])),
                 ),
-                step(|_| {}, json_response(502, &json!({}))),
+                step(
+                    move |req| assert_eq!(req.uri, format!("{prefix}&page=2&per_page=100")),
+                    json_response(502, &json!({})),
+                ),
             ]),
         )
         .expect_err("no partial array after upstream failure");
@@ -1695,9 +1832,15 @@ mod tests {
                 response_with_headers(200, &[("link", &next)], &json!([pull(page, "other")])),
             ));
         }
-        let error = invoke_with(&capability("gh.pull-request.list"), input, scripted(steps))
-            .expect_err("ceiling fails without rows");
+        let report =
+            super::pulls::list(input, &GITHUB_API, &mut scripted(steps)).expect("collected rows");
+        assert_eq!(report.value["pullRequests"], json!([]));
+        let error = report.failure.expect("list stopped");
         assert_eq!(error.code(), "request-ceiling");
+        assert_eq!(
+            error.message(),
+            "stopped after 10 items; there may be more matches. gh search prs -R octo/hello filters on GitHub's side"
+        );
     }
 
     #[test]
@@ -1986,13 +2129,36 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let output = invoke_with(&capability("gh.pull-request.list"),
-            json!({"owner":"octo","repo":"hello","_cli":"number","_cliLimit":100}),
-            scripted(vec![step(|request| assert_eq!(request.uri,
-                "https://api.github.com/repos/octo/hello/pulls?state=open&page=1&per_page=100"),
-                super::testutil::response_with_headers(200, &[("link", "<bad>; rel=\"next\"")], &json!(rows)))]))
+        let mut stdout = Vec::new();
+        let input = serde_json::from_value(
+            json!({"owner":"octo","repo":"hello","_cliOutput":"number","_cliLimit":100}),
+        )
+        .unwrap();
+        super::report::STDERR.with_borrow_mut(String::clear);
+        let page = super::testutil::response_with_headers(
+            200,
+            &[("link", "<bad>; rel=\"next\"")],
+            &json!(rows),
+        );
+        let settings =
+            serde_json::from_value(json!({"baseUrl":"https://example.test/gh"})).unwrap();
+        let mut send = scripted(vec![step(
+            |request| {
+                assert_eq!(
+                    request.uri,
+                    "https://example.test/gh/repos/octo/hello/pulls?state=open&page=1&per_page=100"
+                )
+            },
+            page,
+        )]);
+        crate::typed::PrList::run_with(input, &settings, &mut send, &mut stdout)
             .expect("limit stops before another request");
-        assert_eq!(output["pullRequests"].as_array().expect("rows").len(), 100);
+        assert_eq!(
+            serde_json::from_slice::<Vec<Value>>(&stdout).unwrap().len(),
+            100
+        );
+        super::report::STDERR
+            .with_borrow(|note| assert_eq!(note, "showing the first 100; there are more\n"));
     }
 
     #[test]
@@ -2509,21 +2675,26 @@ mod tests {
         )
         .expect_err("GitHub refuses the request");
         assert_eq!(error.code(), "rate-limited");
-        assert_eq!(error.message(), message);
+        assert_eq!(provider::Failure::code(&error).status().get(), 75);
+        assert_eq!(
+            error.message(),
+            format!("HTTP {status}: {message} Every agent on this login shares it.")
+        );
         assert!(error.message().len() <= MAX_MESSAGE_OUT_BYTES);
     }
 
     const GITHUB_DATE: (&str, &str) = ("Date", "Sun, 22 Nov 2026 19:23:42 GMT");
     const RESET: (&str, &str) = ("x-ratelimit-reset", "1795375700");
     const EXHAUSTED: (&str, &str) = ("x-ratelimit-remaining", "0");
-    const MINUTE_FALLBACK: &str = "GitHub asks for at least one minute before retrying.";
+    const MINUTE_FALLBACK: &str =
+        "GitHub is throttling this login. It asks for at least one minute before the next request.";
 
     #[test]
     fn native_retry_after_on_403_reports_throttling_without_primary_exhaustion() {
         assert_native_rate_limit(
             403,
             &[("Retry-After", "60")],
-            "GitHub is throttling this account. Wait 60 s before the next request.",
+            "GitHub is throttling this login. Wait 60 s before the next request.",
         );
     }
 
@@ -2538,7 +2709,7 @@ mod tests {
                 GITHUB_DATE,
                 ("x-ratelimit-resource", "core"),
             ],
-            "GitHub is throttling this account (core bucket). Wait 60 s before the next request.",
+            "GitHub is throttling this login (core bucket). Wait 60 s before the next request.",
         );
     }
 
@@ -2553,7 +2724,7 @@ mod tests {
                 ("x-ratelimit-resource", "core"),
                 ("x-ratelimit-limit", "5000"),
             ],
-            "GitHub API quota used up for this account (core bucket, limit 5000). It refills at 19:28:20Z, in 4m 38s.",
+            "GitHub API quota used up for this login (core bucket, limit 5000). It refills at 19:28:20Z, in 4m 38s.",
         );
     }
 
@@ -2576,7 +2747,7 @@ mod tests {
             assert_native_rate_limit(
                 403,
                 &[EXHAUSTED, RESET, ("date", date)],
-                "GitHub API quota used up for this account. It refills now.",
+                "GitHub API quota used up for this login. It refills now.",
             );
         }
     }
@@ -2592,7 +2763,7 @@ mod tests {
                 ("x-ratelimit-resource", "search"),
                 ("x-ratelimit-limit", "30"),
             ],
-            "GitHub API quota used up for this account (search bucket, limit 30). It refills at 19:28:20Z, in 8s.",
+            "GitHub API quota used up for this login (search bucket, limit 30). It refills at 19:28:20Z, in 8s.",
         );
     }
 
@@ -2609,7 +2780,7 @@ mod tests {
                 ("x-ratelimit-resource", "private text"),
                 ("x-ratelimit-limit", "secret"),
             ],
-            "GitHub API quota used up for this account. It refills at 19:28:20Z, in 4m 38s.",
+            "GitHub API quota used up for this login. It refills at 19:28:20Z, in 4m 38s.",
         );
         for headers in [
             [

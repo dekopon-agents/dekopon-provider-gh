@@ -474,7 +474,7 @@ async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_an
             u32::try_from(granted).expect("bound"),
             vec![read(404), lookup],
             Some(
-                "octo/config is visible to this credential, but path config/mutable/agent.yaml is not at ref runs/content-123 (default branch main): check the path and the ref\n",
+                "HTTP 404: octo/config is visible to this credential, but path config/mutable/agent.yaml is not at ref runs/content-123 (default branch main): check the path and the ref\n",
             ),
         ),
         (1, vec![read(404)], None),

@@ -20,15 +20,16 @@ fn value(name: &'static str, short: Option<char>) -> Arg {
         a
     }
 }
-fn json_arg() -> Arg {
-    value("json", None)
-        .num_args(0..=1)
-        .default_missing_value("")
-}
 fn limit(help: &'static str) -> Arg {
     value("limit", Some('L'))
         .value_parser(clap::value_parser!(u64).range(1..=100))
         .help(help)
+}
+fn list_help() -> String {
+    format!(
+        "Use --json id to see coverage.\n{}",
+        crate::commands::LIST_JQ_HELP
+    )
 }
 fn workflow() -> Arg {
     Arg::new("workflow").required(true)
@@ -90,7 +91,8 @@ pub(crate) const WORKFLOWS: &[Leaf] = &[
                 .arg(repo())
                 .arg(limit("At most 100; 50 if omitted"))
                 .arg(flag("all", Some('a')))
-                .arg(json_arg())
+                .args(crate::commands::json_args())
+                .after_help(list_help())
         },
     },
     Leaf {
@@ -144,7 +146,8 @@ pub(crate) const CACHES: &[Leaf] = &[
             command
                 .arg(repo())
                 .arg(limit("At most 100; 30 if omitted"))
-                .arg(json_arg())
+                .args(crate::commands::json_args())
+                .after_help(list_help())
                 .arg(value("order", Some('O')).value_parser(["asc", "desc"]))
                 .arg(value("sort", Some('S')).value_parser([
                     "last_accessed_at",
@@ -169,6 +172,11 @@ pub(crate) const CACHES: &[Leaf] = &[
                 .arg(flag("all", Some('a')))
                 .arg(value("ref", Some('r')))
                 .arg(flag("succeed-on-no-caches", None))
+                .after_help(format!(
+                    "gh cache delete --all -R octo/hello --ref refs/heads/topic
+Up to 11 reads and {} deletes. If deletion stops, check deletedIds and read the cache list before retrying an unknown ID.",
+                    crate::action_writes::MAX_CACHE_DELETES
+                ))
         },
     },
 ];

@@ -51,7 +51,6 @@ impl Guides {
 }
 
 enum Failure {
-    Status(u16),
     NoAnswer(HttpErrorCode),
     Provider(ProviderError),
 }
@@ -65,7 +64,6 @@ impl From<ProviderError> for Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Status(status) => write!(f, "{status}"),
             Self::NoAnswer(code) => write!(f, "{code}"),
             Self::Provider(error) => write!(f, "{error}"),
         }
@@ -146,7 +144,7 @@ fn selections(folders: &[&str], base_sha: &str) -> (Vec<[String; 3]>, String) {
 fn answered(send: Transport<'_>, request: Request) -> Result<Response, Failure> {
     let response = send(request).map_err(|error| Failure::NoAnswer(error.code))?;
     if response.status != 200 {
-        return Err(Failure::Status(response.status));
+        return Err(crate::status_error(&response, crate::Access::Read, None).into());
     }
     Ok(response)
 }
@@ -173,7 +171,7 @@ fn lookup(
     });
     let uri = crate::url(&graphql::api_base(base)?, "/graphql")?;
     let request = crate::github_json_request(method::POST, uri, &body)?;
-    let data = crate::decode::<graphql::Envelope>(&answered(send, request)?.body)?.complete()?;
+    let data = graphql::Envelope::decode(&answered(send, request)?)?.complete()?;
     let Data { repository } = serde_json::from_value(data).map_err(|error| {
         ProviderError::new(
             "invalid-response",
@@ -432,14 +430,23 @@ mod tests {
         };
         let missing = json!({"data":{"repository":null},"errors":[{"type":"NOT_FOUND","message":"No\nrepository"}]});
         for (answers, cause) in [
-            (vec![json_response(403, &json!({}))], "403"),
+            (
+                vec![json_response(403, &json!({}))],
+                "HTTP 403: GitHub refused this call. GitHub gave no reason.",
+            ),
             (vec![refused(HttpErrorCode::Connect)], "connect"),
             (
                 vec![json_response(200, &json!({"base":{"sha":"main"}}))],
                 "endpoint returned an invalid resource",
             ),
-            (vec![pull(), json_response(403, &json!({}))], "403"),
-            (vec![pull(), json_response(502, &json!({}))], "502"),
+            (
+                vec![pull(), json_response(403, &json!({}))],
+                "HTTP 403: GitHub refused this call. GitHub gave no reason.",
+            ),
+            (
+                vec![pull(), json_response(502, &json!({}))],
+                "HTTP 502: GitHub failed, not your request; running it again may work",
+            ),
             (vec![pull(), refused(HttpErrorCode::Timeout)], "timeout"),
             (
                 vec![pull(), json_response(200, &missing)],
@@ -461,7 +468,14 @@ mod tests {
             ),
         ] {
             let mut answers = answers.into_iter();
-            let guides = found(&["a.rs"], &crate::GITHUB_API, &mut |_| {
+            let mut expected =
+                [("GET", PULL), ("POST", "https://api.github.com/graphql")].into_iter();
+            let guides = found(&["a.rs"], &crate::GITHUB_API, &mut |request| {
+                crate::testutil::assert_standard_headers(&request);
+                assert_eq!(
+                    Some((request.method.as_str(), request.uri.as_str())),
+                    expected.next()
+                );
                 answers.next().expect("no request after a failure")
             });
             assert_eq!(answers.len(), 0, "{cause}");

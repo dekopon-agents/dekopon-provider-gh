@@ -11,8 +11,8 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub(crate) const LIST_FIELDS: &str = "databaseId,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds";
-pub(crate) const READ_FIELDS: &str = "databaseId,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds,jobs,latestAttempt,existingAttempts,completedJobDurationSeconds";
+pub(crate) const LIST_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds";
+pub(crate) const READ_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds,jobs,latestAttempt,existingAttempts,completedJobDurationSeconds";
 const STATUSES: &[&str] = &[
     "queued",
     "in_progress",
@@ -43,10 +43,8 @@ const CONCLUSIONS: &[&str] = &[
 ];
 
 #[derive(Debug, PartialEq)]
-enum ActionError {
+pub(crate) enum ActionError {
     NotFoundOrNotAccessible,
-    Permission,
-    RateLimit,
     Incomplete,
     RunFailed,
 }
@@ -56,11 +54,6 @@ impl From<ActionError> for ProviderError {
             ActionError::NotFoundOrNotAccessible => {
                 ("not-found-or-not-accessible", "not found or not accessible")
             }
-            ActionError::Permission => (
-                "forbidden",
-                "credential is not permitted to read Actions or Checks",
-            ),
-            ActionError::RateLimit => ("rate-limited", "endpoint rate limit is exhausted"),
             ActionError::Incomplete => (
                 "incomplete-results",
                 "Actions results are incomplete; inspect coverage",
@@ -277,29 +270,19 @@ impl Reads<'_> {
         if response.status == 200 {
             return Ok(response);
         }
-        if self.target_errors
-            && let Some(error) = crate::action_writes::status(&response, false)
-        {
-            return Err(error.into());
+        if self.target_errors {
+            return Err(crate::action_writes::refused(
+                &response,
+                crate::Access::Read,
+                false,
+            ));
         }
-        if let Some(error) = action_status(&response) {
-            return Err(error.into());
-        }
-        Err(crate::status_error(&response))
+        let missing = (response.status == 404).then(|| ActionError::NotFoundOrNotAccessible.into());
+        Err(crate::status_error(&response, crate::Access::Read, missing))
     }
 
     pub(crate) fn value(&mut self, path: &str) -> Result<Value, ProviderError> {
         crate::decode(&self.get(path)?.body)
-    }
-}
-
-fn action_status(response: &Response) -> Option<ActionError> {
-    match response.status {
-        404 => Some(ActionError::NotFoundOrNotAccessible),
-        403 if crate::rate_limit_exhausted(response) => Some(ActionError::RateLimit),
-        403 => Some(ActionError::Permission),
-        429 => Some(ActionError::RateLimit),
-        _ => None,
     }
 }
 
@@ -309,7 +292,8 @@ pub(crate) struct Coverage {
     total: Option<u64>,
     reasons: Vec<&'static str>,
     notes: Vec<&'static str>,
-    page_error: Option<String>,
+    page_error: Option<ProviderError>,
+    more: crate::More,
 }
 impl Coverage {
     fn mark(&mut self, reason: &'static str) {
@@ -317,8 +301,26 @@ impl Coverage {
             self.reasons.push(reason);
         }
     }
+    pub(crate) fn report(self, value: Value, owner: &str, repo: &str) -> crate::Report {
+        let mut report = crate::Report::from(value);
+        if self.reasons.is_empty() {
+            self.more.describe(
+                self.returned,
+                1,
+                &format!("no matches in {owner}/{repo}"),
+                "",
+                &mut report,
+            );
+        }
+        report.failure = self.page_error;
+        report
+    }
     pub(crate) fn json(&self) -> Value {
-        json!({"returnedCount":self.returned,"total_count":self.total,"incomplete":!self.reasons.is_empty(),"reasons":self.reasons,"notes":self.notes,"pageError":self.page_error})
+        let page_error = self
+            .page_error
+            .as_ref()
+            .map(dekopon_provider_sdk::provider::Failure::code);
+        json!({"returnedCount":self.returned,"total_count":self.total,"incomplete":!self.reasons.is_empty(),"reasons":self.reasons,"notes":self.notes,"pageError":page_error.as_ref().map(|code| code.as_str())})
     }
 }
 pub(crate) fn pages(
@@ -328,19 +330,35 @@ pub(crate) fn pages(
     bound: usize,
     limit: usize,
 ) -> Result<(Vec<Value>, Coverage), ProviderError> {
-    pages_with(reads, path, field, bound, limit, false, |value| {
-        Ok(Some(value.clone()))
-    })
+    pages_with(
+        reads,
+        path,
+        field,
+        bound,
+        Collection::Complete(limit),
+        |_, _| Ok(true),
+        |value| Ok(value.clone()),
+    )
 }
+
+pub(crate) enum Collection {
+    Complete(usize),
+    List(usize, crate::Projection),
+}
+
 pub(crate) fn pages_with(
     reads: &mut Reads<'_>,
     path: &str,
     field: &str,
     bound: usize,
-    limit: usize,
-    limit_note: bool,
-    mut project: impl FnMut(&Value) -> Result<Option<Value>, ProviderError>,
+    collection: Collection,
+    mut eligible: impl FnMut(&Value, bool) -> Result<bool, ProviderError>,
+    mut project: impl FnMut(&Value) -> Result<Value, ProviderError>,
 ) -> Result<(Vec<Value>, Coverage), ProviderError> {
+    let (limit, listing) = match collection {
+        Collection::Complete(limit) => (limit, None),
+        Collection::List(limit, projection) => (limit, Some(projection)),
+    };
     let mut result = Vec::new();
     let mut coverage = Coverage::default();
     let mut seen = HashSet::new();
@@ -350,13 +368,9 @@ pub(crate) fn pages_with(
             if path.ends_with('?') { "" } else { "&" }
         )) {
             Ok(response) => response,
-            Err(error) if limit_note && coverage.total.is_some() => {
+            Err(error) if listing.is_some() && coverage.total.is_some() => {
                 coverage.mark("page-failed");
-                coverage.page_error = Some(
-                    dekopon_provider_sdk::provider::Failure::code(&error)
-                        .as_str()
-                        .to_owned(),
-                );
+                coverage.page_error = Some(error);
                 break;
             }
             Err(error) => return Err(error),
@@ -374,32 +388,35 @@ pub(crate) fn pages_with(
         {
             coverage.mark("count-changed");
         }
+        let mut extra = false;
         for item in items {
             let id = positive(item, "id")?;
             if !seen.insert(id) {
                 coverage.mark("duplicate-id");
                 continue;
             }
-            if result.len() < limit {
-                if let Some(row) = project(item)? {
+            let row = (result.len() < limit).then(|| project(item)).transpose()?;
+            if eligible(item, row.is_some())? {
+                if let Some(row) = row {
                     result.push(row);
+                } else {
+                    extra = true;
                 }
-            } else if !limit_note {
-                coverage.mark("limit");
             }
         }
         let next = crate::has_next_link(&response);
-        if limit_note
+        if listing.is_some()
             && ((!next && total != seen.len() as u64) || (next && total <= seen.len() as u64))
         {
             coverage.mark("count-mismatch");
         }
         if result.len() >= limit {
-            if limit_note {
-                if next || total > result.len() as u64 || seen.len() > result.len() {
+            if let Some(projection) = listing {
+                coverage.more = projection.remaining(extra, next, Some(total));
+                if next || extra || total > seen.len() as u64 {
                     coverage.notes.push("limit");
                 }
-            } else if next || total > result.len() as u64 {
+            } else if next || extra || total > result.len() as u64 {
                 coverage.mark("limit");
             }
             break;
@@ -434,7 +451,7 @@ pub(crate) fn list(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input: ListInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     input.validate()?;
     let mut reads = Reads {
@@ -478,9 +495,9 @@ pub(crate) fn list(
     let target = match (&input.workflow, selected) {
         (Some(_), Some(id)) => format!("{root}/actions/workflows/{id}/runs?"),
         (Some(_), None) if !workflow_coverage.reasons.is_empty() => {
-            return Ok(
+            return Ok(crate::Report::from(
                 json!({"runs":[],"coverage":{"returnedCount":0,"total_count":null,"incomplete":true,"reasons":["workflow-unresolved"]},"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used}),
-            );
+            ));
         }
         (Some(_), None) => return Err(ActionError::NotFoundOrNotAccessible.into()),
         (None, _) => format!("{root}/actions/runs?"),
@@ -502,37 +519,56 @@ pub(crate) fn list(
             ));
         }
     }
+    let mut disabled = HashSet::new();
+    let filter = !input.all && input.workflow.is_none();
     let (output, mut coverage) = pages_with(
         &mut reads,
         &path,
         "workflow_runs",
         ListInput::MAX_RUN_PAGES,
-        input.limit,
-        true,
-        |run| {
-            let row = run_row(run, None, None)?;
-            let workflow = positive(run, "workflow_id")?;
-            let eligible = if input.all || input.workflow.is_some() {
-                true
-            } else {
-                match states.get(&workflow) {
-                    Some(state) => *state == "active",
-                    None => {
-                        coverage_reasons.push("workflow-unresolved");
-                        false
-                    }
-                }
+        Collection::List(input.limit, crate::Projection::drops_rows_when(filter)),
+        |run, needed| {
+            if !filter {
+                return Ok(true);
+            }
+            let Some(workflow) = run["workflow_id"].as_u64() else {
+                return Ok(false);
             };
-            Ok(eligible.then_some(row))
+            match states.get(&workflow) {
+                Some(&"active") => Ok(true),
+                Some(state) => {
+                    if state.starts_with("disabled_") {
+                        disabled.insert(workflow);
+                    }
+                    Ok(false)
+                }
+                None => {
+                    if needed {
+                        coverage_reasons.push("workflow-unresolved");
+                    }
+                    Ok(false)
+                }
+            }
+        },
+        |run| {
+            let mut row = run_row(run, None, None)?;
+            selected_fields(&mut row, run, input.output.as_deref())?;
+            Ok(row)
         },
     )?;
-    coverage.returned = output.len();
     for reason in coverage_reasons {
         coverage.mark(reason);
     }
-    Ok(
-        json!({"runs":output,"coverage":coverage.json(),"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used}),
-    )
+    let value = json!({"runs":output,"coverage":coverage.json(),"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used});
+    let mut report = coverage.report(value, &input.owner, &input.repo);
+    let count = disabled.len();
+    if count > 0 {
+        let noun = if count == 1 { "workflow" } else { "workflows" };
+        report.add(&format!(
+            "runs of {count} disabled {noun} left out; use --all"
+        ));
+    }
+    Ok(report)
 }
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, ProviderError> {
@@ -617,6 +653,21 @@ pub(crate) fn run_row(
         json!({"databaseId":id,"attempt":attempt,"run_attempt":attempt,"headSha":string(run,"head_sha")?,"headBranch":branch,"event":text(run,"event",64)?,"status":status,"conclusion":conclusion,"workflowName":text(run,"name",256)?,"displayTitle":text(run,"display_title",256)?,"workflowDatabaseId":positive(run,"workflow_id")?,"createdAt":stamp(run,"created_at")?,"startedAt":start,"updatedAt":updated,"wallClockSeconds":wall,"url":text(run,"html_url",2048)?}),
     )
 }
+fn selected_fields(
+    row: &mut Value,
+    run: &Value,
+    fields: Option<&str>,
+) -> Result<(), ProviderError> {
+    for field in fields.into_iter().flat_map(|fields| fields.split(',')) {
+        match field {
+            "name" => row["name"] = row["workflowName"].clone(),
+            "number" => row["number"] = json!(positive(run, "run_number")?),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn job_row(job: &Value, run: &Value) -> Result<Value, ProviderError> {
     let id = positive(job, "id")?;
     if job["run_id"] != run["databaseId"]
@@ -648,7 +699,7 @@ fn job_row(job: &Value, run: &Value) -> Result<Value, ProviderError> {
         projected.push(json!({"number":number,"name":text(step,"name",256)?,"status":status,"conclusion":conclusion,"startedAt":stamp(step,"started_at")?,"completedAt":stamp(step,"completed_at")?}));
     }
     Ok(
-        json!({"databaseId":id,"runId":run["databaseId"],"attempt":run["attempt"],"run_attempt":run["attempt"],"headSha":run["headSha"],"name":text(job,"name",256)?,"status":status,"conclusion":conclusion,"startedAt":start,"completedAt":end,"durationSeconds":elapsed,"steps":projected,"annotations":[],"annotationCoverage":{"returnedCount":0,"total_count":0,"incomplete":false,"reasons":[]}}),
+        json!({"databaseId":id,"runId":run["databaseId"],"attempt":run["attempt"],"run_attempt":run["attempt"],"headSha":run["headSha"],"name":text(job,"name",256)?,"url":text(job,"html_url",2048)?,"status":status,"conclusion":conclusion,"startedAt":start,"completedAt":end,"durationSeconds":elapsed,"steps":projected,"annotations":[],"annotationCoverage":{"returnedCount":0,"total_count":0,"incomplete":false,"reasons":[]}}),
     )
 }
 
@@ -656,7 +707,7 @@ pub(crate) fn read(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let input: ReadInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     input.validate()?;
     let max = if input.job.is_some() {
@@ -682,7 +733,7 @@ pub(crate) fn read(
     if attempt > latest_attempt {
         return Err(ActionError::NotFoundOrNotAccessible.into());
     }
-    let mut run = if input.attempt.is_some() {
+    let (mut run, raw) = if input.attempt.is_some() {
         let value = reads.value(&format!(
             "{root}/actions/runs/{}/attempts/{attempt}",
             input.run_id
@@ -691,10 +742,11 @@ pub(crate) fn read(
         if row["headSha"] != latest_row["headSha"] {
             return Err(invalid_response());
         }
-        row
+        (row, value)
     } else {
-        latest_row
+        (latest_row, latest)
     };
+    selected_fields(&mut run, &raw, input.output.as_deref())?;
     let jobs_path = format!(
         "{root}/actions/runs/{}/attempts/{attempt}/jobs?",
         input.run_id
@@ -735,6 +787,7 @@ pub(crate) fn read(
     let mut sum = 0i64;
     let mut completed = 0usize;
     let mut annotation_requests = 0;
+    let mut refusal = None;
     for raw in raw_jobs {
         let mut job = job_row(&raw, &run)?;
         if let Some(seconds) = job["durationSeconds"].as_i64() {
@@ -745,13 +798,27 @@ pub(crate) fn read(
             || job["conclusion"] == "timed_out"
             || job["conclusion"] == "startup_failure"
         {
-            let (annotations, ac) =
-                annotations(&mut reads, &root, &raw, &run, &mut annotation_requests)?;
+            let (annotations, ac) = if refusal.is_some() {
+                let mut skipped = Coverage::default();
+                skipped.mark("skipped-after-refusal");
+                (Vec::new(), skipped)
+            } else {
+                annotations(&mut reads, &root, &raw, &run, &mut annotation_requests)?
+            };
             if !ac.reasons.is_empty() {
                 coverage.mark("annotations-incomplete");
             }
             job["annotations"] = json!(annotations);
             job["annotationCoverage"] = ac.json();
+            if let Some(error) = ac.page_error {
+                refusal = Some(ProviderError::new(
+                    "forbidden",
+                    format!(
+                        "annotations for job {} could not be read: {error}",
+                        job["databaseId"]
+                    ),
+                ));
+            }
         }
         jobs.push(job);
     }
@@ -768,21 +835,19 @@ pub(crate) fn read(
         "attempt-jobs"
     });
     run["requestsUsed"] = json!(reads.used);
-    Ok(run)
+    let mut report = crate::Report::from(run);
+    report.failure = refusal;
+    Ok(report)
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum LogMetadataError {
     SourceChanged,
     NotFound,
-    PermissionDenied,
-    RateLimited,
+    Refused(Response),
     RequestLimit,
     Transport(HttpErrorCode),
     InvalidRequest,
     InvalidResponse,
-    Unauthorized,
-    Unprocessable,
-    UnexpectedStatus,
 }
 
 struct LogMetadataReads<'a> {
@@ -802,21 +867,10 @@ impl LogMetadataReads<'_> {
         self.used += 1;
         let response =
             (self.send)(request).map_err(|error| LogMetadataError::Transport(error.code))?;
-        match response.status {
-            200 => Ok(response),
-            401 => Err(LogMetadataError::Unauthorized),
-            403 if crate::rate_limit_exhausted(&response)
-                || crate::header_text(&response, "retry-after")
-                    .is_some_and(|value| !value.trim().is_empty()) =>
-            {
-                Err(LogMetadataError::RateLimited)
-            }
-            403 => Err(LogMetadataError::PermissionDenied),
-            404 => Err(LogMetadataError::NotFound),
-            422 => Err(LogMetadataError::Unprocessable),
-            429 => Err(LogMetadataError::RateLimited),
-            _ => Err(LogMetadataError::UnexpectedStatus),
+        if response.status != 200 {
+            return Err(LogMetadataError::Refused(response));
         }
+        Ok(response)
     }
     pub(crate) fn value(&mut self, path: &str) -> Result<Value, LogMetadataError> {
         serde_json::from_slice(&self.get(path)?.body).map_err(|_| LogMetadataError::InvalidResponse)
@@ -945,7 +999,7 @@ pub(crate) fn log_metadata(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| LogMetadataError::InvalidResponse)?;
     Ok(
-        json!({"runId":input.run_id.0,"attempt":attempt,"headSha":run["headSha"],"jobs":jobs,"coverage":coverage.json(),"metadataRequests":reads.used}),
+        json!({"runId":input.run_id.0,"attempt":attempt,"headSha":run["headSha"],"conclusion":run["conclusion"],"jobs":jobs,"coverage":coverage.json(),"metadataRequests":reads.used}),
     )
 }
 
@@ -982,7 +1036,19 @@ fn annotations(
     }
     let id = check_id(raw, root)?;
     *used += 1;
-    let check = reads.value(&format!("{root}/check-runs/{id}"))?;
+    let mut request = |path: &str, coverage: &mut Coverage| match reads.get(path) {
+        Ok(response) => Ok(Some(response)),
+        Err(error) if error.forbidden() => {
+            coverage.mark("page-failed");
+            coverage.page_error = Some(error);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    };
+    let Some(response) = request(&format!("{root}/check-runs/{id}"), &mut coverage)? else {
+        return Ok((result, coverage));
+    };
+    let check: Value = crate::decode(&response.body)?;
     if positive(&check, "id")? != id || check["head_sha"] != run["headSha"] {
         return Err(invalid_response());
     }
@@ -997,9 +1063,14 @@ fn annotations(
             break;
         }
         *used += 1;
-        let response = reads.get(&format!(
-            "{root}/check-runs/{id}/annotations?per_page=100&page={page}"
-        ))?;
+        let Some(response) = request(
+            &format!("{root}/check-runs/{id}/annotations?per_page=100&page={page}"),
+            &mut coverage,
+        )?
+        else {
+            coverage.returned = result.len();
+            return Ok((result, coverage));
+        };
         let rows: Vec<Value> = crate::decode(&response.body)?;
         if rows.len() > 100 {
             return Err(invalid_response());
@@ -1034,7 +1105,7 @@ fn annotations(
 
 pub(crate) fn execute(
     id: &str,
-    mut input: Value,
+    input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     out: &mut dyn Write,
@@ -1045,35 +1116,30 @@ pub(crate) fn execute(
         .map(str::to_owned);
     let verbose = input["verbose"] == true;
     let exit = input["exitStatus"] == true;
-    if let Some(object) = input.as_object_mut() {
-        object.remove("_cliOutput");
-    }
-    let value = if id == crate::ids::RUN_LIST {
+    let report = if id == crate::ids::RUN_LIST {
         list(input, base, send)?
     } else {
         read(input, base, send)?
     };
+    let value = &report.value;
     let rendered = match selection.as_deref() {
-        Some("") => render(&value, id == crate::ids::RUN_LIST, verbose)?,
-        Some(fields) => {
-            serde_json::to_string(&selected(&value, fields, id == crate::ids::RUN_LIST)?)
+        Some("") => Some(render(value, id == crate::ids::RUN_LIST, verbose)?),
+        Some(fields) => Some(
+            serde_json::to_string(&selected(value, fields, id == crate::ids::RUN_LIST)?)
                 .map_err(|_| invalid_response())?
-                + "\n"
-        }
-        None => serde_json::to_string(&value).map_err(|_| invalid_response())? + "\n",
+                + "\n",
+        ),
+        None => None,
     };
-    out.write_all(rendered.as_bytes())
-        .map_err(|_| invalid_response())?;
-    let reasons = value["coverage"]["reasons"]
-        .as_array()
-        .ok_or_else(invalid_response)?;
-    if !reasons.is_empty() {
+    let incomplete = value["coverage"]["incomplete"] == true;
+    let failed = exit
+        && value["status"] == "completed"
+        && ![json!("success"), json!("neutral"), json!("skipped")].contains(&value["conclusion"]);
+    report.write(id, out, rendered.as_deref())?;
+    if incomplete {
         return Err(ActionError::Incomplete.into());
     }
-    if exit
-        && value["status"] == "completed"
-        && ![json!("success"), json!("neutral"), json!("skipped")].contains(&value["conclusion"])
-    {
+    if failed {
         return Err(ActionError::RunFailed.into());
     }
     Ok(())
@@ -1221,12 +1287,7 @@ fn repo_arg() -> Arg {
 pub(crate) fn list_args(command: Command) -> Command {
     let mut list = command
         .arg(repo_arg())
-        .arg(
-            Arg::new("json")
-                .long("json")
-                .num_args(0..=1)
-                .default_missing_value(""),
-        )
+        .args(crate::commands::json_args())
         .arg(
             Arg::new("limit")
                 .long("limit")
@@ -1234,7 +1295,8 @@ pub(crate) fn list_args(command: Command) -> Command {
                 .value_parser(clap::value_parser!(u64).range(1..=100))
                 .help("At most 100; 20 if omitted"),
         )
-        .arg(boolean("all", Some('a')));
+        .arg(boolean("all", Some('a')))
+        .after_help(crate::commands::LIST_JQ_HELP);
     for (name, short) in [
         ("workflow", Some('w')),
         ("branch", Some('b')),
@@ -1273,7 +1335,7 @@ pub(crate) fn view_args(command: Command) -> Command {
                 .short('j')
                 .value_parser(clap::value_parser!(u64).range(1..)),
         )
-        .after_help("Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\nLogs share 32 requests. Check stderr for earlier lines and unread jobs.")
+        .after_help("Try gh run view 7 -R o/r. Up to 29 GETs. If Checks access is refused, inspect the jobs and annotationCoverage on exit 3.\nSearch failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\nLogs share 32 requests. Check stderr for earlier lines and unread jobs.")
         .arg(boolean("log", None).help("Print job names and plain log lines, starting with the last 64 KiB per job").conflicts_with_all([
             "log-failed",
             "json",
@@ -1284,12 +1346,7 @@ pub(crate) fn view_args(command: Command) -> Command {
         .arg(Arg::new("log-cursor").long("log-cursor").value_name("CURSOR").help("Read earlier lines for one job with the same log flag and the cursor from stderr"))
         .arg(boolean("verbose", Some('v')))
         .arg(boolean("exit-status", None))
-        .arg(
-            Arg::new("json")
-                .long("json")
-                .num_args(0..=1)
-                .default_missing_value(""),
-        )
+        .args(crate::commands::json_args())
 }
 pub(crate) fn dispatch(
     verb: &str,
@@ -1376,48 +1433,14 @@ mod tests {
 
     #[test]
     fn native_log_metadata_transport_preserves_typed_failures_and_exact_requests() {
-        for (status, headers, body, expected) in [
-            (
-                403,
-                vec![],
-                b"{}".to_vec(),
-                LogMetadataError::PermissionDenied,
-            ),
-            (
-                403,
-                vec![
-                    dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "0")
-                        .unwrap(),
-                ],
-                b"{}".to_vec(),
-                LogMetadataError::RateLimited,
-            ),
-            (
-                403,
-                vec![
-                    dekopon_provider_sdk::provider::Header::text("Retry-After", "60").unwrap(),
-                    dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "100")
-                        .unwrap(),
-                ],
-                b"{}".to_vec(),
-                LogMetadataError::RateLimited,
-            ),
-            (404, vec![], b"{}".to_vec(), LogMetadataError::NotFound),
-            (429, vec![], b"{}".to_vec(), LogMetadataError::RateLimited),
-            (401, vec![], b"{}".to_vec(), LogMetadataError::Unauthorized),
-            (422, vec![], b"{}".to_vec(), LogMetadataError::Unprocessable),
-            (
-                500,
-                vec![],
-                b"{}".to_vec(),
-                LogMetadataError::UnexpectedStatus,
-            ),
-            (
-                200,
-                vec![],
-                b"bad json".to_vec(),
-                LogMetadataError::InvalidResponse,
-            ),
+        for (status, expected, exit) in [
+            (403, "permission-denied", 3),
+            (404, "not-found-or-not-visible", 3),
+            (429, "rate-limited", 75),
+            (401, "unauthorized", 3),
+            (422, "unprocessable", 3),
+            (500, "unexpected-status", 3),
+            (200, "invalid-response", 3),
         ] {
             let input = crate::logs::validate(
                 json!({"owner":"octo","repo":"hello","runId":7,"mode":"all"}),
@@ -1436,12 +1459,14 @@ mod tests {
                 );
                 Ok(Response {
                     status,
-                    headers: headers.clone(),
-                    body: body.clone(),
+                    headers: vec![],
+                    body: b"bad json".to_vec(),
                 })
             })
             .unwrap_err();
-            assert_eq!(error, expected);
+            let error = crate::logs::metadata_error(error, &input);
+            assert_eq!(error.code(), expected);
+            assert_eq!(Failure::code(&error).status().get(), exit);
             assert_eq!(calls, 1);
         }
     }
@@ -1454,8 +1479,6 @@ mod tests {
                 "not-found-or-not-accessible",
                 3,
             ),
-            (ActionError::Permission, "forbidden", 3),
-            (ActionError::RateLimit, "rate-limited", 3),
             (ActionError::Incomplete, "incomplete-results", 3),
             (ActionError::RunFailed, "run-failed", 1),
         ] {
@@ -1463,9 +1486,9 @@ mod tests {
             assert_eq!(error.code(), code);
             assert_eq!(Failure::code(&error).status().get(), status);
         }
-        for (status, headers, variant) in [
-            (404, vec![], ActionError::NotFoundOrNotAccessible),
-            (403, vec![], ActionError::Permission),
+        for (status, headers, code, exit) in [
+            (404, vec![], "not-found-or-not-accessible", 3),
+            (403, vec![], "forbidden", 3),
             (
                 403,
                 vec![
@@ -1473,25 +1496,11 @@ mod tests {
                     dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "100")
                         .unwrap(),
                 ],
-                ActionError::Permission,
+                "rate-limited",
+                75,
             ),
-            (429, vec![], ActionError::RateLimit),
+            (429, vec![], "rate-limited", 75),
         ] {
-            assert_eq!(
-                action_status(&Response {
-                    status,
-                    headers: headers.clone(),
-                    body: vec![]
-                }),
-                Some(variant)
-            );
-            let expected_code = action_status(&Response {
-                status,
-                headers: headers.clone(),
-                body: vec![],
-            })
-            .map(ProviderError::from)
-            .expect("typed error");
             let calls = std::cell::Cell::new(0);
             let mut send = |request: Request| {
                 calls.set(calls.get() + 1);
@@ -1517,7 +1526,8 @@ mod tests {
                 target_errors: false,
             };
             let error = reads.get("/repos/o/r").expect_err("typed failure");
-            assert_eq!(error.code(), expected_code.code());
+            assert_eq!(error.code(), code);
+            assert_eq!(Failure::code(&error).status().get(), exit);
             assert_eq!(calls.get(), 1);
         }
     }

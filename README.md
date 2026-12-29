@@ -33,9 +33,12 @@ Every supported operation maps to exactly one `gh.*` capability. The rewrite is 
 `gh.pull-request.read --number 7` takes. Naming a capability the caller was not granted produces a
 denial, not an escalation.
 
-Only the authorized invocation reads piped input. The 4 KiB limit for `--body-file -` and
-`gh workflow run --json` has two [proposal](#proposing-changes-by-pull-request) exceptions.
-`gh pr create` fits the entire JSON request in 16 KiB and `gh repo commit` reads a file batch.
+Only the authorized invocation reads piped input. Comments, reviews, merge bodies and
+`repo write-file` content each take up to 4096 UTF-8 bytes. A longer body reports its byte count
+and the limit. With `--body-file -` the reader stops at 4097 bytes and reports
+`body is at least 4097 bytes; the limit is 4096`. The limit for `gh workflow run --json` is 4 KiB.
+For [proposals](#proposing-changes-by-pull-request), `gh pr create` fits the entire JSON request
+in 16 KiB and `gh repo commit` reads a file batch.
 Nothing piped is a usage error rather than an empty comment. The REST form of `gh api` accepts five named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches`,
 `repos/OWNER/REPO/branches/BRANCH`, `repos/OWNER/REPO/commits/REF`). Any other route is refused by a message that names these. `gh api user` requires the separate `gh.user-self.read` grant;
 `gh api users/LOGIN` requires `gh.user.read`. REST paths and flags are constrained by the selected route.
@@ -46,15 +49,38 @@ must allow `/repos/OWNER/REPO/branches` as well as the paths below it, or the li
 
 Supported `gh pr list/view`, `gh issue list/view`, `gh repo view/list/read-file/read-dir` commands
 accept closed, comma-separated `--json FIELDS`; bare, unknown and repeated fields refuse as usage.
-Without `--json`, these commands print tab-separated rows (files print decoded content).
+Without `--json`, lists print tab-separated rows and files print their contents.
+`gh pr view` and `gh issue view` print `title:`, `state:`, `author:` and `url:` on separate
+lines, then `--` and the body. An open draft says `DRAFT` and a merged PR says `MERGED`,
+even when you pass its number to `gh issue view`. In JSON an open draft keeps state `OPEN`.
+In text, `--comments` adds one bounded page of issue comments. When `gh pr view --comments`
+shows comments without reviews, stderr points to `--json reviews`. This includes JSON
+selections such as `--json comments,projectItems`. Direct calls carry notices in `note`.
+
 `gh pr list` accepts `--state merged`, filtering closed pulls to merged results, and both
 PR and issue lists accept `--state all`. PR lists accept base/head, label, assignee, draft,
 app-author and scoped search filters. Issue lists accept assignee, label, author, mention,
-milestone, app-author, issue type and scoped search filters. New fields are optional;
-legacy inputs retain their output. Filters collect matching rows within the existing
-ten-request bound. A search-backed PR list uses the search result's issue-shaped projection;
-GitHub does not include head/base refs in that response, so those selected fields are null.
-`pr view --comments` and `issue view --comments` render the existing bounded comments page in text.
+milestone, app-author, issue type and scoped search filters. Filters collect matching
+rows within the ten-request bound.
+
+`gh pr list --search` and `--app` use GitHub's search endpoint. Text shows `-` for the
+branch and explains why on stderr. Selecting `headRefName`, `headRefOid`, `baseRefName`
+or `baseRefOid` exits 2 before HTTP. Use `gh pr view 7 -R o/r --json headRefName` instead.
+`gh pr list -R o/r --search fix --state merged --json state,mergedAt` shows `MERGED`
+and the merge time from the search result. An explicit null stays null. An omitted
+time also prints as null with a notice on stderr. If a closed hit lacks the field,
+`--json state` also warns because the reply cannot distinguish a merge from a close.
+`gh search prs` and `gh search issues --include-prs` use lowercase `open`, `closed` and `merged`.
+
+In text mode, `pr view --comments` and `issue view --comments` read up to 100 comments in two GETs.
+A next link adds a notice on stderr.
+With `pr view --comments --json`, include `comments` in the field list or the command exits 2.
+Issue detail and CLI issue and PR lists show up to
+20 labels and 50 assignees when requested. A cut field reports the counts on stderr.
+Direct reads carry these notices in `note`. Direct PR reads with comments and
+PR lists filtered on the pulls endpoint keep all returned labels and assignees.
+Search-backed direct lists use the issue limits.
+
 `pr diff --patch` selects the patch Accept header; `--name-only` extracts names from the same
 diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
 file sections, matching a full path or basename. The typed command prints the diff as text, byte for
@@ -85,7 +111,7 @@ Files that `--exclude` drops don't count, and files a cut leaves out do. A nine-
 it is taken for a link to it and left out. At most 80 folders are checked, those nearest the root first, and fewer
 when long names would pass the request limit; then a line says `guides: only the 80 folders nearest the root were
 checked`. When GitHub refuses the lookup or it fails on the way, the diff still comes at status 0, with a line such as
-`guides: lookup failed, 403`. When there is nothing to name and no folder was cut off, nothing is added.
+`guides: lookup failed, HTTP 403: GitHub refused this call. GitHub says: Policy blocked`. When there is nothing to name and no folder was cut off, nothing is added.
 
 The lookup is a GET of the pull request and one fixed read-only GraphQL query, so **`gh.pull-request.diff` needs a
 wider grant than one GET: `allowedMethods: [GET, POST]`, `maxRequests: 3`, `maxRequestBytes: 65536`.** Under the
@@ -98,22 +124,37 @@ the token's scope is the limit ([example](examples/pr-summarizer-linter/README.m
 `--allow-escape-sequences` on `pr diff` and `repo read-file` is a documented no-op:
 base output already preserves ESC, so output bytes are identical with or without the flag.
 `pr merge --body` (or `--body-file -`) and `--subject` set the merge commit message/title.
-`gh pr list`, `gh issue list`, and `gh repo list OWNER` collect up to 100 matching rows
-(default 30) across at most ten REST pages; an exhausted list may return fewer rows.
-`repo list` uses GitHub's public `/users/OWNER/repos` endpoint and cannot enumerate
-private repositories inaccessible there. `--source`/`--fork`, `--language`, repeated `--topic`,
-`--archived`/`--no-archived`, and `--visibility` filter that public list. Deprecated `--private`
-and `--public` select visibility; they do not enable private enumeration. Source/fork,
-archived/no-archived, private/public, and visibility with either deprecated alias are mutually exclusive. An interrupted collection prints no partial rows.
+`gh pr list`, `gh issue list`, `gh repo list OWNER` and `gh search` collect up to 100 matches
+(default 30) across at most ten REST pages. Check stderr before reporting a count. A next link
+or an extra distinct match can tell you there is more without another request. When a local
+filter could discard every remaining row, the note says `there may be more matches`. For
+example, `issue list` skips pull requests. A completed empty list names its scope.
+A refused page discards all rows. Reaching ten pages with more pages to read and fewer matches
+than requested prints the matches, reports how many items were read and exits 3. Try filtering
+on GitHub with `gh search prs -R owner/repo`, `gh search issues -R owner/repo` or
+`gh search repos --owner owner`. Direct PR and issue list calls include `page` and `hasMore`
+even with filters. Provider-owned result objects include any notice in `note`.
+
+`repo list` always reports `public repositories only`. Its `/users/OWNER/repos` endpoint
+lists public repositories even when the login can see private ones. `--private`,
+`--visibility private` and `--visibility internal` exit 2 before HTTP. Use `--source` or
+`--fork`, `--language`, repeated `--topic`, `--archived` or `--no-archived` to narrow the list.
+`--visibility public` and its deprecated alias `--public` are mutually exclusive.
+
 `gh pr view --json files` collects all file pages, up to GitHub's 3,000-file cap.
 It needs one metadata GET plus up to 30 file GETs under the same grant. Each response
 uses the grant's per-response byte limit; a failed page emits no partial JSON.
 Next links must retain the origin, base prefix, pull number and `per_page=100`;
 paths may use the requested owner/repository or `/repositories/ID` with the ID from
 the metadata response’s `base.repo.id`. Only the consecutive `page` changes. JSON reviews, comments, linked closing issues, project items and check contexts follow GitHub cursors up to 30 pages per connection and the grant’s request budget. An incomplete read fails before JSON output.
+The `commits` and `latestReviews` selections each keep the first 100 and report a
+successor on stderr. PR detail can return up to 100 labels. If the same PR has a new
+head between the metadata GET and a GraphQL read, the command exits 75. Run it again.
 All 46 fields of upstream gh v2.107.0 are accepted for numbered `pr view --json`.
 Counts, merge state and single pending user or team requests use the pull-detail GET.
 When there are multiple requests, one GraphQL read preserves GitHub’s reviewer order.
+`reviewRequests` reports on stderr how many entries it skipped because they were
+neither users nor visible teams. A null PR author appears as `ghost` with `is_bot: false`.
 Profiles, reviews, comments and other PR-local fields can also require a POST to
 `/graphql` under `gh.pull-request.read`. File entries use gh’s `changeType` spelling.
 The provider retains its documented 3,000-file listing and text byte limits.
@@ -126,15 +167,24 @@ of `gh.pull-request.read` and `gh.pull-request.status`. It needs the GitHub cred
 for the base repo, GET for pull detail and files, and POST for fixed read-only GraphQL
 selections. Scope the credential to the intended repositories. A REST path fence cannot
 inspect GraphQL variables. Project items require project read access for complete results.
-Like gh, a known unsupported Projects field or GitHub project-scope refusal yields an
-empty project-item list. Broker denials and other errors propagate to the caller.
+When the server lacks `projectItems` or GitHub denies project access, the list is
+empty and stderr names the reason. A successful read with no projects returns `[]`
+silently. Broker denials and other errors propagate to the caller.
 
-A text field cut at its byte bound ends, in JSON and text alike, with the line
+When GitHub links to another page of commit files, `gh api repos/OWNER/REPO/commits/REF`
+keeps the raw reply and reports the file count shown on stderr. `gh repo read-file` keeps up
+to 192 KiB of text on a UTF-8 boundary. If cut, stderr gives the byte counts and points to
+`git clone`. Files that aren't valid UTF-8 print as base64 with a notice on stderr
+when the output includes `content`.
+Both plain text and JSON content contain only file data.
+Other text fields cut at their byte bound end, in JSON and text alike, with the line
 `[dekopon: truncated to N bytes of M]`.
 A command GitHub's gh has and this provider doesn't answers before HTTP with one line and no usage
 page: `gh release: not available here.`, plus where to look instead when there is somewhere. It
 names the family when the whole family is missing and the command when its group works
 (`gh pr close: not available here.`), whatever flags come with it, `--help` and `gh help` included.
+For a pull request conversation the refusal says
+`gh pr comment: not available here. Use gh issue comment N; it works on pull requests.`
 Commands and flags classified as Backburner or Excluded refuse with
 `gh <cmd> [flag or scope]: not available in this environment (<reason>)`. The registry in
 [`src/unavailable.tsv`](src/unavailable.tsv) supplies both refusals and help. `gh --help` and each
@@ -151,8 +201,14 @@ The component uses the standard SDK export and clap parser, with no second argv 
 Supported upstream shorthands include `-F` for `--body-file`, review `-a/-c/-r`, merge `-m/-r/-s`,
 list `-s`, and PR-list `-A`, alongside `-R`, `-L`, and `-b`. The finite `gh api` REST reads
 return bounded upstream JSON. Direct typed invocation retains JSON output; failures
-write to stderr with a nonzero status. Filter stdout with the shell's
-`jq` builtin.
+write to stderr with a nonzero status. On `gh api` and commands with `--json FIELDS`, use
+`--jq EXPR` or `-q EXPR` to filter locally, for example
+`gh pr view 7 -R owner/repo --json title --jq .title`. Use `@tsv` or `@csv` to format rows,
+for example `gh pr list -R owner/repo --json number,title -q '.[] | [.number,.title] | @tsv'`.
+The filter uses jaq. `env`, `now`, `$ENV`, `input`, `inputs`, `IN`, `INDEX` and `tostream`
+are unavailable. Each result prints on its own line, with raw strings, a blank line for null and compact
+JSON for arrays and objects. Invalid expressions exit 2 before HTTP. A filter error after
+a successful request exits 3 and leaves earlier results on stdout.
 
 ## Agent-written GraphQL
 
@@ -176,30 +232,52 @@ Use `-f/--raw-field` for strings and `-F/--field` for automatic integer, boolean
 conversion. Bracketed keys build objects and arrays. Pipe a document to `-F query=@-` or
 a JSON request to `--input -`. Direct typed calls accept `query`, optional `operationName`
 and optional `variablesJson` containing a serialized JSON object. Each request is limited to
-64 KiB. This environment takes explicit repository values and piped data. Use the shell's
-`jq` for filtering.
+64 KiB. This environment takes explicit repository values and piped data. `--jq` filters
+each successful page separately and conflicts with `--slurp` and `--silent`. A filter failure
+after a mutation does not undo it. Do not send the mutation again.
 
-For a paginated query, declare `$endCursor`, request `pageInfo { hasNextPage endCursor }` on
+For a paginated query, declare `$endCursor: String`, pass `after: $endCursor`, request `pageInfo { hasNextPage endCursor }` on
 one connection and use `--paginate`. This repeats the supplied operation once per page.
-`--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. GitHub GraphQL
-errors preserve the returned JSON envelope and cause a nonzero exit. Stderr then carries GitHub's
-first error, also with `--silent`. A mutation may have taken effect even if the response reports
-an error. A document that holds the word `mutation` counts as a write when no answer comes.
+If the reply has no `pageInfo`, for example when a connection is null, the provider
+prints the reply and stops. A `pageInfo` missing `hasNextPage` or a missing cursor
+on a page with more results prompts the provider to show the required selection.
+`--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. If any error on a page
+has type `RATE_LIMIT` or `RATE_LIMITED`, the provider suppresses the entire page, including
+partial data that can identify the account. It reports the wait on stderr and exits 75.
+With `--slurp`, it closes the array of earlier pages. A limit on the first page leaves
+stdout empty. Other GraphQL errors preserve the returned JSON
+envelope and exit 3. Stderr carries GitHub's first error even with `--silent`. A mutation may
+have taken effect even if the response reports an error. A document containing the word
+`mutation` counts as a write when GitHub gives no definitive answer.
 
 ## When a request fails
 
 | What happened | Exit | Stderr |
 |---|---:|---|
-| GitHub's GraphQL answer lists errors | 3 | `GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)` |
+| GitHub limits a request (including GraphQL over HTTP 200) | 75 | `HTTP 429: GitHub is throttling this login. Wait 60 s before the next request. Every agent on this login shares it.` |
+| GitHub redirects a read | 3 | `HTTP 307: GitHub redirected this request` |
+| GitHub fails on a read | 3 | `HTTP 502: GitHub failed, not your request; running it again may work` |
+| GitHub gives a retry delay on a 5xx read | 75 | `HTTP 502: GitHub failed, not your request. Wait 18 s before the next request.` |
+| GitHub refuses a merge (405 or 409) | 1 | `HTTP 405: GitHub refused the merge; nothing was merged. GitHub says: Checks pending` |
+| A merge returns HTTP 200 with `merged: false` | 1 | `GitHub did not merge it: Checks pending` |
+| A write returns success with an unreadable or inconsistent receipt | 5 | `write outcome is unknown, read state first (endpoint returned an invalid resource)` |
+| A write gets 408, 499, a redirect or a 5xx | 5 | `write outcome is unknown, read state first (HTTP 502)` |
+| GitHub's GraphQL answer lists other errors | 3 | `GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)` |
 | A read ran out of time | 3 | `GitHub didn't answer within this call's time limit; ask for fewer items or fields` |
 | A job log ran out of time | 3 | `GitHub didn't answer within this call's time limit; ask for one job with --job ID` |
 | The connection failed (`dns`, `connect`, `tls` or, on a read, `protocol`) | 3 | `the connection to GitHub failed (connect)` |
 | A write was sent and no usable answer came back | 5 | `write outcome is unknown, read state first (timeout)` |
 
-After exit 5 the write may have gone through. Read the state before trying again. A write whose
-connection was never made reports the failed connection and exits 3. GitHub's error text is
-untrusted, stripped of control characters and cut at 1024 bytes with a mark. `gh repo write-file`
-keeps [its own sentences](#single-file-writes-on-an-explicit-branch).
+After exit 5 the write may have gone through. Read the state before trying again.
+For every write, including `gh repo write-file`, a failed connection (`dns`, `connect` or `tls`)
+or a broker refusal before sending exits 3. No write reached GitHub in those cases.
+
+Only GitHub's reason from an HTTP error body is
+shown, on one line with control characters removed and a marked cut at 1,024 bytes.
+The provider prefers a validation message or field/resource and code over a generic message.
+Without one, a 4xx refusal says `GitHub gave no reason.` A 404 saying only `Not Found`
+adds nothing. Redirects omit the address and rate limits omit account-specific text.
+The provider never waits or retries.
 
 ## Capabilities
 
@@ -230,26 +308,39 @@ keeps [its own sentences](#single-file-writes-on-an-explicit-branch).
 `gh.pull-request.status` backs numbered `gh pr checks` with real check runs (including third-party
 integrations), legacy commit statuses, and Actions workflow names at the pull's head SHA. The
 credential must be able to read all three endpoints; a refusal is an error, not a passing check.
-The read grant needs up to ten GET requests for bounded pagination. Text checks exit 8 while
-pending, 1 for failed or empty checks, and 3 for upstream, broker HTTP or ceiling failures;
-selected `--json` checks exit 0 and expose the verdict in `bucket`.
+The read grant needs up to ten GET requests for bounded pagination. More than 100
+commit statuses fails with the total. Check links and descriptions longer than 1,024
+bytes carry a truncation mark. A changed check count between pages exits 75.
+Text checks exit 8 while
+pending, 1 for failed or empty checks, 75 for a rate limit or server retry delay, and 3 for
+other upstream, broker HTTP or ceiling failures. Successful reads with `--json` checks exit 0 and expose the verdict in `bucket`.
+A cancelled check prints `cancelled` in text, keeps the JSON bucket `cancel` and by itself exits 0.
 
-Scoped search requires exactly one `--owner OWNER` or `-R OWNER/REPO` (`search repos` requires `--owner`). `--owner` matches personal and organization owners. Searches are bounded to ten REST requests and at most 100 matches. A shorter response can reflect GitHub's indexing delay; incomplete results and an inconsistent index count fail rather than being presented as a complete array. When `search code -R OWNER/REPO` finds nothing and GitHub says the search was incomplete, the error says that searching again will most likely not help and names `git clone` and `rg -i` instead. GitHub exposes at most the first 1,000 indexed matches. Query terms cannot set a repository or owner scope. `search prs`, `issues` and `repos` need no search words. `search commits` needs words, `--author` or a commit qualifier flag, and `search code` needs words or a code qualifier flag. A second `--owner` is refused: run the search once for each owner.
+Scoped search requires exactly one `--owner OWNER` or `-R OWNER/REPO` (`search repos` requires `--owner`). `--owner` matches personal and organization owners. A cut search shows the returned count and GitHub's total on stderr. A completed empty search says
+`no results among repositories this login can see`. If GitHub stops early or sends fewer hits
+than both its count and the limit, the available rows still print and the command exits 3.
+A short search reports hits received before duplicate removal. Search arrays keep their shape
+even on direct calls. When `search code -R OWNER/REPO` finds nothing and GitHub says the search was incomplete, the error says that searching again will most likely not help and names `git clone` and `rg -i` instead. GitHub exposes at most the first 1,000 indexed matches. Query terms cannot set a repository or owner scope. `search prs`, `issues` and `repos` need no search words. `search commits` needs words, `--author` or a commit qualifier flag, and `search code` needs words or a code qualifier flag. A second `--owner` is refused: run the search once for each owner.
 
 Search qualifier flags are closed typed fields: logins, SHAs, dates/ISO times, counts/ranges,
 enums and quoted free text. Counts and dates support `>`, `>=`, `<`, `<=`, closed `N..M`
 and open `N..*`/`*..N` ranges. A free-text value becomes one quoted term, so a label such as
 `area:db` or `x repo:elsewhere/repo` cannot change scope. Quotes, backslashes and controls in
-these values refuse before HTTP. Raw list `--search` text retains the shipped scope-word rule;
-its text plus supplied typed terms on new search paths must fit 512 bytes, excluding
-provider-appended scope/kind terms. Existing queries without new query terms retain their
-legacy author/state accounting. REST-only filters do not acquire a search-query length limit.
+these values refuse before HTTP. In search words and list `--search` text, the provider refuses
+`repo:`, `org:`, `user:`, `owner:` and the word `or`, which can widen a search. Move the scope
+to a supported flag, for example `gh search prs fix -R o/r`. For `or`, search each side
+separately. This plugin limits the query with its flags to 512 bytes, excluding provider-appended
+scope and kind terms. Existing queries without new query terms retain their legacy author/state
+accounting. REST-only filters do not acquire a search-query length limit.
+`search prs --locked=false` exits 2. A search with `--order` alone returns its results and
+prints `--order was ignored: it needs --sort` on stderr.
 Issue semantic/hybrid searches use the fixed `search_type` REST parameter and return at most one
 page, up to 100 results. They exclude `--include-prs`, explicit `--sort` and explicit `--order`.
 An app filter and author filter are mutually exclusive on issue/PR lists and searches.
 
 `issue comment --edit-last` edits the current user's latest comment; `--delete-last --yes`
 deletes it. `--edit-last --create-if-none` selects the distinct edit-or-create capability.
+Only this capability adds `"action":"edited"` or `"action":"created"` to its receipt.
 Lookup walks at most ten backward pages of 100 comments, followed by at most one mutation.
 All three new capabilities need POST to the fixed GraphQL endpoint, up to eleven requests;
 only edit and edit-or-create accept a body or piped body. Delete cannot include a body.
@@ -339,9 +430,11 @@ The [reviewer example](examples/pr-summarizer-linter/README.md)
 shows the broker grant steps. `gh.auth.status` is read-only, Low risk, and needs one allowed GET.
 It reports quota and available credential-header metadata, not repository visibility or credential
 kind. `gh auth status --active` (`-a`) is a no-op for the single broker-bound credential.
-`--json limit,remaining,reset,tokenExpiration,scopes` selects a closed subset of those fields;
-`{}` and plain `gh auth status` retain their existing full JSON response. The optional internal
-`_cliOutput` selection follows the existing command convention; it adds no HTTP authority.
+The top-level `limit`, `remaining` and `reset` describe `core`. Use `gh auth status --json limits`
+to see those three numbers for each supplied bucket among `core`, `search`, `code_search` and
+`graphql`, all from the same GET. The other selectable fields are `tokenExpiration` and `scopes`.
+Plain `gh auth status` and direct input `{}` return all available fields.
+
 
 GraphQL requests use `POST` in `allowedMethods`. Purpose-specific commands use provider-owned
 documents. The `gh.graphql.execute` grant accepts caller-supplied documents.
@@ -386,19 +479,24 @@ capabilities you enable (Read unless marked Write):
 | Error code | Message | What to do |
 |---|---|---|
 | `request-too-large` | `the review request would exceed 16384 bytes` | Shorten the line-comment bodies or submit fewer comments; no request was sent (exit 2). |
-| `unauthorized` | `credential rejected: expired, revoked or malformed` | Replace or renew the broker-bound token and restart the broker to load it. |
-| `forbidden` | `credential lacks a permission this call needs; GitHub accepts: <permissions>` | Check the fine-grained PAT or App permissions GitHub names, repository selection, and organization approval. |
-| `forbidden` | `credential lacks a scope; GitHub accepts: <scopes>; credential has: <scopes>` | Compare accepted classic PAT scopes with held scopes; grant only what this call needs. Missing held-scope metadata is reported as `not reported`. |
-| `forbidden` | `credential is not permitted to make this call` | Check credential permissions, repository access, and organization restrictions; GitHub supplied no accepted-permission or accepted-scope header. |
-| `not-found` | `not found, or not visible to this credential` | Check the resource spelling and the token's repository access; a 404 does not prove absence. |
-| `rate-limited` | GitHub's requested wait, quota refill time, or a one-minute minimum wait | Use the message to decide whether to retry. |
+| `unauthorized` | `HTTP 401: credential rejected: expired, revoked or malformed; GitHub says: Expired` | Renew the broker-bound token. |
+| `forbidden` | `HTTP 403: GitHub refused this call. This endpoint accepts: contents=read. GitHub says: Policy blocked` | Check GitHub's reason and repository access. |
+| `forbidden` | `HTTP 403: GitHub refused this call. This endpoint accepts scopes: repo; this login has: gist. GitHub gave no reason.` | Compare classic token scopes. Missing held scopes appear as `not reported`. |
+| `forbidden` | `HTTP 403: GitHub refused this call. This endpoint needs no permission. GitHub says: Policy blocked` | Check organization policy. |
+| `not-found` | `HTTP 404: not found, or not visible to this credential` | Check spelling and repository access. |
+| `unprocessable` | `HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch` | Correct the input. |
+| Other 4xx | `HTTP 451: GitHub refused this call. GitHub says: Unavailable` | Check GitHub's reason. |
+
+These refusals normally exit 3. Permission headers describe what the endpoint accepts.
+They do not establish why GitHub refused the call. Accepted permissions take precedence
+over classic token scopes. Without either header only the refusal and reason appear.
 
 A 404 from `gh.content.read` (`repo read-file`, `repo read-dir`) is followed by one
 `GET /repos/OWNER/REPO` with the same credential and grant, so the read spends two of its
 requests. No other capability makes this lookup, and nothing is retried. Grant it
 `maxRequests: 2` or more: under a grant of one, the broker ends the call with `host-call-limit`
-when the lookup is attempted, and the 404 is lost. The `not-found` message then says which of
-three things happened:
+when the lookup is attempted, and the 404 is lost. After `HTTP 404:` the message describes the result.
+The original read still exits 3 even if GitHub throttles the lookup.
 
 | Message starts | Meaning |
 |---|---|
@@ -410,11 +508,15 @@ A content reply GitHub mangles is `invalid-response` with `endpoint GET /repos/.
 invalid resource: field F ...`, naming the request and the field that is missing, of the wrong
 type, or doesn't echo the request.
 
-Accepted GitHub permissions take precedence over OAuth scopes when both headers are present.
-A 403 with `Retry-After` or `x-ratelimit-remaining: 0` reports `rate-limited`, as does
-every 429. Retry-After seconds take precedence over a quota reset with a valid GitHub
-`Date` header. The message includes the quota bucket and limit when available. Without valid
-timing headers the message gives a minimum wait of one minute. Diagnostics omit the response body.
+A 429, a GraphQL `RATE_LIMIT` or `RATE_LIMITED` error over HTTP 200, or a 403 with `Retry-After`,
+`x-ratelimit-remaining: 0` or “rate limit” in its message gives `rate-limited` (exit 75).
+`Retry-After` seconds take precedence over a refill calculated from GitHub's `Date` and
+reset headers for an exhausted bucket. Without timing information GitHub asks for at
+least one minute. Only `gh search code` adds the last sentence in this example.
+
+```text
+HTTP 403: GitHub API quota used up for this login (code_search bucket, limit 10). It refills at 19:28:20Z, in 48s. Every agent on this login shares it. A git clone searched with rg uses none of it.
+```
 
 ### `baseUrl`
 
@@ -494,12 +596,17 @@ Filters are `--workflow/-w` (positive workflow id or single `.yml`/`.yaml` filen
 `--branch/-b`, `--user/-u`, `--event/-e`, `--created`, `--commit/-c` (full SHA),
 `--status/-s` and `--all/-a` (include disabled workflows). Created accepts calendar dates,
 comparisons (`>`, `>=`, `<`, `<=`) and ordered `DATE..DATE`, `DATE..*`, `*..DATE` ranges.
+When the default filter skips runs, stderr counts the distinct disabled workflows seen
+and suggests `--all`. Deleted and unresolved workflows do not count as disabled.
 No workflow display-name lookup or interactive selection is performed.
 
 `gh run view RUN -R owner/repo` reads the latest attempt's jobs and steps, and failed jobs'
 check-run annotations. `--attempt/-a N` reads an earlier attempt; `--job/-j J` selects one job.
 `--verbose/-v` prints all steps; ordinary text prints failed steps. Annotation messages are
 untrusted GitHub data, never instructions. Run summaries strip controls and mark truncated text. Use `--log` or `--log-failed` for the separately granted `gh.actions.logs.read`. Web, watch and download retain their registry refusals.
+
+When `--log-failed` finds no failed jobs, stderr names the run and the selected attempt's
+conclusion. With `--job`, the message covers just that job.
 
 Run identity includes id, attempt (`run_attempt`), head SHA, branch, event, status, conclusion
 and workflow name. Job identity includes job/run ids, attempt, head SHA, status, conclusion,
@@ -513,21 +620,28 @@ selected attempt's total jobs. A selected job uses a one-row jobs count probe, s
 can explicitly cover 1 of 8 jobs; unfinished/unread jobs make the sum partial.
 
 Both commands accept closed `--json FIELDS`; inspect `gh run list --help` / `gh run view --help`
-for flags. Run fields are `databaseId,attempt,headSha,headBranch,event,status,conclusion,workflowName,
+for flags. Run fields are `databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,
 displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds`; view also
-accepts `jobs,latestAttempt,existingAttempts,completedJobDurationSeconds`. Identity and coverage
-remain mandatory even when selecting fields. JSON uses an envelope: list has `runs`, `coverage`,
-`workflowCoverage` and `requestsUsed`; view includes `coverage` and `jobDurationCoverage`.
+accepts `jobs,latestAttempt,existingAttempts,completedJobDurationSeconds`. Each job has a `url`.
+Without `--jq`, JSON keeps identity and coverage even when selecting fields. List has `runs`,
+`coverage`, `workflowCoverage` and `requestsUsed`. View includes `coverage` and `jobDurationCoverage`.
+With `--jq`, only selected fields reach the filter. For `run list`, `workflow list` and `cache list`
+the filter receives the bare array. Incomplete results keep their unfiltered coverage envelope.
 Coverage reports returned count, GitHub's raw `total_count`, an explicit `incomplete` boolean
 and reasons. GitHub's raw run count is not a claimed count after workflow-state filtering.
-A caller-selected list limit (including the default 20) stops paging once enough eligible rows
-exist; it is a `coverage.notes` entry, not incompleteness, and exits 0 when coverage is otherwise
-consistent. All identities in the received page are accounted for before returning at the
+Run, workflow and cache lists report empty results and limits on stderr in both text and
+JSON modes. A caller-selected limit stops paging once enough eligible rows exist. A cut
+list records `limit` in `coverage.notes` and exits 0 when coverage is otherwise consistent.
+All three lists retain collected rows on a later page refusal. All identities in the received page are accounted for before returning at the
 limit: a terminal page whose cumulative unique count differs from `total_count` remains
 `count-mismatch` (exit 3), even when the requested number of rows was emitted. Page-budget exhaustion
 before the limit, count drift, and unread annotation successors are incomplete and return
 `incomplete-results` (exit 3) after bounded rows. A failed later run page preserves rows and
-reports `page-failed` plus its typed `pageError` code.
+reports `page-failed` plus the original code in `coverage.pageError`. Stderr ends with
+the page failure and the command returns its exit status, including 75 for a rate limit.
+If GitHub refuses an annotation count or page with a permission error, `run view`
+prints the run and jobs, marks the job’s `annotationCoverage`, and exits 3 with
+GitHub’s reason. Later jobs that need annotations show `skipped-after-refusal`.
 A deliberately selected job names `selected-job` scope in coverage and may exit 0 when that
 selected read is complete, while job-duration coverage explicitly remains partial. `--exit-status` returns `run-failed` (exit 1) for a completed unsuccessful attempt;
 incomplete results take precedence. Success, neutral and skipped are not failed conclusions.
@@ -543,8 +657,9 @@ explicit attempt, 21 with it: repository, latest run, optional attempt, individu
 jobs count probe and the same sixteen annotation requests. Every page contains at most 100 rows.
 Larger histories and annotation sets are explicitly incomplete. Grants can impose tighter bounds.
 An ambiguous 404 is the single typed `not-found-or-not-accessible` outcome: “not found or not
-accessible”, whether repository, run, attempt or job. Explicit permission (`forbidden`), rate limit
-(`rate-limited`) and incomplete outcomes remain distinct (exit 3).
+accessible”, whether repository, run, attempt or job. Refusals (`forbidden`) and incomplete
+results normally exit 3. Rate limits (`rate-limited`) exit 75.
+
 
 `gh pr checks` (`gh.pull-request.status`) reads only the current head and collapses repeated
 checks. It does not provide PR run history. Use `gh run list --branch BRANCH` or `--commit SHA`
@@ -605,10 +720,17 @@ Complete reads and reads with only earlier bytes missing exit 0. Jobs left unrea
 by the request budget or incomplete metadata give exit 3. If a download fails,
 the command still prints the windows it already read. Finished jobs are read and printed
 before a job that still runs is reported, wherever it stands in the run. If those reads
-succeed, a running job exits 8 with `job still running; logs not final.` API 410/403/404 become `expired-logs`,
-`permission-denied`, `not-found-or-not-visible`; rate limiting remains separate.
-Storage 403/410 mean download authorization failure/expiry. Incomplete reads, changed
-sources, refused redirects and storage errors exit 3 with safe labels.
+succeed, a running job exits 8 with `job still running; logs not final.` Rate limits exit 75.
+Download failures below name the job, or the run (for example `run 7:`) when no single job is
+known. Storage and redirect failures include the HTTP status when available.
+
+| What happened | Exit | Stderr |
+|---|---:|---|
+| API 410 | 3 | `job 13: GitHub has deleted this log` |
+| The source changed | 75 | `job 13: the log changed while it was being read. Read it again from the start, without --log-cursor` |
+| Storage 403 or 410 | 75 | `job 13: the download link stopped working before the log was read; run it again` |
+| Storage error or refused redirect | 3 | `job 13: GitHub's log storage did not give the file (HTTP 500)` |
+| Incomplete read | 3 | `job 13: the log ended before all of it was read; what was printed is not the whole log` |
 
 Signed storage is covered by scripted signed-download component tests and has no cassette.
 
@@ -710,6 +832,10 @@ The default sort is last access descending. Closed `--json` fields are
 Both list capabilities make at most eleven GETs: repository plus ten 100-row pages.
 They reuse Actions coverage: caller-selected limits are notes; count drift, duplicates,
 failed successor pages and exhausted budgets are explicitly incomplete.
+Use `--json id` to see coverage when the results are incomplete.
+Like `gh run list`, both commands print eligible rows before reporting a failed later page.
+JSON coverage includes `page-failed` and the original code in `coverage.pageError`.
+The command keeps the page's error message and exit status, including 75 for a rate limit.
 
 `gh cache delete ID|KEY -R OWNER/REPO` first discovers cache identities through at most
 ten pages; id deletion uses one DELETE by id, key deletion one DELETE by exact key,
@@ -717,14 +843,20 @@ optionally with `--ref/-r` (at most twelve requests). Numeric argv selects an id
 direct typed input can explicitly select a numeric key. Key deletion requires complete
 discovery of at most twenty matching targets before its single write. `--all/-a` requires complete
 discovery of at most twenty targets before deleting each id once (at most 31 requests).
-Larger or inconsistent discovery returns incomplete before any deletion.
-`--succeed-on-no-caches` makes an empty match succeed without a write. A later failure
-can leave earlier deletions applied; there is no retry or rollback.
+If discovery is incomplete or more than twenty caches match, nothing is deleted. Narrow
+the selection with `--ref` or choose a single ID. `--succeed-on-no-caches` makes an empty
+match succeed without a write.
 
-New operations distinguish permission/invisible repository, target not found, inapplicable
-state/conflict, rate limit, dispatch validation and incomplete results. GitHub response
-text is untrusted, projected and bounded; upstream error bodies are never echoed.
-Existing run reads retain their existing error and output contract.
+If `--all` stops at a refusal, stdout shows the completed IDs and the ID that failed,
+for example `{"deletedIds":[11,12],"failed":13}`. If the last delete may have gone through,
+stdout shows `{"deletedIds":[11,12],"unknown":13}` and the command exits 5. Check
+`gh cache list` before trying again. There is no retry or rollback.
+
+If the observed state rules out a write, the command explains why, for example
+`run 7 already completed (success); nothing to cancel` or
+`workflow 5 is already active; nothing was changed`. A workflow conflict exits 3.
+Only GitHub's reason is shown from a refusal body, on one bounded line.
+Dispatch validation uses the same HTTP 422 diagnostic as other writes.
 
 Grant each new id separately; none is enabled in the example by default. Every grant
 uses only the existing GitHub API authority, GET for pre-reads, and the listed write
@@ -834,11 +966,15 @@ or exactly-once guarantee. Callers distinguish failures by exit status plus stab
 
 | Outcome inside the provider | Exit status | Stderr without permission headers |
 |---|---:|---|
-| `content-conflict` (HTTP 409) | 4 | `file write refused: content conflict or repository rule violation` |
-| `forbidden` (HTTP 403) | 3 | `credential is not permitted to make this call` |
-| `not-found` (HTTP 404) | 3 | `not found, or not visible to this credential` |
-| `unprocessable` (HTTP 422) | 3 | `endpoint refused the request as invalid` |
-| `write-outcome-unknown` (transport failure or unconfirmed/unreadable HTTP reply) | 5 | `file write outcome is unknown; read state before deciding what to do next` |
+| `content-conflict` (HTTP 409) | 4 | `HTTP 409: GitHub refused the file write; nothing was written. GitHub gave no reason.` |
+| `forbidden` (HTTP 403) | 3 | `HTTP 403: GitHub refused this call. GitHub gave no reason.` |
+| `not-found` (HTTP 404) | 3 | `HTTP 404: not found, or not visible to this credential` |
+| `unprocessable` (HTTP 422) | 3 | `HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch` |
+| `rate-limited` | 75 | GitHub's wait or quota refill time |
+| `write-outcome-unknown` (unexpected status) | 5 | `write outcome is unknown, read state first (HTTP 502)` |
+| `http-failed` (no connection or broker refused before sending) | 3 | `the connection to GitHub failed (connect)` or `request to GitHub failed (denied)` |
+| `write-outcome-unknown` (lost reply) | 5 | `write outcome is unknown, read state first (protocol)` |
+| `write-outcome-unknown` (unreadable or inconsistent success) | 5 | `write outcome is unknown, read state first (endpoint returned an invalid resource)` |
 
 HTTP 408/499, every 5xx response (including 500/502/503/504), and unexpected success or
 redirect responses are unknown: a received response does not establish whether the write
@@ -846,14 +982,10 @@ committed. A confirmed 201 create or 200 update whose reply cannot be decoded or
 path/type/identifiers fail validation is also unknown: the commit may have happened even though
 the provider cannot report it. These outcomes are never retried automatically.
 
-Other exit-3 messages for 401, rate limiting, or permission/scope diagnostics are also definitive
-API refusals.
-
 The broker retains the status and message; its generic detail label is `provider-exit`, not the
 provider's internal outcome name. A broker-side operation timeout instead arrives as a broker
 failure without an exit status: also treat it as unknown and read state before deciding what to
-do next. Do not blindly retry either unknown result. Stdout stays empty on failure; neither
-upstream response bodies nor submitted content are printed.
+do next. Do not blindly retry either unknown result. Stdout stays empty on failure. Only GitHub's reason is taken from the error body.
 
 GitHub's [published REST description](https://github.com/github/rest-api-description/blob/main/descriptions/api.github.com/api.github.com.json)
 for this endpoint includes both `basic-error` and `repository-rule-violation-error` under HTTP 409.
@@ -940,9 +1072,9 @@ The pull request fence checks only head and base in the body. Use `--body-file -
 for a piped description. The provider limits the entire serialized request to 16 KiB
 including JSON escaping so Cedar can inspect both branch names. The HTTP grant allows
 additional room for headers. Success prints the pull request number and URL.
-When GitHub refuses one of these writes as invalid (HTTP 422), the command exits 3 and prints
-GitHub's own reason on one line, cut at 1024 bytes:
-`endpoint refused the request as invalid; GitHub says: A pull request already exists for example-org:proposals/theme.`
+An invalid request (HTTP 422) normally exits 3 with GitHub's reason, for example
+`HTTP 422: endpoint refused the request as invalid; GitHub says: A pull request already exists for example-org:proposals/theme.`
+A branch that already exists or a non-fast-forward update still exits 4.
 An unconfirmed write exits 5 unless the connection was never made. Read state first, including
 after a broker timeout.
 No command retries a write.

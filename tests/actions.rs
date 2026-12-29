@@ -319,10 +319,10 @@ fn exchange(path: &str, method: &str, body: Value, response: Value) -> Value {
 
 const ROOT: &str = "/repos/octo/hello";
 fn run_body(attempt: u32) -> Value {
-    json!({"id":7,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"topic","event":"push","status":"completed","conclusion":"failure","name":"CI","path":".github/workflows/ci.yml","display_title":"test","workflow_id":9,"created_at":"2026-01-01T00:00:00Z","run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z","html_url":"https://github.com/octo/hello/actions/runs/7"})
+    json!({"id":7,"run_number":42,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"topic","event":"push","status":"completed","conclusion":"failure","name":"CI","path":".github/workflows/ci.yml","display_title":"test","workflow_id":9,"created_at":"2026-01-01T00:00:00Z","run_started_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:02:00Z","html_url":"https://github.com/octo/hello/actions/runs/7"})
 }
 fn job_body(attempt: u32, failed: bool) -> Value {
-    json!({"id":11,"run_id":7,"run_attempt":attempt,"head_sha":"a".repeat(40),"name":"build","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z","steps":[{"number":1,"name":"test","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z"}],"check_run_url":"https://api.github.com/repos/octo/hello/check-runs/13"})
+    json!({"id":11,"run_id":7,"html_url":"https://example.test/jobs/11","run_attempt":attempt,"head_sha":"a".repeat(40),"name":"build","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z","steps":[{"number":1,"name":"test","status":"completed","conclusion":if failed {"failure"} else {"success"},"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z"}],"check_run_url":"https://api.github.com/repos/octo/hello/check-runs/13"})
 }
 fn get(path: &str, response: Value) -> Value {
     exchange(path, "GET", Value::Null, response)
@@ -363,6 +363,126 @@ fn view_steps(attempt: u32, selected: bool, failed: bool) -> Vec<Value> {
     }
     steps
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_sees_only_selected_run_fields_and_job_urls_also_print_without_a_filter() {
+    for (fields, expr, expected) in [
+        (
+            "jobs",
+            r#".jobs[] | select(.conclusion=="failure") | .url"#,
+            "https://example.test/jobs/11\n",
+        ),
+        ("name,number", ".", "{\"name\":\"CI\",\"number\":42}\n"),
+    ] {
+        let mut args = vec!["run", "view", "7", "-R", "octo/hello", "--json", fields];
+        let (id, input) = b4b_proposal(&args, false).await;
+        let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+        assert_eq!(status, 0, "{error}");
+        let row: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(row["databaseId"], 7);
+        if fields == "jobs" {
+            assert_eq!(row["jobs"][0]["url"], "https://example.test/jobs/11");
+            assert!(row.get("name").is_none() && row.get("number").is_none());
+        } else {
+            assert_eq!(row["name"], "CI");
+            assert_eq!(row["number"], 42);
+        }
+        args.extend(["--jq", expr]);
+        let (id, input) = b4b_proposal(&args, false).await;
+        let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+        assert_eq!(status, 0, "{error}");
+        assert_eq!(out, expected.as_bytes());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_receives_bare_lists_and_exact_run_ids_but_incomplete_rows_keep_their_envelope() {
+    let mut run = run_body(2);
+    run["id"] = json!(9_007_199_254_740_993_u64);
+    let list = |total| {
+        vec![
+            get(ROOT, json!({"id":42})),
+            workflows(),
+            get(
+                &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+                json!({"total_count":total,"workflow_runs":[run]}),
+            ),
+        ]
+    };
+    for (area, fields, expr, steps, expected) in [
+        (
+            "run",
+            "databaseId",
+            ".[0].databaseId",
+            list(1),
+            "9007199254740993\n",
+        ),
+        (
+            "run",
+            "name,number",
+            ".",
+            list(1),
+            "[{\"name\":\"CI\",\"number\":42}]\n",
+        ),
+        (
+            "workflow",
+            "name",
+            ".[0].name",
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!("{ROOT}/actions/workflows?page=1&per_page=100"),
+                    json!({"total_count":1,"workflows":[b4b_workflow("active")]}),
+                ),
+            ],
+            "CI\n",
+        ),
+        (
+            "cache",
+            "key",
+            ".[0].key",
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!(
+                        "{ROOT}/actions/caches?sort=last_accessed_at&direction=desc&page=1&per_page=100"
+                    ),
+                    json!({"total_count":1,"actions_caches":[b4b_cache(5)]}),
+                ),
+            ],
+            "build-linux\n",
+        ),
+    ] {
+        let (id, input) = b4b_proposal(
+            &[
+                area,
+                "list",
+                "-R",
+                "octo/hello",
+                "--json",
+                fields,
+                "--jq",
+                expr,
+            ],
+            false,
+        )
+        .await;
+        let (status, error, out) = invoke(&id, input, steps).await;
+        assert_eq!(status, 0, "{error}");
+        assert_eq!(out, expected.as_bytes());
+    }
+    let mut argv = vec!["run", "list", "-R", "octo/hello", "--json", "name,number"];
+    let (id, input) = b4b_proposal(&argv, false).await;
+    let original = invoke(&id, input, list(2)).await;
+    assert_eq!(original.0, 3);
+    let result: Value = serde_json::from_slice(&original.2).unwrap();
+    assert_eq!(result["runs"][0]["name"], "CI");
+    assert_eq!(result["runs"][0]["number"], 42);
+    assert_eq!(result["coverage"]["incomplete"], true);
+    argv.extend(["-q", "empty"]);
+    let (id, input) = b4b_proposal(&argv, false).await;
+    assert_eq!(invoke(&id, input, list(2)).await, original);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn selected_completed_job_reports_one_of_eight_in_text_and_json_for_both_attempt_modes() {
     for attempt in [1, 2] {
@@ -573,22 +693,32 @@ async fn incomplete_jobs_keep_rows_and_name_partial_time_instead_of_claiming_a_t
     assert_eq!(value["coverage"]["total_count"], 8);
     assert_eq!(value["jobDurationCoverage"]["completedJobs"], 1);
 }
+const THROTTLED_429: &str = "HTTP 429: GitHub is throttling this login. It asks for at least one minute before the next request. Every agent on this login shares it.\n";
+const THROTTLED_403: &str = "HTTP 403: GitHub is throttling this login. It asks for at least one minute before the next request. Every agent on this login shares it.\n";
+
 #[test]
 fn http_script_distinguishes_permission_ambiguous_not_found_and_rate_limit() {
-    for (status, headers, message) in [
+    for (status, headers, exit, message) in [
         (
             403,
             vec![],
-            "credential is not permitted to read Actions or Checks\n",
+            3,
+            "HTTP 403: GitHub refused this call. GitHub gave no reason.\n",
         ),
-        (404, vec![], "not found or not accessible\n"),
-        (429, vec![], "endpoint rate limit is exhausted\n"),
+        (
+            404,
+            vec![],
+            3,
+            "HTTP 404: not found or not accessible; GitHub gave no reason.\n",
+        ),
+        (429, vec![], 75, THROTTLED_429),
         (
             403,
             vec![
                 dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "0").unwrap(),
             ],
-            "endpoint rate limit is exhausted\n",
+            75,
+            THROTTLED_403,
         ),
     ] {
         let h = Harness::<Gh>::get(component()).http(HttpScript::new(
@@ -608,7 +738,7 @@ fn http_script_distinguishes_permission_ambiguous_not_found_and_rate_limit() {
                 json!({"owner":"octo","repo":"hello","runId":7}),
             )
             .unwrap();
-        assert_eq!(output.status, 3);
+        assert_eq!(output.status, exit);
         assert_eq!(output.stderr, message);
         assert_eq!(output.http_calls.len(), 1);
         let req = output.http_request.unwrap();
@@ -673,7 +803,7 @@ async fn every_bad_value_and_registry_refusal_makes_zero_http_calls() {
         vec!["run", "watch", "7"],
         vec!["run", "download", "7"],
         vec!["run", "list", "-R", "octo/hello", "--json", "bogus"],
-        vec!["run", "list", "-R", "octo/hello", "--jq", "."],
+        vec!["run", "view", "7", "-R", "octo/hello", "--log", "--jq", "."],
     ] {
         let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
         let outcome = registry()
@@ -1051,7 +1181,10 @@ async fn later_run_attempt_and_job_404s_use_the_same_ambiguous_outcome() {
         )
         .await;
         assert_eq!(status, 3);
-        assert_eq!(error, "not found or not accessible\n");
+        assert_eq!(
+            error,
+            "HTTP 404: not found or not accessible; GitHub gave no reason.\n"
+        );
         assert!(out.is_empty());
     }
 }
@@ -1178,7 +1311,10 @@ async fn caller_limits_including_the_default_are_notes_and_stop_before_the_next_
             )
             .await;
             assert_eq!(status, 0, "{error}");
-            assert!(error.is_empty());
+            assert_eq!(
+                error,
+                format!("showing the first {limit}; there are more. -L goes to 100\n")
+            );
             if output.is_empty() {
                 let text = String::from_utf8(out).unwrap();
                 assert!(text.contains("\"notes\":[\"limit\"]"));
@@ -1224,7 +1360,25 @@ async fn an_explicitly_selected_disabled_workflow_lists_its_runs_without_all() {
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplete() {
-    for (failure, only_disabled) in [(false, false), (true, false), (true, true)] {
+    for (http, only_disabled, exit, code, line) in [
+        (200, false, 0, "", ""),
+        (
+            503,
+            true,
+            3,
+            "unexpected-status",
+            "HTTP 503: GitHub failed, not your request; running it again may work\n",
+        ),
+        (
+            502,
+            false,
+            75,
+            "unexpected-status",
+            "HTTP 502: GitHub failed, not your request. Wait 8 s before the next request.\n",
+        ),
+        (429, false, 75, "rate-limited", THROTTLED_429),
+    ] {
+        let failure = http != 200;
         let mut disabled = run_body(2);
         disabled["id"] = json!(8);
         disabled["workflow_id"] = json!(10);
@@ -1241,7 +1395,10 @@ async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplet
         );
         second["response"]["headers"]["link"] = json!("<https://ignored.test/next>; rel=\"next\"");
         if failure {
-            second["response"]["status"] = json!(503);
+            second["response"]["status"] = json!(http);
+            if http == 502 {
+                second["response"]["headers"]["Retry-After"] = json!("8");
+            }
         }
         let (status, error, out) = invoke(
             "gh.run.list",
@@ -1249,7 +1406,7 @@ async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplet
             vec![get(ROOT, json!({"id":42})), workflows(), first, second],
         )
         .await;
-        assert_eq!(status, if failure { 3 } else { 0 }, "{error}");
+        assert_eq!((status, error.as_str()), (exit, line));
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
             v["runs"].as_array().unwrap().len(),
@@ -1262,9 +1419,15 @@ async fn list_limits_count_eligible_rows_and_keep_real_paging_failures_incomplet
             }
         );
         assert_eq!(v["coverage"]["incomplete"], failure);
+        assert!(
+            v["note"]
+                .as_str()
+                .unwrap()
+                .contains("runs of 1 disabled workflow left out; use --all")
+        );
         if failure {
             assert_eq!(v["coverage"]["reasons"], json!(["page-failed"]));
-            assert_eq!(v["coverage"]["pageError"], "unexpected-status");
+            assert_eq!(v["coverage"]["pageError"], code);
         } else {
             assert_eq!(v["coverage"]["notes"], json!(["limit"]));
         }
@@ -1428,7 +1591,10 @@ async fn caller_limits_preserve_terminal_count_mismatches_without_an_extra_get()
             if incomplete {
                 assert_eq!(error, "Actions results are incomplete; inspect coverage\n");
             } else {
-                assert!(error.is_empty());
+                assert_eq!(
+                    error,
+                    "showing the first 2; there are more. -L goes to 100\n"
+                );
             }
             if output.is_empty() {
                 let text = String::from_utf8(out).unwrap();
@@ -1562,6 +1728,28 @@ async fn log_inputs_and_conflicting_flags_refuse_without_any_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn refused_log_metadata_requests_keep_the_api_reason_before_any_download() {
+    for (status, expected) in [
+        (301, "HTTP 301: GitHub redirected this request\n"),
+        (
+            410,
+            "HTTP 410: GitHub refused this call. GitHub says: Gone\n",
+        ),
+    ] {
+        let mut step = get(ROOT, json!({"message":"Gone"}));
+        step["response"]["status"] = json!(status);
+        let (exit, stderr, output) = invoke(
+            "gh.actions.logs.read",
+            json!({"owner":"octo","repo":"hello","runId":7,"mode":"all"}),
+            vec![step],
+        )
+        .await;
+        assert_eq!((exit, stderr.as_str()), (3, expected));
+        assert!(output.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn log_host_denial_prints_no_log_lines() {
     for mode in ["all", "failed"] {
         let mut steps = start();
@@ -1598,13 +1786,17 @@ async fn failed_log_collection_stops_metadata_at_ten_job_pages_without_annotatio
         ));
         steps.push(step);
     }
-    let (status, _, out) = invoke(
+    let (status, stderr, out) = invoke(
         "gh.actions.logs.read",
         json!({"owner":"octo","repo":"hello","runId":7,"attempt":1,"mode":"failed"}),
         steps,
     )
     .await;
     assert_eq!(status, 3);
+    assert_eq!(
+        stderr,
+        "run 7: the log ended before all of it was read; what was printed is not the whole log\n"
+    );
     assert!(out.is_empty());
 }
 
@@ -2028,126 +2220,137 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
             api_then(api(410, &[], vec![])),
             any(),
             "expired-logs",
-            "expired-logs\n",
+            "job 11: GitHub has deleted this log\n",
             0,
         ),
         (
             api_then(api(401, &[], vec![])),
             any(),
             "unauthorized",
-            "credential rejected: expired, revoked or malformed\n",
+            "HTTP 401: credential rejected: expired, revoked or malformed; GitHub gave no reason.\n",
             0,
         ),
         (
             api_then(api(500, &[], vec![])),
             any(),
             "unexpected-status",
-            "endpoint returned an unexpected status\n",
+            "HTTP 500: GitHub failed, not your request; running it again may work\n",
             0,
         ),
         (
             api_then(api(403, &[], vec![])),
             any(),
             "permission-denied",
-            "permission-denied\n",
+            "HTTP 403: GitHub refused this call. GitHub gave no reason.\n",
             0,
         ),
         (
             api_then(api(404, &[], vec![])),
             any(),
             "not-found-or-not-visible",
-            "not-found-or-not-visible\n",
+            "HTTP 404: job logs not found or not visible to this login; GitHub gave no reason.\n",
             0,
         ),
         (
             api_then(api(403, &[("x-ratelimit-remaining", "0")], vec![])),
             any(),
             "rate-limited",
-            "rate-limited\n",
+            THROTTLED_403,
+            0,
+        ),
+        (
+            api_then(api(
+                403,
+                &[("x-ratelimit-remaining", "3")],
+                br#"{"message":"You have exceeded a secondary rate limit"}"#.to_vec(),
+            )),
+            any(),
+            "rate-limited",
+            THROTTLED_403,
             0,
         ),
         (
             api_then(api(429, &[], vec![])),
             any(),
             "rate-limited",
-            "rate-limited\n",
+            THROTTLED_429,
             0,
         ),
         (
             api_then(api(301, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "redirect-refused\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 301)\n",
             0,
         ),
         (
             api_then(api(303, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "redirect-refused\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 303)\n",
             0,
         ),
         (
             api_then(api(307, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "redirect-refused\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 307)\n",
             0,
         ),
         (
             signed(),
             storage(403, &[], b""),
             "download-authorization-failure",
-            "download authorization failure\n",
+            "job 11: the download link stopped working before the log was read; run it again\n",
             1,
         ),
         (
             signed(),
             storage(410, &[], b""),
             "download-expiry",
-            "download expiry\n",
+            "job 11: the download link stopped working before the log was read; run it again\n",
             1,
         ),
         (
             signed(),
             storage(500, &[], b""),
             "storage-error",
-            "storage-error\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 500)\n",
             1,
         ),
         (
             signed(),
             storage(416, &[], b""),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-0/abc")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-0/0")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes */10")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-1/10")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
     ] {
@@ -2160,7 +2363,17 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
         assert_eq!(call.rejection, None, "{outcome}");
         assert_eq!(
             (call.status, call.stderr.as_str()),
-            (3, stderr),
+            (
+                if matches!(
+                    outcome,
+                    "rate-limited" | "download-expiry" | "download-authorization-failure"
+                ) {
+                    75
+                } else {
+                    3
+                },
+                stderr
+            ),
             "{outcome}"
         );
         assert!(call.output.is_empty());
@@ -2481,7 +2694,7 @@ async fn a_later_log_error_preserves_the_tail_and_its_retry_command() {
     assert_eq!(call.output, labelled("build", &log[34_500..]));
     let command = call
         .stderr
-        .strip_suffix("\nexpired-logs\n")
+        .strip_suffix("\njob 11: GitHub has deleted this log\n")
         .unwrap()
         .strip_prefix("build: 34500 bytes missing. ")
         .unwrap();
@@ -2629,7 +2842,9 @@ async fn a_failed_download_keeps_its_own_error_and_still_names_the_running_job()
     assert_eq!(call.output, "");
     assert_eq!(
         call.stderr,
-        unread("--log-failed", 1) + &unread("--log-failed", 0) + "expired-logs\n"
+        unread("--log-failed", 1)
+            + &unread("--log-failed", 0)
+            + "job 12: GitHub has deleted this log\n"
     );
 }
 
@@ -2689,9 +2904,10 @@ async fn tampered_cursors_send_nothing_and_changed_size_commit_or_attempt_stops_
         assert!(out.is_empty());
     }
     let input = json!({"owner":"octo","repo":"hello","runId":7,"mode":"all","cursor":cursor});
+    let changed_log = "job 11: the log changed while it was being read. Read it again from the start, without --log-cursor\n";
     log.push(b'!');
     let call = windows(input.clone(), &log, None, &[11]).await;
-    assert_eq!((call.status, call.stderr.as_str()), (3, "source-changed\n"));
+    assert_eq!((call.status, call.stderr.as_str()), (75, changed_log));
     assert!(call.output.is_empty());
     for (key, changed) in [
         ("head_sha", json!("b".repeat(40))),
@@ -2706,7 +2922,7 @@ async fn tampered_cursors_send_nothing_and_changed_size_commit_or_attempt_stops_
         job[key] = changed;
         steps.push(get(&format!("{ROOT}/actions/jobs/11"), job));
         let (status, error, out) = invoke("gh.actions.logs.read", input.clone(), steps).await;
-        assert_eq!((status, error.as_str()), (3, "source-changed\n"));
+        assert_eq!((status, error.as_str()), (75, changed_log));
         assert!(out.is_empty());
     }
 }
@@ -3222,6 +3438,154 @@ async fn b4b_workflow_and_cache_list_flags_preserve_typed_filters_and_exact_quer
     }
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn workflow_and_cache_lists_print_eligible_rows_before_reporting_the_failed_page() {
+    let mut disabled = b4b_workflow("disabled_manually");
+    disabled["id"] = json!(10);
+    for (command, path, body, rows, text) in [
+        (
+            "workflow",
+            "workflows?",
+            json!({"total_count":3,"workflows":[disabled,b4b_workflow("active")]}),
+            json!([{"id":9}]),
+            "9\tCI\tactive\t.github/workflows/ci.yml\n",
+        ),
+        (
+            "cache",
+            "caches?sort=last_accessed_at&direction=desc&",
+            json!({"total_count":2,"actions_caches":[b4b_cache(5)]}),
+            json!([{"id":5}]),
+            "5\tbuild-linux\trefs/heads/main\t1024\n",
+        ),
+    ] {
+        let page = |n| format!("{ROOT}/actions/{path}page={n}&per_page=100");
+        let mut first = get(&page(1), body);
+        let (status, stderr, stdout) = invoke(
+            &format!("gh.{command}.list"),
+            json!({"owner":"octo","repo":"hello"}),
+            vec![get(ROOT, json!({"id":42})), first.clone()],
+        )
+        .await;
+        assert_eq!(status, 3);
+        assert_eq!(stderr, "Actions results are incomplete; inspect coverage\n");
+        let (id, input) = b4b_proposal(&[command, "list", "-R", "octo/hello"], false).await;
+        let plain = invoke(&id, input, vec![get(ROOT, json!({"id":42})), first.clone()]).await;
+        assert_eq!(plain, (3, stderr, text.as_bytes().to_vec()));
+        let value: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(value["coverage"]["reasons"], json!(["count-mismatch"]));
+        assert_eq!(value["coverage"]["pageError"], Value::Null);
+
+        first["response"]["headers"]["link"] = json!("<https://ignored.test/next>; rel=\"next\"");
+        let mut second = get(&page(2), json!({"message":"limit for sample-login"}));
+        second["response"]["status"] = json!(429);
+        second["response"]["headers"]["Retry-After"] = json!("8");
+        let steps = vec![get(ROOT, json!({"id":42})), first, second];
+        for selected in [true, false] {
+            let mut args = vec![command, "list", "-R", "octo/hello"];
+            if selected {
+                args.extend(["--json", "id"]);
+            }
+            let (id, input) = b4b_proposal(&args, false).await;
+            let (status, stderr, stdout) = invoke(&id, input, steps.clone()).await;
+            assert_eq!(status, 75, "{command}: {stderr}");
+            assert_eq!(
+                stderr,
+                "HTTP 429: GitHub is throttling this login. Wait 8 s before the next request. Every agent on this login shares it.\n"
+            );
+            if selected {
+                let value: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(value[format!("{command}s")], rows);
+                assert_eq!(value["requestsUsed"], 3);
+                assert_eq!(value["coverage"]["returnedCount"], 1);
+                assert_eq!(value["coverage"]["incomplete"], true);
+                assert_eq!(value["coverage"]["reasons"], json!(["page-failed"]));
+                assert_eq!(value["coverage"]["pageError"], "rate-limited");
+            } else {
+                assert_eq!(stdout, text.as_bytes());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_delete_by_cache_key_may_have_taken_effect() {
+    for (status, cause) in [
+        (502, "HTTP 502"),
+        (200, "endpoint returned an invalid resource"),
+    ] {
+        let (exit, error, out) = invoke(
+            "gh.cache.delete",
+            json!({"owner":"octo","repo":"hello","key":"build-linux"}),
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!("{ROOT}/actions/caches?key=build-linux&page=1&per_page=100"),
+                    json!({"total_count":1,"actions_caches":[b4b_cache(5)]}),
+                ),
+                b4b_write(
+                    &format!("{ROOT}/actions/caches?key=build-linux"),
+                    "DELETE",
+                    Value::Null,
+                    status,
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(exit, 5);
+        assert_eq!(
+            error,
+            format!("write outcome is unknown, read state first ({cause})\n")
+        );
+        assert!(out.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_delete_all_reports_completed_ids_and_stops_at_the_first_refusal_or_unknown_outcome()
+{
+    let (id, input) = b4b_proposal(&["cache", "delete", "--all", "-R", "octo/hello"], false).await;
+    for (status, exit, field, message) in [
+        (
+            404,
+            3,
+            "failed",
+            "HTTP 404: Actions target was not found; GitHub gave no reason.\n",
+        ),
+        (
+            502,
+            5,
+            "unknown",
+            "write outcome is unknown, read state first (HTTP 502)\n",
+        ),
+    ] {
+        let delete = |id, status| {
+            b4b_write(
+                &format!("{ROOT}/actions/caches/{id}"),
+                "DELETE",
+                Value::Null,
+                status,
+            )
+        };
+        let rows = (11..=14).map(b4b_cache).collect::<Vec<_>>();
+        let steps = vec![
+            get(ROOT, json!({"id":42})),
+            get(
+                &format!("{ROOT}/actions/caches?page=1&per_page=100"),
+                json!({"total_count":4,"actions_caches":rows}),
+            ),
+            delete(11, 204),
+            delete(12, 204),
+            delete(13, status),
+        ];
+        let (code, stderr, stdout) = invoke(&id, input.clone(), steps).await;
+        assert_eq!((code, stderr.as_str()), (exit, message));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).expect("progress"),
+            json!({"deletedIds":[11,12],(field):13})
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn b4b_cache_deletes_pre_read_ids_and_bound_all_before_the_first_write() {
     for flags in [
         vec!["5"],
@@ -3295,21 +3659,32 @@ async fn b4b_cache_deletes_pre_read_ids_and_bound_all_before_the_first_write() {
         let out: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(out["deletedIds"], json!([]));
     }
-    let rows = (1..=21).map(b4b_cache).collect::<Vec<_>>();
-    let (status, _, out) = invoke(
-        "gh.cache.delete",
-        json!({"owner":"octo","repo":"hello","all":true}),
-        vec![
-            get(ROOT, json!({"id":42})),
-            get(
-                &format!("{ROOT}/actions/caches?page=1&per_page=100"),
-                json!({"total_count":21,"actions_caches":rows}),
-            ),
-        ],
-    )
-    .await;
-    assert_eq!(status, 3);
-    assert!(out.is_empty());
+    for (count, message) in [
+        (
+            21,
+            "21 caches match; at most 20 per call. Nothing was deleted.\n",
+        ),
+        (
+            20,
+            "the cache list could not be read whole; nothing was deleted\n",
+        ),
+    ] {
+        let rows = (1..=count).map(b4b_cache).collect::<Vec<_>>();
+        let (status, error, out) = invoke(
+            "gh.cache.delete",
+            json!({"owner":"octo","repo":"hello","all":true}),
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!("{ROOT}/actions/caches?page=1&per_page=100"),
+                    json!({"total_count":21,"actions_caches":rows}),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!((status, error.as_str()), (3, message));
+        assert!(out.is_empty());
+    }
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn b4b_invalid_inputs_and_refused_workflow_web_never_send_http() {
@@ -3363,13 +3738,17 @@ async fn b4b_invalid_inputs_and_refused_workflow_web_never_send_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
     for id in ["gh.run.cancel", "gh.run.force-cancel"] {
-        let (status, _, out) = invoke(
+        let (status, error, out) = invoke(
             id,
             json!({"owner":"octo","repo":"hello","runId":7}),
             start(),
         )
         .await;
         assert_eq!(status, 3);
+        assert_eq!(
+            error,
+            "run 7 already completed (failure); nothing to cancel\n"
+        );
         assert!(out.is_empty());
     }
     let (status, error, out) = invoke(
@@ -3381,7 +3760,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
     assert_eq!(status, 1);
     assert_eq!(error, "run head differs from expected SHA\n");
     assert!(out.is_empty());
-    for (id, extra, run, job) in [
+    for (id, extra, run, job, expected) in [
         (
             "gh.run.rerun",
             json!({}),
@@ -3392,6 +3771,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
                 run
             },
             None,
+            "run 7 is in_progress; wait for completion before trying again\n",
         ),
         (
             "gh.run.delete",
@@ -3403,6 +3783,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
                 run
             },
             None,
+            "run 7 is queued; wait for completion before trying again\n",
         ),
         (
             "gh.run.rerun",
@@ -3413,12 +3794,25 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
                 run
             },
             None,
+            "run 7 succeeded; no failed jobs to rerun\n",
         ),
         (
             "gh.run.rerun",
             json!({"job":11}),
             run_body(2),
             Some(job_body(1, false)),
+            "endpoint returned an invalid resource\n",
+        ),
+        (
+            "gh.run.rerun",
+            json!({"job":11}),
+            run_body(2),
+            Some({
+                let mut job = job_body(2, false);
+                job["status"] = json!("queued");
+                job
+            }),
+            "job 11 is queued; wait for completion before rerunning\n",
         ),
     ] {
         let mut input = json!({"owner":"octo","repo":"hello","runId":7});
@@ -3430,12 +3824,9 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
             get(ROOT, json!({"id":42})),
             get(&format!("{ROOT}/actions/runs/7"), run),
         ];
-        let expected = if let Some(job) = job {
+        if let Some(job) = job {
             steps.push(get(&format!("{ROOT}/actions/jobs/11"), job));
-            "endpoint returned an invalid resource\n"
-        } else {
-            "operation does not apply to the observed target state\n"
-        };
+        }
         let (status, error, out) = invoke(id, input, steps).await;
         assert_eq!(status, 3, "{id}: {error}");
         assert_eq!(error, expected);
@@ -3446,7 +3837,7 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
         ("gh.workflow.disable", "disabled_manually"),
         ("gh.workflow.run", "disabled_manually"),
     ] {
-        let (status, _, out) = invoke(
+        let (status, error, out) = invoke(
             id,
             json!({"owner":"octo","repo":"hello","workflow":9}),
             vec![
@@ -3456,22 +3847,28 @@ async fn b4b_state_conflicts_and_head_mismatches_stop_before_any_mutation() {
         )
         .await;
         assert_eq!(status, 3);
+        assert_eq!(
+            error,
+            format!("workflow 9 is already {state}; nothing was changed\n")
+        );
         assert!(out.is_empty());
     }
 }
 #[test]
 fn b4b_component_http_script_preserves_permission_rate_limit_and_redirect_refusals() {
-    for (status, expected) in [
+    for (status, exit, expected) in [
         (
             403,
-            "repository is invisible or Actions permission is insufficient\n",
+            3,
+            "HTTP 403: GitHub refused this call. GitHub gave no reason.\n",
         ),
         (
             404,
-            "repository is invisible or Actions permission is insufficient\n",
+            3,
+            "HTTP 404: repository not found or not visible to this login; GitHub gave no reason.\n",
         ),
-        (429, "Actions rate limit is exhausted\n"),
-        (302, "GitHub returned an unexpected HTTP status\n"),
+        (429, 75, THROTTLED_429),
+        (302, 3, "HTTP 302: GitHub redirected this request\n"),
     ] {
         let h = Harness::<Gh>::get(component()).http(HttpScript::new(
             "localhost",
@@ -3490,10 +3887,8 @@ fn b4b_component_http_script_preserves_permission_rate_limit_and_redirect_refusa
                 json!({"owner":"octo","repo":"hello","workflow":9}),
             )
             .unwrap();
-        assert_eq!(output.status, 3);
-        if status != 302 {
-            assert_eq!(output.stderr, expected);
-        }
+        assert_eq!(output.status, exit);
+        assert_eq!(output.stderr, expected);
         assert_eq!(output.http_calls.len(), 1);
         let req = output.http_request.unwrap();
         assert_eq!(req.uri, format!("{base}{ROOT}"));
@@ -3537,31 +3932,49 @@ async fn b4b_recorded_empty_scratch_reads_replay_without_claiming_a_workflow_exi
     )
     .await;
     assert_eq!(status, 3);
-    assert_eq!(error, "Actions target was not found\n");
+    assert_eq!(error, "HTTP 404: Actions target was not found\n");
     assert!(out.is_empty());
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write_or_echo_github_text() {
-    for (status, expected) in [
+async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write() {
+    for (status, expected_exit, expected) in [
         (
             403,
-            "repository is invisible or Actions permission is insufficient\n",
+            3,
+            "HTTP 403: GitHub refused this call. GitHub says: Invalid branch\n",
         ),
-        (404, "Actions target was not found\n"),
+        (
+            404,
+            3,
+            "HTTP 404: Actions target was not found; GitHub says: Invalid branch\n",
+        ),
         (
             409,
-            "operation does not apply to the observed target state\n",
+            3,
+            "HTTP 409: operation does not apply to the observed target state; GitHub gave no reason.\n",
         ),
-        (422, "GitHub rejected the workflow inputs\n"),
-        (429, "Actions rate limit is exhausted\n"),
+        (
+            422,
+            3,
+            "HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch\n",
+        ),
+        (429, 75, THROTTLED_429),
+        (
+            502,
+            5,
+            "write outcome is unknown, read state first (HTTP 502)\n",
+        ),
     ] {
-        let mut write = exchange(
+        let mut write = b4b_write(
             &format!("{ROOT}/actions/workflows/9/dispatches"),
             "POST",
             json!({"ref":"main","inputs":{}}),
-            json!({"message":"untrusted\u{1b}".repeat(10000)}),
+            status,
         );
-        write["response"]["status"] = json!(status);
+        if status != 409 {
+            write["response"]["body"] =
+                json!({"json":{"message":"Invalid\nbranch\u{1b}","private":"SENTINEL"}});
+        }
         let (exit, error, out) = invoke(
             "gh.workflow.run",
             json!({"owner":"octo","repo":"hello","workflow":9}),
@@ -3575,7 +3988,7 @@ async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write_or_echo_gi
             ],
         )
         .await;
-        assert_eq!(exit, 3);
+        assert_eq!(exit, expected_exit);
         assert_eq!(error, expected);
         assert!(out.is_empty());
     }
@@ -3588,7 +4001,10 @@ async fn b4b_dispatch_failures_are_distinct_and_never_retry_the_write_or_echo_gi
     )
     .await;
     assert_eq!(status, 3);
-    assert_eq!(error, "Actions target was not found\n");
+    assert_eq!(
+        error,
+        "HTTP 404: Actions target was not found; GitHub gave no reason.\n"
+    );
     assert!(out.is_empty());
 }
 #[tokio::test(flavor = "multi_thread")]
@@ -3858,7 +4274,306 @@ async fn b4b_key_cache_deletion_rejects_more_than_twenty_discovered_targets_with
     assert_eq!(status, 3);
     assert_eq!(
         error,
-        "Actions discovery is incomplete; no further writes attempted\n"
+        "21 caches match; at most 20 per call. Nothing was deleted.\n"
     );
     assert!(out.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_and_workflow_text_count_only_eligible_rows_past_the_limit() {
+    for (state, note) in [
+        (
+            "active",
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+        ("disabled_manually", ""),
+    ] {
+        let mut other = b4b_workflow(state);
+        other["id"] = json!(10);
+        let (status, stderr, stdout) = invoke(
+            "gh.workflow.list",
+            json!({"owner":"octo","repo":"hello","limit":1,"_cliOutput":""}),
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!("{ROOT}/actions/workflows?page=1&per_page=100"),
+                    json!({"total_count":2,"workflows":[b4b_workflow("active"),other]}),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!((status, stderr.as_str()), (0, note));
+        assert_eq!(stdout, b"9\tCI\tactive\t.github/workflows/ci.yml\n");
+    }
+    let (status, stderr, stdout) = invoke(
+        "gh.cache.list",
+        json!({"owner":"octo","repo":"hello","limit":1,"_cliOutput":""}),
+        vec![
+            get(ROOT, json!({"id":42})),
+            get(
+                &format!(
+                    "{ROOT}/actions/caches?sort=last_accessed_at&direction=desc&page=1&per_page=100"
+                ),
+                json!({"total_count":2,"actions_caches":[b4b_cache(5),b4b_cache(6)]}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (0, "showing 1 of 2; -L goes to 100\n")
+    );
+    assert_eq!(stdout, b"5\tbuild-linux\trefs/heads/main\t1024\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_exclusions_count_distinct_disabled_workflows_even_after_the_last_eligible_run() {
+    let states = json!([{"id":9,"state":"active"},{"id":10,"state":"disabled_manually"},{"id":11,"state":"disabled_fork"},{"id":12,"state":"deleted"}]);
+    let runs = [9, 10, 10, 11, 12]
+        .into_iter()
+        .enumerate()
+        .map(|(index, workflow)| {
+            let mut run = run_body(2);
+            run["id"] = json!(7 + index);
+            run["workflow_id"] = json!(workflow);
+            run
+        })
+        .collect::<Vec<_>>();
+    let (status, stderr, stdout) = invoke(
+        "gh.run.list",
+        json!({"owner":"octo","repo":"hello","limit":1,"_cliOutput":"databaseId"}),
+        vec![
+            get(ROOT, json!({"id":42})),
+            get(
+                &format!("{ROOT}/actions/workflows?page=1&per_page=100"),
+                json!({"total_count":4,"workflows":states}),
+            ),
+            get(
+                &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+                json!({"total_count":5,"workflow_runs":runs}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (0, "runs of 2 disabled workflows left out; use --all\n")
+    );
+    let value: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(value["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(value["runs"][0]["databaseId"], 7);
+    assert!(value.get("note").is_none());
+    assert_eq!(value["coverage"]["notes"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_failed_logs_name_only_the_attempt_or_job_read() {
+    for (job, note) in [
+        (None, "no failed jobs in run 7 (conclusion: cancelled)\n"),
+        (Some(11), "job 11 did not fail (conclusion: success)\n"),
+    ] {
+        let mut steps = start();
+        let mut run = run_body(1);
+        run["conclusion"] = json!("cancelled");
+        steps.push(get(&format!("{ROOT}/actions/runs/7/attempts/1"), run));
+        let mut input =
+            json!({"owner":"octo","repo":"hello","runId":7,"attempt":1,"mode":"failed"});
+        if let Some(id) = job {
+            input["job"] = json!(id);
+            steps.push(get(&format!("{ROOT}/actions/jobs/11"), job_body(1, false)));
+        } else {
+            steps.push(get(
+                &format!("{ROOT}/actions/runs/7/attempts/1/jobs?page=1&per_page=100"),
+                json!({"total_count":1,"jobs":[job_body(1,false)]}),
+            ));
+        }
+        let (status, stderr, stdout) = invoke("gh.actions.logs.read", input, steps).await;
+        assert_eq!((status, stderr.as_str()), (0, note));
+        assert!(stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_unresolved_runs_leave_coverage_and_jq_intact() {
+    let mut missing = run_body(2);
+    missing["id"] = json!(8);
+    missing["workflow_id"] = json!(77);
+    let mut last = run_body(2);
+    last["id"] = json!(9);
+    for (limit, jq) in [(1, false), (1, true), (2, true)] {
+        let mut input =
+            json!({"owner":"octo","repo":"hello","limit":limit,"_cliOutput":"databaseId"});
+        if jq {
+            input["_cliJq"] = json!(".[].databaseId");
+        }
+        let page = get(
+            &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+            json!({"total_count":3,"workflow_runs":[run_body(2),missing,last]}),
+        );
+        let (status, stderr, stdout) = invoke(
+            "gh.run.list",
+            input,
+            vec![get(ROOT, json!({"id":42})), workflows(), page],
+        )
+        .await;
+        if limit == 2 {
+            assert_eq!(
+                (status, stderr.as_str()),
+                (3, "Actions results are incomplete; inspect coverage\n")
+            );
+            let value: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(value["coverage"]["reasons"], json!(["workflow-unresolved"]));
+            assert_eq!(value["runs"].as_array().unwrap().len(), 2);
+            continue;
+        }
+        assert_eq!(
+            (status, stderr.as_str()),
+            (0, "showing the first 1; there are more. -L goes to 100\n")
+        );
+        if jq {
+            assert_eq!(stdout, b"7\n");
+        } else {
+            let value: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(
+                value["coverage"],
+                json!({"returnedCount":1,"total_count":3,"incomplete":false,"reasons":[],"notes":["limit"],"pageError":null})
+            );
+            assert_eq!(value["runs"].as_array().unwrap().len(), 1);
+            assert_eq!(value["runs"][0]["databaseId"], 7);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_actions_rows_need_only_identity_and_filter_fields() {
+    for (kind, path, key, first, extra, field, note) in [
+        (
+            "cache",
+            "caches?sort=last_accessed_at&direction=desc&",
+            "actions_caches",
+            b4b_cache(7),
+            json!({"id":8}),
+            "id",
+            "showing 1 of 2; -L goes to 100\n",
+        ),
+        (
+            "workflow",
+            "workflows?",
+            "workflows",
+            b4b_workflow("active"),
+            json!({"id":8,"state":"active"}),
+            "id",
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+        (
+            "run",
+            "runs?",
+            "workflow_runs",
+            run_body(2),
+            json!({"id":8,"workflow_id":9}),
+            "databaseId",
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+    ] {
+        let mut steps = vec![get(ROOT, json!({"id":42}))];
+        if kind == "run" {
+            steps.push(workflows());
+        }
+        steps.push(get(
+            &format!("{ROOT}/actions/{path}page=1&per_page=100"),
+            json!({"total_count":2,(key):[first,extra]}),
+        ));
+        let (status, stderr, stdout) = invoke(
+            &format!("gh.{kind}.list"),
+            json!({"owner":"octo","repo":"hello","limit":1,"_cliOutput":field,"_cliJq":format!(".[].{field}")}),
+            steps,
+        ).await;
+        assert_eq!((status, stderr.as_str()), (0, note), "{kind}");
+        assert_eq!(stdout, if kind == "workflow" { b"9\n" } else { b"7\n" });
+    }
+}
+
+fn refused_view_steps(index: usize) -> Vec<Value> {
+    let mut steps = view_steps(2, false, true);
+    steps.truncate(index + 1);
+    steps[index]["response"]["status"] = json!(403);
+    steps[index]["response"]["body"]["json"] = json!({"message":"Checks access denied"});
+    steps
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_annotation_counts_and_pages_keep_the_run_and_jobs_with_the_reason() {
+    let note = "annotations for job 11 could not be read: HTTP 403: GitHub refused this call. GitHub says: Checks access denied";
+    for index in [3, 4] {
+        for output in [None, Some(""), Some("jobs")] {
+            let mut steps = refused_view_steps(index);
+            let mut other = job_body(2, true);
+            other["id"] = json!(12);
+            steps[2]["response"]["body"]["json"] =
+                json!({"total_count":2,"jobs":[job_body(2,true),other]});
+            let mut input = json!({"owner":"octo","repo":"hello","runId":7});
+            if let Some(fields) = output {
+                input["_cliOutput"] = json!(fields);
+            }
+            let (exit, stderr, stdout) = invoke("gh.run.read", input, steps).await;
+            assert_eq!((exit, stderr), (3, format!("{note}\n")));
+            if output == Some("") {
+                let text = String::from_utf8(stdout).unwrap();
+                for line in [
+                    "7\tattempt 2\t",
+                    "Job 11\trun 7",
+                    "Job 12\trun 7",
+                    "annotations-incomplete",
+                ] {
+                    assert!(text.contains(line), "{text}");
+                }
+            } else {
+                let run: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(run["databaseId"], 7);
+                assert_eq!(run["jobs"][1]["databaseId"], 12);
+                assert_eq!(
+                    run["jobs"][1]["annotationCoverage"]["reasons"],
+                    json!(["skipped-after-refusal"])
+                );
+                assert_eq!(
+                    run["coverage"]["reasons"],
+                    json!(["annotations-incomplete"])
+                );
+                let coverage = &run["jobs"][0]["annotationCoverage"];
+                assert_eq!(coverage["incomplete"], true);
+                assert_eq!(coverage["pageError"], "forbidden");
+                assert_eq!(
+                    coverage["total_count"],
+                    if index == 3 { Value::Null } else { json!(1) }
+                );
+                if output.is_none() {
+                    assert_eq!(run["note"], note);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_or_job_refusals_and_throttled_or_malformed_annotations_still_fail_without_output() {
+    let refused = "HTTP 403: GitHub refused this call. GitHub says: Checks access denied\n";
+    let mut limited = refused_view_steps(4);
+    limited[4]["response"]["headers"]["x-ratelimit-remaining"] = json!("0");
+    let mut malformed = refused_view_steps(3);
+    malformed[3]["response"]["status"] = json!(200);
+    for (steps, status, message) in [
+        (refused_view_steps(1), 3, refused),
+        (refused_view_steps(2), 3, refused),
+        (limited, 75, THROTTLED_403),
+        (malformed, 3, "endpoint returned an invalid resource\n"),
+    ] {
+        let (exit, stderr, stdout) = invoke(
+            "gh.run.read",
+            json!({"owner":"octo","repo":"hello","runId":7,"_cliOutput":"jobs"}),
+            steps,
+        )
+        .await;
+        assert_eq!((exit, stderr.as_str()), (status, message));
+        assert!(stdout.is_empty());
+    }
 }
