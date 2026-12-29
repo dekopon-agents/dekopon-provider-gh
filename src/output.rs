@@ -192,9 +192,18 @@ pub(crate) fn render(
             | "gh.search.commits"
     ) || (id == "gh.content.read" && input.get("_cliKind") == Some(&json!("read-dir")));
     if id == "gh.content.read" {
-        let expected = if list { "dir" } else { "file" };
-        if value["type"] != expected {
-            return Err(crate::invalid_response());
+        let path = value["path"].as_str().ok_or_else(crate::invalid_response)?;
+        let message = match (list, value["type"].as_str()) {
+            (true, Some("dir")) | (false, Some("file")) => None,
+            (false, Some("dir")) => Some(format!("{path} is a folder; use gh repo read-dir")),
+            (true, Some("file")) => Some(format!("{path} is a file; use gh repo read-file")),
+            (false, Some(kind @ ("symlink" | "submodule"))) => {
+                Some(format!("{path} is a {kind}, not a file"))
+            }
+            _ => return Err(crate::invalid_response()),
+        };
+        if let Some(message) = message {
+            return Err(ProviderError::new("invalid-request", message));
         }
     }
     let source = match id {
