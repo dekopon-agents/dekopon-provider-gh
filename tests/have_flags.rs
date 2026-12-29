@@ -75,16 +75,17 @@ async fn jq_prints_each_result_and_distinguishes_filter_failures_from_request_fa
     ] {
         let step = exchange(path, "GET", Value::Null, body);
         let mut words = args;
-        words.push(r#".title, .number, 1.25, true, false, {title}, [.title, null], empty"#);
+        words.push(r#".title, .number, 1.25, true, false, {title}, [.title, null, 4/2], empty"#);
         let (status, stderr, stdout) = filtered(&words, vec![step.clone()], None).await;
         assert_eq!(status, 0, "{stderr}");
         assert_eq!(
             stdout,
-            b"Review\n\n1.25\ntrue\nfalse\n{\"title\":\"Review\"}\n[\"Review\",null]\n"
+            b"Review\n\n1.25\ntrue\nfalse\n{\"title\":\"Review\"}\n[\"Review\",null,2]\n"
         );
         words.pop();
         for (expr, detail) in [
             (". |", "byte 3 near \"\": expected term"),
+            ("", "byte 0 near \"\": expected term"),
             ("env", "byte 0 near \"env\": undefined filter"),
             (". | now", "byte 4 near \"now\": undefined filter"),
             ("unknown", "byte 0 near \"unknown\": undefined filter"),
@@ -116,6 +117,16 @@ async fn jq_prints_each_result_and_distinguishes_filter_failures_from_request_fa
             filtered(&words[..words.len() - 2], vec![failed], None).await
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jq_does_not_print_a_partial_array_when_a_result_has_no_json_form() {
+    let step = exchange("/user", "GET", Value::Null, json!({"login":"octo"}));
+    let (status, stderr, stdout) =
+        filtered(&["api", "user", "-q", ".login, [1, nan]"], vec![step], None).await;
+    assert_eq!(status, 3, "{stderr}");
+    assert_eq!(stdout, b"octo\n");
+    assert!(stderr.contains("NaN has no JSON form"), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2174,22 +2185,25 @@ async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_en
             page(false),
         ),
     ];
-    let (status, stderr, stdout) = filtered(
-        &[
-            "api",
-            "graphql",
-            "-F",
-            "query=@-",
-            "--paginate",
-            "-q",
-            ".data.viewer.repositories.pageInfo.hasNextPage",
-        ],
-        steps.clone(),
-        Some(document.as_bytes().to_vec()),
-    )
-    .await;
+    let args = [
+        "api",
+        "graphql",
+        "-F",
+        "query=@-",
+        "--paginate",
+        "-q",
+        ".data.viewer.repositories.pageInfo.hasNextPage",
+    ];
+    let query = |steps| filtered(&args, steps, Some(document.as_bytes().to_vec()));
+    let (status, stderr, stdout) = query(steps.clone()).await;
     assert_eq!(status, 0, "{stderr}");
     assert_eq!(stdout, b"true\nfalse\n");
+    let mut repeated = steps.clone();
+    repeated[1]["response"]["body"]["json"] = page(true);
+    let (status, stderr, stdout) = query(repeated).await;
+    assert_eq!(status, 3);
+    assert_eq!(stderr, "GitHub repeated a pagination cursor\n");
+    assert_eq!(stdout, format!("true\n{}\n", page(true)).as_bytes());
     let (status, stderr, stdout) = invoke_with_stdin(
         capability.as_str(),
         input,

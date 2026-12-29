@@ -5,12 +5,61 @@ use jaq_core::{
     data::JustLut,
     load::{self, Arena, File, Loader},
 };
-use jaq_json::Val;
-use serde_json::Value;
+use jaq_json::{Num, Val};
+use serde::{Serialize, Serializer, ser::Error as _};
+use serde_json::{Value, value::RawValue};
 
 use crate::{ProviderError, ids};
 
 pub(crate) struct Filter(jaq_core::Filter<JustLut<Val>>);
+
+struct Json<'a>(&'a Val, usize);
+
+impl Serialize for Json<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self(value, depth) = *self;
+        if depth > 128 {
+            return Err(S::Error::custom("jq result nested deeper than 128 levels"));
+        }
+        let nested = |value| Json(value, depth + 1);
+        match value {
+            Val::Null => serializer.serialize_unit(),
+            Val::Bool(flag) => serializer.serialize_bool(*flag),
+            Val::Num(Num::Int(n)) => n.serialize(serializer),
+            Val::Num(Num::Float(n)) if !n.is_finite() => {
+                Err(S::Error::custom(format_args!("{value} has no JSON form")))
+            }
+            Val::Num(Num::Float(n))
+                if n.fract() != 0.0 || n.abs() > 1e17 || (*n == 0.0 && n.is_sign_negative()) =>
+            {
+                serializer.serialize_f64(*n)
+            }
+            Val::Num(number) => {
+                let text = match number {
+                    Num::Float(n) => n.to_string(),
+                    _ => number.to_string(),
+                };
+                serde_json::from_str::<&RawValue>(&text)
+                    .map_err(S::Error::custom)?
+                    .serialize(serializer)
+            }
+            Val::TStr(text) => serializer.serialize_str(&String::from_utf8_lossy(text)),
+            Val::BStr(_) => Err(S::Error::custom("a byte string has no JSON form")),
+            Val::Arr(items) => serializer.collect_seq(items.iter().map(nested)),
+            Val::Obj(fields) => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields.iter() {
+                    let Val::TStr(key) = key else {
+                        return Err(S::Error::custom("JSON object keys must be strings"));
+                    };
+                    map.serialize_entry(&String::from_utf8_lossy(key), &nested(value))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
 
 fn syntax(code: &str, token: &str, reason: impl std::fmt::Display) -> ProviderError {
     let offset = load::span(code, token).start;
@@ -96,10 +145,15 @@ impl Filter {
                 ProviderError::jq(reason, mutation)
             })?;
             match value {
-                Val::Null => writeln!(out),
-                Val::TStr(text) => writeln!(out, "{}", jaq_json::bstr(&*text)),
-                value => writeln!(out, "{value}"),
+                Val::Null => Ok(()),
+                Val::TStr(text) => out.write_all(String::from_utf8_lossy(&text).as_bytes()),
+                value => {
+                    let json = serde_json::to_vec(&Json(&value, 0))
+                        .map_err(|error| ProviderError::jq(error, mutation))?;
+                    out.write_all(&json)
+                }
             }
+            .and_then(|()| writeln!(out))
             .map_err(|error| ProviderError::jq(error, mutation))?;
         }
         Ok(())
@@ -128,13 +182,13 @@ pub(crate) fn command(
         id,
         ids::RUN_LIST | ids::RUN_READ | ids::WORKFLOW_LIST | ids::CACHE_LIST
     ) {
-        let value: Value = crate::decode(&bytes)?;
+        let mut value: Value = crate::decode(&bytes)?;
         let fields = fields.as_deref().ok_or_else(crate::invalid_input)?;
         let selected = match id {
             ids::RUN_LIST => crate::output::select(&value["runs"], fields, true),
             ids::RUN_READ => crate::output::select(&value, fields, false),
-            ids::WORKFLOW_LIST => value["workflows"].clone(),
-            _ => value["caches"].clone(),
+            ids::WORKFLOW_LIST => value["workflows"].take(),
+            _ => value["caches"].take(),
         };
         bytes.clear();
         serde_json::to_writer(&mut bytes, &selected)

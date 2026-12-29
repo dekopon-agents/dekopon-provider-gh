@@ -533,19 +533,29 @@ fn auth_empty_input_and_its_grant_are_unchanged_while_json_is_optional()
         .expect("auth capability");
     assert_eq!(auth.input_schema["required"], json!([]));
     assert_eq!(
-        auth.input_schema["properties"]
-            .as_object()
-            .expect("properties")
-            .len(),
-        1
+        auth.input_schema["properties"],
+        json!({
+            "_cliOutput": {"type":"string","maxLength":512},
+            "_cliJq": {"type":"string"}
+        })
     );
-    assert!(auth.input_schema["properties"].get("_cliOutput").is_some());
     for (words, expected) in [
         (vec!["auth", "status"], json!({})),
         (vec!["auth", "status", "-a"], json!({})),
         (
             vec!["auth", "status", "--json", "remaining,limit"],
             json!({"_cliOutput":"remaining,limit"}),
+        ),
+        (
+            vec![
+                "auth",
+                "status",
+                "--json",
+                "remaining,limit",
+                "-q",
+                ".remaining",
+            ],
+            json!({"_cliOutput":"remaining,limit","_cliJq":".remaining"}),
         ),
     ] {
         let CommandRunOutcome::Proposed {
@@ -580,6 +590,8 @@ fn auth_empty_input_and_its_grant_are_unchanged_while_json_is_optional()
             assert_eq!(output.status, 0, "{}", output.stderr);
             let expected = if expected == json!({}) {
                 json!({"limit":5000,"remaining":4999,"reset":42})
+            } else if expected.get("_cliJq").is_some() {
+                json!(4999)
             } else {
                 json!({"remaining":4999,"limit":5000})
             };

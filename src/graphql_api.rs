@@ -292,7 +292,22 @@ pub(crate) fn execute(
             ),
             _ => None,
         };
-        if let Some(filter) = filter.as_ref().filter(|_| !errors) {
+        let failure = if errors {
+            Some(crate::graphql::reported(
+                envelope["errors"].as_array().map_or(&[], Vec::as_slice),
+            ))
+        } else if cursor.is_some_and(|cursor| {
+            !seen.insert(cursor.to_owned())
+                || payload.variables.get("endCursor").and_then(Value::as_str) == Some(cursor)
+        }) {
+            Some(ProviderError::new(
+                "incomplete-results",
+                "GitHub repeated a pagination cursor",
+            ))
+        } else {
+            None
+        };
+        if let Some(filter) = filter.as_ref().filter(|_| failure.is_none()) {
             filter.apply(
                 &response.body,
                 crate::graphql::mentions_mutation(&payload.query),
@@ -311,20 +326,10 @@ pub(crate) fn execute(
             out.write_all(b"\n").map_err(|_| invalid_response())?;
         }
         first = false;
-        if errors {
-            return Err(crate::graphql::reported(
-                envelope["errors"].as_array().map_or(&[], Vec::as_slice),
-            ));
+        if let Some(error) = failure {
+            return Err(error);
         }
         let Some(cursor) = cursor else { return Ok(()) };
-        if !seen.insert(cursor.to_owned())
-            || payload.variables.get("endCursor").and_then(Value::as_str) == Some(cursor)
-        {
-            return Err(ProviderError::new(
-                "incomplete-results",
-                "GitHub repeated a pagination cursor",
-            ));
-        }
         payload.variables.insert("endCursor".into(), json!(cursor));
     }
 }
