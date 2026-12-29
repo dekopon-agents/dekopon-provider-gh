@@ -99,6 +99,10 @@ pub(crate) fn read(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<crate::Report, ProviderError> {
     let input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
+    let fields = input.cli.as_deref();
+    if input.comments {
+        crate::pulls::validate_comments(fields.unwrap_or(""))?;
+    }
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     validate_number(input.number)?;
@@ -118,8 +122,7 @@ pub(crate) fn read(
     if issue.number != input.number {
         return Err(invalid_response());
     }
-    if input.comments || input.cli.is_some() {
-        let fields = input.cli.as_deref();
+    if input.comments || fields.is_some() {
         let mut report = crate::Report::bounded_row(cli_issue(&issue, &raw)?, fields);
         if fields == Some("") && issue.pull_request.is_some() {
             report.value["isDraft"] = raw["draft"].clone();

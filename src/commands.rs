@@ -984,7 +984,7 @@ const ISSUES: &[Leaf] = &[
                 )
                 .arg(number_arg("Issue number"))
                 .arg(repo_arg(true))
-                .after_help("Try gh issue view 7 -R o/r --comments. Two GETs read up to 100 comments. Check stderr for more.")
+                .after_help("Try gh issue view 7 -R o/r --comments. Two GETs read up to 100 comments. Check stderr for more.\nWith --comments and --json, include comments in the field list, e.g. --json title,comments.")
                 .args(json_args())
         },
     },
@@ -1585,7 +1585,9 @@ fn dispatch(
                         )));
                     }
                 }
-                if command == "pr view" && matches.get_flag("comments") {
+                if matches!(command.as_str(), "pr view" | "issue view")
+                    && matches.get_flag("comments")
+                {
                     crate::pulls::validate_comments(value)?;
                 }
                 value.as_str()
