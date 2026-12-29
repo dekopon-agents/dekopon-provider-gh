@@ -403,10 +403,7 @@ fn text_matches(value: &Value) -> Value {
 fn project(id: &str, fields: &str, item: Value) -> Result<Value, ProviderError> {
     let mut row = serde_json::Map::new();
     for field in fields.split(',') {
-        if field == "state"
-            && id == crate::ids::SEARCH_PRS
-            && !item["pull_request"]["merged_at"].is_null()
-        {
+        if field == "state" && crate::issues::is_merged(&item) {
             row.insert(field.to_owned(), json!("merged"));
             continue;
         }

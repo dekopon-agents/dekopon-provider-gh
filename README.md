@@ -48,9 +48,11 @@ Supported `gh pr list/view`, `gh issue list/view`, `gh repo view/list/read-file/
 accept closed, comma-separated `--json FIELDS`; bare, unknown and repeated fields refuse as usage.
 Without `--json`, lists print tab-separated rows and files print their contents.
 `gh pr view` and `gh issue view` print `title:`, `state:`, `author:` and `url:` on separate
-lines, then `--` and the body. An open draft says `DRAFT` and a merged PR says `MERGED`.
-`--comments` adds one bounded page of issue comments. On a PR, stderr points to
-`--json reviews` for reviews. Direct calls carry notices in `note`.
+lines, then `--` and the body. An open draft says `DRAFT` and a merged PR says `MERGED`,
+even when you pass its number to `gh issue view`. In JSON an open draft keeps state `OPEN`.
+In text, `--comments` adds one bounded page of issue comments. When `gh pr view --comments`
+shows comments without reviews, stderr points to `--json reviews`. This includes JSON
+selections such as `--json comments,projectItems`. Direct calls carry notices in `note`.
 
 `gh pr list` accepts `--state merged`, filtering closed pulls to merged results, and both
 PR and issue lists accept `--state all`. PR lists accept base/head, label, assignee, draft,
@@ -63,8 +65,9 @@ branch and explains why on stderr. Selecting `headRefName`, `headRefOid`, `baseR
 or `baseRefOid` exits 2 before HTTP. Use `gh pr view 7 -R o/r --json headRefName` instead.
 `gh pr list -R o/r --search fix --state merged --json state,mergedAt` shows `MERGED`
 and the merge time from the search result. An explicit null stays null. An omitted
-time also prints as null with a notice on stderr. `gh search prs -R o/r --json state` uses
-lowercase `open`, `closed` and `merged`.
+time also prints as null with a notice on stderr. If a closed hit lacks the field,
+`--json state` also warns because the reply cannot distinguish a merge from a close.
+`gh search prs` and `gh search issues --include-prs` use lowercase `open`, `closed` and `merged`.
 
 `pr diff --patch` selects the patch Accept header; `--name-only` extracts names from the same
 diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
@@ -156,7 +159,8 @@ silently. Broker denials and other errors propagate to the caller.
 When GitHub links to another page of commit files, `gh api repos/OWNER/REPO/commits/REF`
 keeps the raw reply and reports the file count shown on stderr. `gh repo read-file` keeps up
 to 192 KiB of text on a UTF-8 boundary. If cut, stderr gives the byte counts and points to
-`git clone`. Files that aren't valid UTF-8 print as base64 with a notice on stderr.
+`git clone`. Files that aren't valid UTF-8 print as base64 with a notice on stderr
+when the output includes `content`.
 Both plain text and JSON content contain only file data.
 Other text fields cut at their byte bound end, in JSON and text alike, with the line
 `[dekopon: truncated to N bytes of M]`.

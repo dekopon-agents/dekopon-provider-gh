@@ -200,9 +200,15 @@ fn read_view(
             )?;
         }
         if input.comments && fields.is_empty() {
-            report.add("reviews are not shown; use --json reviews");
             report.value["comments"] = json!(crate::view_items(send, base, &format!("{path}issues/{}/comments?per_page=100", input.number), &["created_at"])?
                 .into_iter().map(|comment| json!({"author": comment["user"]["login"].as_str().map(|login| json!({"login": login})), "body": comment["body"], "createdAt": comment["created_at"]})).collect::<Vec<_>>());
+        }
+        if input.comments
+            && report.value.get("comments").is_some()
+            && report.value.get("reviews").is_none()
+            && report.value.get("latestReviews").is_none()
+        {
+            report.add("reviews are not shown; use --json reviews");
         }
         return Ok(report);
     }

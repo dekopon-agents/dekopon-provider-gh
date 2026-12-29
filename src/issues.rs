@@ -98,10 +98,7 @@ pub(crate) fn read(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Value, ProviderError> {
-    let mut input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
-    if input.comments && input.cli.is_none() {
-        input.cli = Some(String::new());
-    }
+    let input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     validate_number(input.number)?;
@@ -121,8 +118,11 @@ pub(crate) fn read(
     if issue.number != input.number {
         return Err(invalid_response());
     }
-    if let Some(fields) = input.cli.as_deref() {
+    if let Some(fields) = input.cli.as_deref().or(input.comments.then_some("")) {
         let mut projected = cli_issue(&issue, &raw, fields)?;
+        if input.cli.as_deref() == Some("") && issue.pull_request.is_some() {
+            projected["isDraft"] = raw["draft"].clone();
+        }
         if input.comments || fields.split(',').any(|field| field == "comments") {
             let path = format!(
                 "/repos/{}/{}/issues/{}/comments?per_page=100",
@@ -159,6 +159,10 @@ pub(crate) fn read(
     }))
 }
 
+pub(crate) fn is_merged(raw: &Value) -> bool {
+    !raw["pull_request"]["merged_at"].is_null()
+}
+
 pub(crate) fn cli_issue(
     issue: &RawIssue,
     raw: &Value,
@@ -177,9 +181,16 @@ pub(crate) fn cli_issue(
     {
         return Err(invalid_response());
     }
+    let state = if is_merged(raw) {
+        "MERGED"
+    } else if issue.state == "closed" {
+        "CLOSED"
+    } else {
+        "OPEN"
+    };
     Ok(json!({
         "number": issue.number, "title": title, "body": body,
-        "state": if issue.state == "closed" { "CLOSED" } else { "OPEN" },
+        "state": state,
         "author": raw["user"]["login"].as_str().map(|login| json!({"login": login})),
         "assignees": raw["assignees"].as_array().map(|users| users.iter()
             .filter_map(|user| user["login"].as_str().map(|login| json!({"login": login})))

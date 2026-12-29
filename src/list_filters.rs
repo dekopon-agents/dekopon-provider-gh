@@ -238,6 +238,8 @@ pub(crate) fn run(
         }
         true
     };
+    let show_time = input.cli.is_none() || fields.split(',').any(|field| field == "mergedAt");
+    let show_state = fields.split(',').any(|field| field == "state");
     let mut missing_merge_time = false;
     let project = |raw: Value| {
         if pr && !search {
@@ -251,11 +253,9 @@ pub(crate) fn run(
         if pr {
             row["isDraft"] = raw["draft"].clone();
             let merged_at = raw["pull_request"].get("merged_at");
-            missing_merge_time |= merged_at.is_none();
+            missing_merge_time |=
+                merged_at.is_none() && (show_time || (show_state && row["state"] == "CLOSED"));
             row["mergedAt"] = json!(merged_at);
-            if !row["mergedAt"].is_null() {
-                row["state"] = json!("MERGED");
-            }
         }
         Ok(row)
     };
@@ -319,9 +319,7 @@ pub(crate) fn run(
         if fields.is_empty() && report.value["pullRequests"].get(0).is_some() {
             report.add("GitHub's search doesn't return branch names");
         }
-        if missing_merge_time
-            && (input.cli.is_none() || fields.split(',').any(|field| field == "mergedAt"))
-        {
+        if missing_merge_time {
             report.add("GitHub's search didn't say when these were merged");
         }
     }

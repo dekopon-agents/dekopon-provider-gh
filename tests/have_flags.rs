@@ -3500,6 +3500,78 @@ async fn search_prs_distinguishes_merged_from_closed_in_one_page() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn issue_views_keep_the_pull_state_with_and_without_comments() {
+    for (state, merged_at, draft, header, selected) in [
+        (
+            "closed",
+            json!("2026-01-03T00:00:00Z"),
+            false,
+            "MERGED",
+            "MERGED",
+        ),
+        ("open", Value::Null, true, "DRAFT", "OPEN"),
+        ("closed", Value::Null, true, "CLOSED", "CLOSED"),
+    ] {
+        let mut item = list_item(7);
+        item["state"] = json!(state);
+        item["pull_request"] = json!({"merged_at":merged_at});
+        item["draft"] = json!(draft);
+        item["body"] = json!("Details");
+        let issue = list_page("/repos/o/r/issues/7", item, false);
+        let mut args = vec!["issue", "view", "7", "-R", "o/r"];
+        let text = format!("title:\tFix\nstate:\t{header}\nauthor:\tdev\nurl:\t-\n--\nDetails\n");
+        assert_read(&args, vec![issue.clone()], json!(text), "").await;
+        args.push("--comments");
+        let comments = list_page(
+            "/repos/o/r/issues/7/comments?per_page=100",
+            json!([{"user":{"login":"reed"},"created_at":"2026-01-02T00:00:00Z","body":"Ready"}]),
+            false,
+        );
+        assert_read(
+            &args,
+            vec![issue.clone(), comments],
+            json!(format!("{text}reed\tReady\n")),
+            "",
+        )
+        .await;
+        args.pop();
+        args.extend(["--json", "state"]);
+        assert_read(&args, vec![issue], json!({"state":selected}), "").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_search_distinguishes_merged_pulls_from_closed_issues() {
+    let mut issue = list_item(1);
+    issue["state"] = json!("closed");
+    let mut pull = list_item(2);
+    pull["state"] = json!("closed");
+    pull["pull_request"] = json!({"merged_at":"2026-01-03T00:00:00Z"});
+    let page = list_page(
+        "/search/issues?q=repo%3Ao%2Fr&page=1&per_page=30",
+        json!({"total_count":2,"incomplete_results":false,"items":[issue,pull]}),
+        false,
+    );
+    let mut args = vec!["search", "issues", "-R", "o/r", "--include-prs"];
+    let repo = r#"{"name":"r","nameWithOwner":"o/r"}"#;
+    assert_read(
+        &args,
+        vec![page.clone()],
+        json!(format!("1\tFix\t{repo}\tclosed\n2\tFix\t{repo}\tmerged\n")),
+        "",
+    )
+    .await;
+    args.extend(["--json", "state"]);
+    assert_read(
+        &args,
+        vec![page],
+        json!([{"state":"closed"},{"state":"merged"}]),
+        "",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_search_backed_pull_lists_refuse_branch_fields_before_http() {
     for (flag, fields, missing) in [
         ("search", "headRefName", "headRefName"),
@@ -3605,6 +3677,27 @@ async fn pull_lists_distinguish_a_merge_time_from_null_and_an_omission_in_one_se
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_closed_search_hit_without_a_merge_time_warns_even_for_state_alone() {
+    let mut item = list_item(7);
+    item["state"] = json!("closed");
+    item["pull_request"] = json!({});
+    let page = list_page(
+        "/search/issues?q=fix%20repo%3Ao%2Fr%20is%3Apr%20is%3Amerged&page=1&per_page=30",
+        json!({"total_count":1,"incomplete_results":false,"items":[item]}),
+        false,
+    );
+    assert_read(
+        &[
+            "pr", "list", "-R", "o/r", "--search", "fix", "--state", "merged", "--json", "state",
+        ],
+        vec![page],
+        json!([{"state":"CLOSED"}]),
+        "GitHub's search didn't say when these were merged\n",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_branch_and_merge_time_each_keep_the_list_limit_notice() {
     let page = list_page(
         "/search/issues?q=fix%20repo%3Ao%2Fr%20is%3Apr%20is%3Aopen&page=1&per_page=1",
@@ -3683,9 +3776,75 @@ fn pull_data(mut fields: Value) -> Value {
     json!({"data":{"repository":{"pullRequest":fields}}})
 }
 
+const PROJECT_ITEMS: &str = r#"projectItems(first:100,after:$cursor){nodes{project{title} status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId name}}} pageInfo{endCursor hasNextPage}}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_comments_warn_only_when_json_shows_comments_without_reviews() {
+    let comments = "comments(first:100,after:$cursor){nodes{id author{login} authorAssociation body createdAt includesCreatedEdit isMinimized minimizedReason reactionGroups{content users{totalCount}} url viewerDidAuthor} pageInfo{endCursor hasNextPage}}";
+    let reviews = "reviews(first:100,after:$cursor){nodes{id author{login} authorAssociation submittedAt body state commit{oid} reactionGroups{content users{totalCount}}} pageInfo{endCursor hasNextPage}}";
+    let empty = json!({"nodes":[],"pageInfo":{"hasNextPage":false}});
+    let warning = "reviews are not shown; use --json reviews\n";
+    let get = list_page("/repos/o/r/pulls/7", list_item(7), false);
+    let comments_only = pull_query(comments, pull_data(json!({"comments":empty})));
+    let both = pull_query(
+        &format!("{comments} {reviews}"),
+        pull_data(json!({"comments":empty,"reviews":empty})),
+    );
+    let latest = pull_query(
+        &format!(
+            "{comments} latestReviews(first:100){{nodes{{author{{login}} authorAssociation submittedAt body state}}}}"
+        ),
+        pull_data(json!({"comments":empty,"latestReviews":{"nodes":[]}})),
+    );
+    let projects = pull_query(PROJECT_ITEMS, pull_data(json!({"projectItems":empty})));
+    for (fields, steps, expected, note) in [
+        (
+            "comments",
+            vec![get.clone(), comments_only.clone()],
+            json!({"comments":[]}),
+            warning,
+        ),
+        (
+            "comments,projectItems",
+            vec![get.clone(), comments_only, projects],
+            json!({"comments":[],"projectItems":[]}),
+            warning,
+        ),
+        (
+            "comments,reviews",
+            vec![get.clone(), both],
+            json!({"comments":[],"reviews":[]}),
+            "",
+        ),
+        (
+            "comments,latestReviews",
+            vec![get.clone(), latest],
+            json!({"comments":[],"latestReviews":[]}),
+            "",
+        ),
+        ("state", vec![get], json!({"state":"OPEN"}), ""),
+    ] {
+        assert_read(
+            &[
+                "pr",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                fields,
+            ],
+            steps,
+            expected,
+            note,
+        )
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_project_list_names_only_a_known_scope_or_schema_fallback() {
-    let selection = r#"projectItems(first:100,after:$cursor){nodes{project{title} status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId name}}} pageInfo{endCursor hasNextPage}}"#;
     let mut forbidden = pull_data(json!({"projectItems":null}));
     forbidden["errors"] =
         json!([{"type":"FORBIDDEN","path":["repository","pullRequest","projectItems"]}]);
@@ -3707,7 +3866,7 @@ async fn an_empty_project_list_names_only_a_known_scope_or_schema_fallback() {
     ] {
         let steps = vec![
             list_page("/repos/o/r/pulls/7", list_item(7), false),
-            pull_query(selection, reply),
+            pull_query(PROJECT_ITEMS, reply),
         ];
         assert_read(
             &["pr", "view", "7", "-R", "o/r", "--json", "projectItems"],
@@ -3793,6 +3952,18 @@ async fn only_binary_files_announce_base64_and_leave_the_printed_bytes_alone() {
         )
         .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_only_file_metadata_does_not_claim_to_have_printed_base64() {
+    let file = json!({"path":"sample","sha":"abc","type":"file","size":3,"encoding":"base64","content":"/wD+"});
+    assert_read(
+        &["repo", "read-file", "sample", "-R", "o/r", "--json", "size"],
+        vec![list_page("/repos/o/r/contents/sample", file, false)],
+        json!({"size":3}),
+        "",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
