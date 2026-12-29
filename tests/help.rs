@@ -263,6 +263,45 @@ fn refused(
 }
 
 #[test]
+fn invalid_repo_reads_name_the_path_and_the_rule_before_proposing_a_request() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    let message = |verb, path| refused(&runtime, &registry, &["repo", verb, path, "-R", "o/r"]);
+    for (path, reason) in [
+        ("../x", "the '..' component"),
+        ("a/../b", "the '..' component"),
+        ("a//b", "the empty path component"),
+        ("//src", "the empty path component"),
+        ("././src", "the '.' component"),
+        ("a\nb", "the control character"),
+    ] {
+        for verb in ["read-dir", "read-file"] {
+            assert_eq!(
+                message(verb, path),
+                format!("gh: remove {reason} from {path:?}.")
+            );
+        }
+    }
+    for path in ["src//", "//", ".//"] {
+        assert_eq!(
+            message("read-dir", path),
+            format!("gh: remove the empty path component from {path:?}.")
+        );
+    }
+    for path in [".", "./", "/", "src/", "./src/"] {
+        assert_eq!(
+            message("read-file", path),
+            format!("gh: {path:?} is a folder. Use gh repo read-dir.")
+        );
+    }
+    let long = format!("./{}x/", "é".repeat(512));
+    assert_eq!(
+        message("read-dir", &long),
+        format!("gh: path is 1025 bytes (limit 1024 bytes). Shorten {long:?}.")
+    );
+}
+
+#[test]
 fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
@@ -662,6 +701,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         (
             &["repo", "read-dir", "--help"],
             &[
+                "Omit PATH or use . to list the repository root.",
                 "A path GitHub doesn't find costs one more request, a lookup of the repository, and the error says which:",
                 "\"HTTP 404: OWNER/REPO is visible to this credential, but path P is not at ref R (default branch B)\", or \"... is not on the default branch B\" without --ref: the path or the ref is wrong.",
                 "\"HTTP 404: this credential does not see repository OWNER/REPO\": the owner or name is wrong, or the credential has no access to it.",

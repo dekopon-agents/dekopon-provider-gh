@@ -921,25 +921,36 @@ fn validate_ref(value: &str) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Validates a repository path. The empty path is the repository root; otherwise every segment
-/// must be non-empty, not `.` or `..`, and free of control bytes.
-fn validate_path(value: &str) -> Result<(), ProviderError> {
+enum PathError {
+    TooLong(usize),
+    EmptyPart,
+    Dot,
+    Parent,
+    Control,
+}
+
+impl From<PathError> for ProviderError {
+    fn from(_: PathError) -> Self {
+        invalid_input()
+    }
+}
+
+fn validate_path(value: &str) -> Result<(), PathError> {
     if value.len() > MAX_PATH_BYTES {
-        return Err(invalid_input());
+        return Err(PathError::TooLong(value.len()));
     }
     if value.is_empty() {
         return Ok(());
     }
-    if value.starts_with('/') || value.ends_with('/') {
-        return Err(invalid_input());
-    }
     for segment in value.split('/') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.bytes().any(|byte| byte.is_ascii_control())
-        {
-            return Err(invalid_input());
+        match segment {
+            "" => return Err(PathError::EmptyPart),
+            "." => return Err(PathError::Dot),
+            ".." => return Err(PathError::Parent),
+            _ if segment.bytes().any(|byte| byte.is_ascii_control()) => {
+                return Err(PathError::Control);
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2837,6 +2848,14 @@ mod tests {
             (
                 "gh.content.read",
                 json!({"owner": "octo", "repo": "x", "path": "/leading"}),
+            ),
+            (
+                "gh.content.read",
+                json!({"owner": "octo", "repo": "x", "path": "."}),
+            ),
+            (
+                "gh.content.read",
+                json!({"owner": "octo", "repo": "x", "path": "src/"}),
             ),
             (
                 "gh.commit.read",
