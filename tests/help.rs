@@ -622,7 +622,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             &["pr", "list", "--help"],
             &[
                 "--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.",
-                "With --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.",
+                "With --search or --app, --json cannot return headRefName, headRefOid, baseRefName, baseRefOid. Use gh pr view 7 -R o/r --json headRefName (one GET).",
                 "At most 100; 30 if omitted",
                 "Filter the JSON with a jq expression",
             ],
@@ -631,7 +631,8 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             &["pr", "view", "--help"],
             &[
                 "These --json fields need gh.pull-request.read-linked, and one of them makes the whole read need it:\n  statusCheckRollup (or use gh pr checks NUMBER -R OWNER/REPO), commits, closingIssuesReferences, projectCards, projectItems\n",
-                "--json reviewRequests leaves out a team this credential can't see, as the real gh does.",
+                "--json reviewRequests reports how many requested reviewers it left out.",
+                "--comments shows issue comments only. Use --json reviews for reviews.",
             ],
         ),
         (

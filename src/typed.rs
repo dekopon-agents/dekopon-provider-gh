@@ -157,7 +157,7 @@ macro_rules! capability {
                 let mut render_input = input.clone();
                 if let Some(kind) = kind { render_input["_cliKind"] = kind; }
                 if let Some(Value::String(fields)) = selection.as_ref().filter(|_| $id != crate::ids::AUTH_STATUS) {
-                    if matches!($id, "gh.repo.read" | "gh.content.read") {
+                    if $id == crate::ids::REPO_READ {
                         input["_cli"] = Value::Bool(true);
                     } else if $id.starts_with("gh.search.") {
                         input["_cliOutput"] = Value::String(fields.clone());

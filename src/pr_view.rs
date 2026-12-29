@@ -1,4 +1,4 @@
-use crate::{HttpError, ProviderError, Request, Response, graphql, invalid_response};
+use crate::{HttpError, ProviderError, Report, Request, Response, graphql, invalid_response};
 use dekopon_provider_sdk::provider::endpoint::Base;
 use serde_json::{Value, json};
 
@@ -42,19 +42,32 @@ fn rows(value: &Value) -> Result<&[Value], ProviderError> {
         .ok_or_else(invalid_response)
 }
 
-fn reviewers(raw: &Value, owner: &str) -> Result<Value, ProviderError> {
+fn review_requests(report: &mut Report, requested: usize, visible: Vec<Value>) -> Value {
+    let skipped = requested - visible.len();
+    if skipped > 0 {
+        let plural = if skipped == 1 { "" } else { "s" };
+        report.add(&format!(
+            "{skipped} requested reviewer{plural} left out: not a user or a team this login can see"
+        ));
+    }
+    Value::Array(visible)
+}
+
+fn reviewers(raw: &Value, owner: &str, report: &mut Report) -> Result<Value, ProviderError> {
+    let users = rows(&raw["requested_reviewers"])?;
+    let teams = rows(&raw["requested_teams"])?;
     let mut result = Vec::new();
-    for user in rows(&raw["requested_reviewers"])? {
+    for user in users {
         if user["type"] == "User" {
             result.push(json!({"__typename":"User","login":user["login"].as_str().ok_or_else(invalid_response)?}));
         }
     }
-    for team in rows(&raw["requested_teams"])? {
+    for team in teams.iter().filter(|team| !team.is_null()) {
         let org = team["organization"]["login"].as_str().unwrap_or(owner);
         let slug = team["slug"].as_str().ok_or_else(invalid_response)?;
         result.push(json!({"__typename":"Team","name":team["name"].as_str().ok_or_else(invalid_response)?,"slug":format!("{org}/{slug}")}));
     }
-    Ok(json!(result))
+    Ok(review_requests(report, users.len() + teams.len(), result))
 }
 
 pub(super) struct Target<'a> {
@@ -65,7 +78,7 @@ pub(super) struct Target<'a> {
 }
 
 pub(super) fn expand(
-    report: &mut crate::Report,
+    report: &mut Report,
     fields: &str,
     raw: &Value,
     target: Target<'_>,
@@ -135,7 +148,7 @@ pub(super) fn expand(
                 let owner = raw["base"]["repo"]["owner"]["login"]
                     .as_str()
                     .unwrap_or(target.owner);
-                reviewers(raw, owner)?
+                reviewers(raw, owner, report)?
             }
             "labels" => {
                 let labels = rows(&raw["labels"])?;
@@ -178,18 +191,19 @@ pub(super) fn expand(
     let mut first = if remote.is_empty() {
         json!({})
     } else {
-        fetch(&remote, None, &target, raw, base, send)?
+        fetch(&remote, None, &target, raw, base, send, report)?
     };
     if has_projects {
         first["projectItems"] =
-            fetch(&["projectItems"], None, &target, raw, base, send)?["projectItems"].take();
+            fetch(&["projectItems"], None, &target, raw, base, send, report)?["projectItems"]
+                .take();
         remote.push("projectItems");
     }
     for field in remote {
         let mut page = first.get(field).ok_or_else(invalid_response)?;
         let mut next_page;
         let mut cursors = std::collections::HashSet::new();
-        let mut value = export(field, page)?;
+        let mut value = export(field, page, report)?;
         if matches!(field, "commits" | "latestReviews") {
             let count = rows(&value)?.len();
             if count > 100 {
@@ -216,12 +230,12 @@ pub(super) fn expand(
                     "pull request connection exceeds its page ceiling or repeats a cursor",
                 ));
             }
-            next_page = fetch(&[field], Some(cursor), &target, raw, base, send)?;
+            next_page = fetch(&[field], Some(cursor), &target, raw, base, send, report)?;
             page = next_page.get(field).ok_or_else(invalid_response)?;
             value
                 .as_array_mut()
                 .ok_or_else(invalid_response)?
-                .extend(rows(&export(field, page)?)?.iter().cloned());
+                .extend(rows(&export(field, page, report)?)?.iter().cloned());
         }
         report.value[field] = value;
     }
@@ -276,6 +290,7 @@ fn fetch(
     raw: &Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    report: &mut Report,
 ) -> Result<Value, ProviderError> {
     let selections = fields
         .iter()
@@ -295,15 +310,18 @@ fn fetch(
     let envelope = graphql::request(&document, &vars, &graphql::api_base(base)?, send, Ok)?;
     if fields == ["projectItems"] && cursor.is_none() && !envelope.errors.is_empty() {
         let data = envelope.data.as_ref();
+        let unsupported = |err: &Value| {
+            err["extensions"]["code"] == "undefinedField"
+                && err["extensions"]["fieldName"] == "projectItems"
+                && err["extensions"]["typeName"] == "PullRequest"
+        };
         let schema_or_scope_error = data.is_none_or(Value::is_null)
             && envelope.errors.iter().all(|err| {
                 let message = text(&err["message"]);
                 (err["type"] == "INSUFFICIENT_SCOPES"
                     && message
                         .contains("field requires one of the following scopes: ['read:project']"))
-                    || (err["extensions"]["code"] == "undefinedField"
-                        && err["extensions"]["fieldName"] == "projectItems"
-                        && err["extensions"]["typeName"] == "PullRequest")
+                    || unsupported(err)
             });
         let project_field_denied = envelope.errors.iter().all(|err| {
             err["type"] == "FORBIDDEN"
@@ -321,6 +339,13 @@ fn fetch(
             } else if project_field_denied {
                 return Err(invalid_response());
             }
+            report.add(
+                if schema_or_scope_error && envelope.errors.iter().any(unsupported) {
+                    "this server does not support projectItems"
+                } else {
+                    "this login may not read projects; projectItems is empty for that reason"
+                },
+            );
             return Ok(json!({"projectItems":{"nodes":[],"pageInfo":{"hasNextPage":false}}}));
         }
     }
@@ -385,8 +410,9 @@ fn reactions(v: &Value) -> Value {
     )
 }
 
-fn export(field: &str, v: &Value) -> Result<Value, ProviderError> {
+fn export(field: &str, v: &Value, report: &mut Report) -> Result<Value, ProviderError> {
     match field {
+        "author" if v.is_null() => return Ok(json!({"login":"ghost","is_bot":false})),
         "author" => return Ok(actor(v)),
         "mergedBy" => return Ok(if v.is_null() { Value::Null } else { actor(v) }),
         "autoMergeRequest" => {
@@ -418,7 +444,8 @@ fn export(field: &str, v: &Value) -> Result<Value, ProviderError> {
         &v["nodes"]
     };
     let mut values = Vec::new();
-    for node in rows(nodes)? {
+    let nodes = rows(nodes)?;
+    for node in nodes {
         let mut item = node.clone();
         match field {
             "reviewRequests" => {
@@ -484,7 +511,11 @@ fn export(field: &str, v: &Value) -> Result<Value, ProviderError> {
         }
         values.push(item);
     }
-    Ok(json!(values))
+    Ok(if field == "reviewRequests" {
+        review_requests(report, nodes.len(), values)
+    } else {
+        Value::Array(values)
+    })
 }
 
 #[cfg(test)]
@@ -561,7 +592,7 @@ mod tests {
             (false, "open", None),
         ] {
             let raw = json!({"state":state,"merged":merged,"merge_commit_sha":sha,"requested_reviewers":[],"requested_teams":[{"name":"Reviewers","slug":"reviewers"}]});
-            let mut result = crate::Report::from(json!({}));
+            let mut result = Report::from(json!({}));
             expand(
                 &mut result,
                 "reviewRequests,closed,mergeCommit,potentialMergeCommit",
@@ -571,14 +602,15 @@ mod tests {
                 &mut |_| panic!("extra HTTP"),
             )
             .unwrap();
+            let result = result.complete().unwrap();
             assert_eq!(
-                result.value["reviewRequests"],
+                result["reviewRequests"],
                 json!([{"__typename":"Team","slug":"octo/reviewers","name":"Reviewers"}])
             );
-            assert_eq!(result.value["closed"], state == "closed");
+            assert_eq!(result["closed"], state == "closed");
             for (key, wanted) in [("mergeCommit", merged), ("potentialMergeCommit", !merged)] {
                 assert_eq!(
-                    result.value[key],
+                    result[key],
                     if wanted {
                         sha.map(|oid| json!({"oid":oid})).unwrap_or_default()
                     } else {
@@ -598,7 +630,7 @@ mod tests {
             number: 7,
             classic: false,
         };
-        let mut result = crate::Report::from(json!({}));
+        let mut result = Report::from(json!({}));
         let mut calls = 0;
         expand(&mut result,"reviewRequests,headRepository,isCrossRepository",&raw,target,&GITHUB_API,&mut |req|{
             calls+=1;
@@ -610,7 +642,7 @@ mod tests {
         }).unwrap();
         assert_eq!(calls, 1);
         assert_eq!(
-            result.value,
+            result.complete().unwrap(),
             json!({"reviewRequests":[{"__typename":"Team","name":"Reviewers","slug":"octo/reviewers"},{"__typename":"User","login":"alice"}],"headRepository":null,"isCrossRepository":true})
         );
     }
@@ -625,23 +657,43 @@ mod tests {
         let base = Base::parse("https://enterprise.example/api/v3").unwrap();
         let raw = json!({"node_id":"PR","head":{"sha":"abc"}});
         let path = json!(["repository", "pullRequest", "projectItems"]);
-        for (error_path, head, ok) in [
-            (json!(["repository"]), "abc", false),
-            (path.clone(), "another", false),
-            (path, "abc", true),
+        for (error_path, head, error) in [
+            (json!(["repository"]), "abc", Some("graphql-error")),
+            (path.clone(), "another", Some("invalid-response")),
+            (path, "abc", None),
         ] {
-            let result = fetch(&["projectItems"], None, &target, &raw, &base, &mut |req| {
-                assert_standard_headers(&req);
-                assert_eq!(req.uri, "https://enterprise.example/api/graphql");
-                json_response(
-                    200,
-                    &json!({
-                        "data":{"repository":{"pullRequest":{"number":7,"id":"PR","headRefOid":head}}},
-                        "errors":[{"type":"FORBIDDEN","path":error_path,"message":"Resource not accessible by integration"}]
-                    }),
-                )
-            });
-            assert_eq!(result.is_ok(), ok);
+            let mut report = Report::from(json!({}));
+            let mut calls = 0;
+            let result = fetch(
+                &["projectItems"],
+                None,
+                &target,
+                &raw,
+                &base,
+                &mut |req| {
+                    calls += 1;
+                    assert_standard_headers(&req);
+                    assert_eq!(req.uri, "https://enterprise.example/api/graphql");
+                    json_response(
+                        200,
+                        &json!({
+                            "data":{"repository":{"pullRequest":{"number":7,"id":"PR","headRefOid":head}}},
+                            "errors":[{"type":"FORBIDDEN","path":error_path,"message":"Resource not accessible by integration"}]
+                        }),
+                    )
+                },
+                &mut report,
+            );
+            assert_eq!(calls, 1);
+            if let Some(code) = error {
+                assert_eq!(result.unwrap_err().code(), code);
+            } else {
+                assert_eq!(result.unwrap()["projectItems"]["nodes"], json!([]));
+                assert_eq!(
+                    report.complete().unwrap()["note"],
+                    "this login may not read projects; projectItems is empty for that reason"
+                );
+            }
         }
     }
 
@@ -655,7 +707,7 @@ mod tests {
                 number: 7,
                 classic: false,
             };
-            let mut result = crate::Report::from(json!({}));
+            let mut result = Report::from(json!({}));
             let mut count = 0;
             let read = expand(
                 &mut result,

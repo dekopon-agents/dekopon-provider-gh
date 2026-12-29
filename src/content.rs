@@ -22,7 +22,7 @@ struct Input {
     #[serde(default, rename = "ref")]
     reference: Option<String>,
     #[serde(default, rename = "_cli")]
-    cli: bool,
+    cli: Option<String>,
     #[serde(default, rename = "allowEscapeSequences")]
     _allow_escape_sequences: bool,
 }
@@ -129,13 +129,13 @@ pub(crate) fn read(
     let value = serde_json::from_slice::<Value>(&response.body)
         .map_err(|_| invalid(&endpoint, Fault::NotJson))?;
     if let Value::Array(entries) = value {
-        return project_directory(&input.path, &entries, input.cli)
+        return project_directory(&input.path, &entries, input.cli.is_some())
             .map(crate::Report::from)
             .map_err(|fault| invalid(&endpoint, fault));
     }
-    let mut report = project_content(&input.path, &value, input.cli, &endpoint)?;
+    let mut report = project_content(&input.path, &value, input.cli.as_deref(), &endpoint)?;
     let projected = &mut report.value;
-    if input.cli && projected["type"] == "file" {
+    if input.cli.is_some() && projected["type"] == "file" {
         let name = input.path.rsplit('/').next().unwrap_or_default();
         projected["name"] = json!(name);
         projected["gitSHA"] = projected["sha"].clone();
@@ -280,7 +280,7 @@ fn project_directory(path: &str, raw: &[Value], cli: bool) -> Result<Value, Faul
 fn project_content(
     requested_path: &str,
     value: &Value,
-    cli: bool,
+    cli: Option<&str>,
     endpoint: &str,
 ) -> Result<crate::Report, ProviderError> {
     let bad = |fault| invalid(endpoint, fault);
@@ -334,7 +334,7 @@ fn project_file(
     path: &str,
     sha: &str,
     size: Option<u64>,
-    cli: bool,
+    cli: Option<&str>,
     endpoint: &str,
 ) -> Result<crate::Report, ProviderError> {
     let bad = |fault| invalid(endpoint, fault);
@@ -372,7 +372,7 @@ fn project_file(
             ("utf-8", bounded, kept)
         }
         Err(_) => {
-            if cli && bytes.len() > MAX_CONTENT_OUT_BYTES {
+            if cli.is_some() && bytes.len() > MAX_CONTENT_OUT_BYTES {
                 return Err(ProviderError::new(
                     "invalid-response",
                     format!(
@@ -395,6 +395,13 @@ fn project_file(
         "content": text,
         "contentTruncated": truncated,
     }));
+    if encoding == "base64"
+        && cli.is_none_or(|fields| {
+            fields.is_empty() || fields.split(',').any(|field| field == "content")
+        })
+    {
+        report.add("this file is binary; printed as base64");
+    }
     if truncated {
         report.add(&format!(
             "showing {kept} of {} bytes; a git clone has the whole file",
@@ -547,7 +554,7 @@ mod tests {
             let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
             let output = invoke_with(
                 &capability("gh.content.read"),
-                json!({"owner":"octo","repo":"hello","path":"logo.bin","_cli":cli}),
+                json!({"owner":"octo","repo":"hello","path":"logo.bin","_cli":cli.then_some("")}),
                 scripted(vec![step(
                     move |request| {
                         assert_eq!(request.method, "GET");
@@ -579,6 +586,13 @@ mod tests {
         let typed = read(&big, false).expect("direct typed envelope keeps truncation metadata");
         assert_eq!(typed["contentTruncated"], true);
         assert_eq!(typed["encoding"], "base64");
+        assert_eq!(
+            typed["note"],
+            format!(
+                "this file is binary; printed as base64\nshowing {bound} of {} bytes; a git clone has the whole file",
+                big.len()
+            )
+        );
         let decoded = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             typed["content"].as_str().expect("base64 string"),
@@ -655,7 +669,7 @@ mod tests {
         let checked = Rc::clone(&seen);
         let output = invoke_with(
             &capability("gh.content.read"),
-            json!({"owner": "octo", "repo": "hello", "path": "db/migrate", "_cli": cli}),
+            json!({"owner": "octo", "repo": "hello", "path": "db/migrate", "_cli": cli.then_some("")}),
             scripted(vec![step(
                 move |request| {
                     assert_eq!(request.method, "GET");
@@ -715,7 +729,7 @@ mod tests {
         let counted = Rc::clone(&seen);
         let error = invoke_with(
             &capability("gh.content.read"),
-            json!({"owner": "octo", "repo": "hello", "path": "swagger.json", "_cli": true}),
+            json!({"owner": "octo", "repo": "hello", "path": "swagger.json", "_cli": ""}),
             scripted(vec![step(
                 move |request| {
                     counted.set(counted.get() + 1);

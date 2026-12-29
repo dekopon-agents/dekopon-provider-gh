@@ -121,6 +121,9 @@ pub(crate) fn read(
     if input.comments || input.cli.is_some() {
         let fields = input.cli.as_deref();
         let mut report = crate::Report::bounded_row(cli_issue(&issue, &raw)?, fields);
+        if fields == Some("") && issue.pull_request.is_some() {
+            report.value["isDraft"] = raw["draft"].clone();
+        }
         if input.comments || fields.is_some_and(|s| s.split(',').any(|field| field == "comments")) {
             let path = format!(
                 "/repos/{}/{}/issues/{}/comments?per_page=100",
@@ -158,12 +161,23 @@ pub(crate) fn read(
     Ok(report)
 }
 
+pub(crate) fn is_merged(raw: &Value) -> bool {
+    !raw["pull_request"]["merged_at"].is_null()
+}
+
 pub(crate) fn cli_issue(issue: &RawIssue, raw: &Value) -> Result<Value, ProviderError> {
     let title = marked_text(&issue.title, MAX_TITLE_OUT_BYTES);
     let body = marked_optional(issue.body.as_deref(), MAX_PR_BODY_OUT_BYTES);
+    let state = if is_merged(raw) {
+        "MERGED"
+    } else if issue.state == "closed" {
+        "CLOSED"
+    } else {
+        "OPEN"
+    };
     Ok(json!({
         "number": issue.number, "title": title, "body": body,
-        "state": if issue.state == "closed" { "CLOSED" } else { "OPEN" },
+        "state": state,
         "author": raw["user"]["login"].as_str().map(|login| json!({"login": login})),
         "assignees": raw["assignees"].as_array().map(|users| users.iter()
             .filter_map(|user| user["login"].as_str().map(|login| json!({"login": login})))
