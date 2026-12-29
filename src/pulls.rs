@@ -158,12 +158,7 @@ fn read_view(
     let (pull, raw, classic) =
         fetch_pull_with_raw(send, base, &input.owner, &input.repo, input.number)?;
     if input.comments || input.cli.is_some() {
-        let row = cli_pull(&pull, &raw)?;
-        let mut report = if input.cli.is_none() {
-            crate::Report::bounded_row(row, None)
-        } else {
-            crate::Report::from(row)
-        };
+        let mut report = crate::Report::from(cli_pull(&pull, &raw)?);
         let path = format!(
             "/repos/{}/{}/",
             percent_encode(&input.owner),

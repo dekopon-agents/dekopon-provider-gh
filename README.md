@@ -55,9 +55,11 @@ legacy inputs retain their output. Filters collect matching rows within the exis
 ten-request bound. A search-backed PR list uses the search result's issue-shaped projection;
 GitHub does not include head/base refs in that response, so those selected fields are null.
 `pr view --comments` and `issue view --comments` read up to 100 comments in two GETs.
-A next link adds a notice on stderr. Issue detail and issue and PR lists show up to
+A next link adds a notice on stderr. Issue detail and CLI issue and PR lists show up to
 20 labels and 50 assignees when requested. A cut field reports the counts on stderr.
-Direct reads carry these notices in `note`.
+Direct reads carry these notices in `note`. Direct PR reads with comments and
+PR lists filtered on the pulls endpoint keep all returned labels and assignees.
+Search-backed direct lists use the issue limits.
 `pr diff --patch` selects the patch Accept header; `--name-only` extracts names from the same
 diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
 file sections, matching a full path or basename. The typed command prints the diff as text, byte for
@@ -208,6 +210,9 @@ after a mutation does not undo it. Do not send the mutation again.
 
 For a paginated query, declare `$endCursor: String`, pass `after: $endCursor`, request `pageInfo { hasNextPage endCursor }` on
 one connection and use `--paginate`. This repeats the supplied operation once per page.
+If the reply has no `pageInfo`, for example when a connection is null, the provider
+prints the reply and stops. A `pageInfo` missing `hasNextPage` or a missing cursor
+on a page with more results prompts the provider to show the required selection.
 `--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. If any error on a page
 has type `RATE_LIMIT` or `RATE_LIMITED`, the provider suppresses the entire page, including
 partial data that can identify the account. It reports the wait on stderr and exits 75.

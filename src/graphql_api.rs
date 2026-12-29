@@ -256,8 +256,12 @@ fn next_cursor<'a>(
     data: &'a Value,
     seen: &mut HashSet<String>,
 ) -> Result<Option<&'a str>, ProviderError> {
-    let info = page_info(data).ok_or_else(pagination_hint)?;
-    if !info["hasNextPage"].as_bool().ok_or_else(invalid_response)? {
+    let Some(info) = page_info(data) else {
+        return Ok(None);
+    };
+    let info = info.as_object().ok_or_else(invalid_response)?;
+    let more = info.get("hasNextPage").ok_or_else(pagination_hint)?;
+    if !more.as_bool().ok_or_else(invalid_response)? {
         return Ok(None);
     }
     let cursor = info.get("endCursor").ok_or_else(pagination_hint)?;

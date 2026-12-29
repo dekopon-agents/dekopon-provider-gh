@@ -205,8 +205,15 @@ pub(crate) fn run(
         }
         true
     };
+    let kind = if pr && search {
+        crate::RepositoryList::PullRequestSearch
+    } else if pr {
+        crate::RepositoryList::PullRequests
+    } else {
+        crate::RepositoryList::Issues
+    };
     let project = |raw: Value| {
-        if pr && !search {
+        if let crate::RepositoryList::PullRequests = kind {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
             return crate::pulls::cli_pull(&pull, &raw);
@@ -232,11 +239,6 @@ pub(crate) fn run(
         } else {
             crate::decode(body).map(crate::Page::plain)
         }
-    };
-    let kind = if pr {
-        crate::RepositoryList::PullRequests
-    } else {
-        crate::RepositoryList::Issues
     };
     if let Some(fields) = input.cli.as_deref() {
         if input.page.is_some() || input.per_page.is_some() {

@@ -211,6 +211,7 @@ impl More {
 
 pub(crate) enum RepositoryList {
     PullRequests,
+    PullRequestSearch,
     Issues,
 }
 
@@ -246,7 +247,9 @@ impl Pages {
     ) -> Report {
         let slug = format!("{owner}/{repo}");
         let (field, command) = match kind {
-            RepositoryList::PullRequests => ("pullRequests", "prs"),
+            RepositoryList::PullRequests | RepositoryList::PullRequestSearch => {
+                ("pullRequests", "prs")
+            }
             RepositoryList::Issues => ("issues", "issues"),
         };
         let count = self.rows.len();
@@ -262,8 +265,14 @@ impl Pages {
             }
             RepositoryOutput::Cli(fields) => (1, Some(fields)),
         };
-        for row in &mut self.rows {
-            report.limit_members(row, fields);
+        let limit_members = match kind {
+            RepositoryList::PullRequests => fields.is_some(),
+            RepositoryList::Issues | RepositoryList::PullRequestSearch => true,
+        };
+        if limit_members {
+            for row in &mut self.rows {
+                report.limit_members(row, fields);
+            }
         }
         report.value[field] = Value::Array(self.rows);
         let empty = if page > 1 {
