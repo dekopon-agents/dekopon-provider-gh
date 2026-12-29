@@ -624,6 +624,7 @@ fn each_search_and_list_flag_sends_one_exact_request_or_refuses_before_http() {
     }
 }
 
+const COMMENTS_REFUSAL: &str = "with --json, ask for comments as a field: --json comments";
 const OR_REFUSAL: &str = r#"the word "or" isn't allowed in the query: GitHub reads it as an operator that could widen the search. Search for each side by itself"#;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -650,14 +651,19 @@ async fn direct_refusals_name_the_query_or_field_rule_before_http() {
             "gh search prs can't search for unlocked pull requests",
         ),
         (
+            "gh.issue.read",
+            json!({"owner":"o","repo":"r","number":7,"comments":true,"_cliOutput":"title"}),
+            COMMENTS_REFUSAL,
+        ),
+        (
             "gh.pull-request.read",
             json!({"owner":"o","repo":"r","number":7,"comments":true,"_cliOutput":"title"}),
-            "with --json, ask for comments as a field: --json comments",
+            COMMENTS_REFUSAL,
         ),
         (
             "gh.pull-request.read-linked",
             json!({"owner":"o","repo":"r","number":7,"comments":true,"_cliOutput":"commits"}),
-            "with --json, ask for comments as a field: --json comments",
+            COMMENTS_REFUSAL,
         ),
     ] {
         let (status, stderr, stdout) = invoke(id, input, vec![]).await;
@@ -776,6 +782,23 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
         ),
         (
             vec![
+                "issue",
+                "view",
+                "7",
+                "-R",
+                "o/r",
+                "--comments",
+                "--json",
+                "title",
+            ],
+            COMMENTS_REFUSAL,
+        ),
+        (
+            vec!["issue", "view", "7", "-R", "o/r", "-c", "--json", "title"],
+            COMMENTS_REFUSAL,
+        ),
+        (
+            vec![
                 "pr",
                 "view",
                 "7",
@@ -785,7 +808,7 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
                 "--json",
                 "title",
             ],
-            "with --json, ask for comments as a field: --json comments",
+            COMMENTS_REFUSAL,
         ),
         (
             vec![
@@ -798,7 +821,7 @@ async fn dispatch_refusals_preserve_exact_messages_and_never_propose_http_author
                 "--json",
                 "commits",
             ],
-            "with --json, ask for comments as a field: --json comments",
+            COMMENTS_REFUSAL,
         ),
         (vec!["search", "prs", "-R", "o/r", "a OR"], OR_REFUSAL),
         (
@@ -3894,6 +3917,58 @@ async fn comment_views_keep_one_hundred_and_report_only_a_next_link() {
             assert_eq!(stdout, format!("Fix\tDetails\n{lines}").as_bytes());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_json_reads_comments_only_when_selected_and_keeps_the_page_notice() {
+    let issue = list_page("/repos/o/r/issues/7", list_item(7), false);
+    let comments = list_page(
+        "/repos/o/r/issues/7/comments?per_page=100",
+        json!([
+            {"user":{"login":"dev"},"body":"Ready","created_at":"2026-01-01T00:00:00Z"},
+            {"user":{"login":"bot"},"body":"Done","created_at":"2026-01-02T00:00:00Z"}
+        ]),
+        true,
+    );
+    for flag in [None, Some("--comments")] {
+        let mut args = vec!["issue", "view", "7", "-R", "o/r"];
+        args.extend(flag);
+        args.extend(["--json", "title,comments"]);
+        let (exit, stderr, stdout) =
+            filtered(&args, vec![issue.clone(), comments.clone()], None).await;
+        assert_eq!(
+            (exit, stderr.as_str()),
+            (0, "showing the first 2 comments; there are more\n")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!({"title":"Fix","comments":[
+                {"author":{"login":"dev"},"body":"Ready","createdAt":"2026-01-01T00:00:00Z"},
+                {"author":{"login":"bot"},"body":"Done","createdAt":"2026-01-02T00:00:00Z"}
+            ]})
+        );
+    }
+
+    let (exit, stderr, stdout) = filtered(
+        &[
+            "issue",
+            "view",
+            "7",
+            "-R",
+            "o/r",
+            "--comments=false",
+            "--json",
+            "title",
+        ],
+        vec![issue],
+        None,
+    )
+    .await;
+    assert_eq!((exit, stderr.as_str()), (0, ""));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!({"title":"Fix"})
+    );
 }
 
 fn pull_labels() -> Vec<Value> {

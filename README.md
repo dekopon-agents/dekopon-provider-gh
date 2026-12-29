@@ -59,7 +59,8 @@ ten-request bound. A search-backed PR list uses the search result's issue-shaped
 GitHub does not include head/base refs in that response, so those selected fields are null.
 In text mode, `pr view --comments` and `issue view --comments` read up to 100 comments in two GETs.
 A next link adds a notice on stderr.
-With `pr view --comments --json`, include `comments` in the field list or the command exits 2.
+For either view, combining `--comments` with `--json` requires `comments` in the field list
+or the command exits 2 before HTTP. Try `gh issue view 7 -R o/r --json title,comments`.
 Issue detail and CLI issue and PR lists show up to
 20 labels and 50 assignees when requested. A cut field reports the counts on stderr.
 Direct reads carry these notices in `note`. Direct PR reads with comments and
