@@ -1837,15 +1837,25 @@ fn scripted_component_get(
     input: Value,
     path: &str,
 ) -> Result<dekopon_provider_sdk_testkit::ComponentOutput, Box<dyn std::error::Error>> {
+    scripted_component_request("GET", response, capability, input, path)
+}
+
+fn scripted_component_request(
+    method: &'static str,
+    response: Response,
+    capability: &str,
+    input: Value,
+    path: &str,
+) -> Result<dekopon_provider_sdk_testkit::ComponentOutput, Box<dyn std::error::Error>> {
     let harness =
-        Harness::<Gh>::get(component()).http(HttpScript::new("localhost", "GET", response));
+        Harness::<Gh>::get(component()).http(HttpScript::new("localhost", method, response));
     let base = format!("{}/gh", harness.origin().expect("script origin"));
     let output = harness
         .settings(json!({"baseUrl": base}))
         .call(capability, input)?;
     assert_eq!(output.http_calls.len(), 1);
     let request = output.http_request.as_ref().expect("recorded request");
-    assert_eq!(request.method, "GET");
+    assert_eq!(request.method, method);
     assert_eq!(request.uri, format!("{base}{path}"));
     assert!(
         !request
@@ -1873,6 +1883,279 @@ fn scripted_component_get(
 }
 
 #[test]
+fn the_same_429_reports_the_shared_wait_and_only_code_search_mentions_a_clone()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (args, method, path, extra) in [
+        (
+            "search code fix -R octo/hello",
+            "GET",
+            "/search/code?q=repo%3Aocto%2Fhello%20fix&page=1&per_page=30",
+            " A git clone searched with rg uses none of it.",
+        ),
+        (
+            "search issues fix -R octo/hello",
+            "GET",
+            "/search/issues?q=repo%3Aocto%2Fhello%20fix%20is%3Aissue&page=1&per_page=30",
+            "",
+        ),
+        ("run list -R octo/hello", "GET", "/repos/octo/hello", ""),
+        ("run rerun 7 -R octo/hello", "GET", "/repos/octo/hello", ""),
+        (
+            "run view 7 --log -R octo/hello",
+            "GET",
+            "/repos/octo/hello",
+            "",
+        ),
+        (
+            "api graphql -f query={viewer{login}}",
+            "POST",
+            "/graphql",
+            "",
+        ),
+    ] {
+        let words = args
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let CommandRunOutcome::Proposed {
+            capability, input, ..
+        } = provider::command::<Gh>(&words, false)
+        else {
+            panic!("{args}")
+        };
+        let output = scripted_component_request(
+            method,
+            Response {
+                status: 429,
+                headers: vec![
+                    Header::text("Retry-After", "60")?,
+                    Header::text("x-ratelimit-resource", "code_search_expanded_ratelimit")?,
+                ],
+                body: br#"{"message":"limit for sample-login"}"#.to_vec(),
+            },
+            capability.as_str(),
+            input,
+            path,
+        )?;
+        assert_eq!(output.status, 75, "{args}: {}", output.stderr);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!(
+                "HTTP 429: GitHub is throttling this login (code_search_expanded_ratelimit bucket). Wait 60 s before the next request. Every agent on this login shares it.{extra}\n"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_secondary_limit_with_quota_left_takes_precedence_over_the_endpoint_permissions()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (message, exit, line) in [
+        (
+            "Policy blocked",
+            3,
+            "HTTP 403: GitHub refused this call. This endpoint needs no permission. GitHub says: Policy blocked\n",
+        ),
+        (
+            "You have exceeded a secondary rate limit",
+            75,
+            "HTTP 403: GitHub is throttling this login. It asks for at least one minute before the next request. Every agent on this login shares it.\n",
+        ),
+    ] {
+        let output = scripted_component_get(
+            Response {
+                status: 403,
+                headers: vec![
+                    Header::text("x-ratelimit-remaining", "3")?,
+                    Header::text(
+                        "x-accepted-github-permissions",
+                        "allows_permissionless_access=true",
+                    )?,
+                ],
+                body: json!({"message":message,"details":"PRIVATE"})
+                    .to_string()
+                    .into_bytes(),
+            },
+            "gh.repo.read",
+            json!({"owner":"octo","repo":"hello"}),
+            "/repos/octo/hello",
+        )?;
+        assert_eq!((output.status, output.stderr.as_str()), (exit, line));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_graphql_limit_anywhere_in_the_page_suppresses_the_envelope_and_uses_its_clock()
+-> Result<(), Box<dyn std::error::Error>> {
+    for errors in [
+        json!([{"type":"RATE_LIMIT","code":"graphql_rate_limit","message":"limit for sample-login"}]),
+        json!([{"message":"first"},{"type":"RATE_LIMITED","message":"limit for sample-login"}]),
+    ] {
+        let output = scripted_component_request(
+            "POST",
+            Response {
+                status: 200,
+                headers: vec![
+                    Header::text("x-ratelimit-remaining", "0")?,
+                    Header::text("x-ratelimit-reset", "1795375700")?,
+                    Header::text("Date", "Sun, 22 Nov 2026 19:27:32 GMT")?,
+                    Header::text("x-ratelimit-resource", "graphql")?,
+                ],
+                body: json!({"data":{"viewer":{"login":"sample-login"}},"errors":errors})
+                    .to_string()
+                    .into_bytes(),
+            },
+            "gh.graphql.execute",
+            json!({"query":"{viewer{login}}","paginate":true,"slurp":true}),
+            "/graphql",
+        )?;
+        assert_eq!(output.status, 75);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            "HTTP 200: GitHub API quota used up for this login (graphql bucket). It refills at 19:28:20Z, in 48s. Every agent on this login shares it.\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_refused_request_determines_whether_retrying_might_repeat_a_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    let issue = json!({"owner":"octo","repo":"hello","number":7});
+    let read = ("GET", "gh.issue.read", &issue, "/repos/octo/hello/issues/7");
+    let comment = json!({"owner":"octo","repo":"hello","number":7,"body":"hello"});
+    let write = (
+        "POST",
+        "gh.issue.comment",
+        &comment,
+        "/repos/octo/hello/issues/7/comments",
+    );
+    let run = json!({"owner":"octo","repo":"hello","runId":7});
+    let pre_read = ("GET", "gh.run.rerun", &run, "/repos/octo/hello");
+    let graphql = |input| ("POST", "gh.graphql.execute", input, "/graphql");
+    let query = json!({"query":"query { a }"});
+    let mutation = json!({"query":"mutation { a }"});
+    let unknown = "write outcome is unknown, read state first (HTTP 502)\n";
+    let failed = "HTTP 502: GitHub failed, not your request; running it again may work\n";
+    for ((method, id, input, path), status, headers, message, exit, line) in [
+        (write, 502, vec![], "", 5, unknown),
+        (read, 502, vec![], "", 3, failed),
+        (pre_read, 502, vec![], "", 3, failed),
+        (graphql(&mutation), 502, vec![], "", 5, unknown),
+        (graphql(&query), 502, vec![], "", 3, failed),
+        (
+            read,
+            502,
+            vec![Header::text("Retry-After", "18")?],
+            "",
+            75,
+            "HTTP 502: GitHub failed, not your request. Wait 18 s before the next request.\n",
+        ),
+        (
+            read,
+            401,
+            vec![],
+            "Expired",
+            3,
+            "HTTP 401: credential rejected: expired, revoked or malformed; GitHub says: Expired\n",
+        ),
+        (
+            read,
+            404,
+            vec![],
+            "Not Found",
+            3,
+            "HTTP 404: not found, or not visible to this credential\n",
+        ),
+        (
+            read,
+            404,
+            vec![],
+            "Missing issue",
+            3,
+            "HTTP 404: not found, or not visible to this credential; GitHub says: Missing issue\n",
+        ),
+        (
+            write,
+            451,
+            vec![],
+            "Unavailable",
+            3,
+            "HTTP 451: GitHub refused this call. GitHub says: Unavailable\n",
+        ),
+    ] {
+        let output = scripted_component_request(
+            method,
+            Response {
+                status,
+                headers,
+                body: json!({"message":message,"private":"SENTINEL"})
+                    .to_string()
+                    .into_bytes(),
+            },
+            id,
+            input.clone(),
+            path,
+        )?;
+        assert_eq!(
+            (output.status, output.stderr.as_str()),
+            (exit, line),
+            "{id}"
+        );
+        assert!(output.stdout.is_empty());
+    }
+    for status in [301, 307, 308] {
+        let output = scripted_component_get(
+            Response {
+                status,
+                headers: vec![Header::text("location", "https://example.invalid/hidden")?],
+                body: br#"{"message":"new name"}"#.to_vec(),
+            },
+            "gh.issue.read",
+            issue.clone(),
+            read.3,
+        )?;
+        assert_eq!(output.status, 3);
+        assert_eq!(
+            output.stderr,
+            format!("HTTP {status}: GitHub redirected this request\n")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refusal_only_prints_one_clean_marked_line_of_githubs_reason()
+-> Result<(), Box<dyn std::error::Error>> {
+    let message = format!("first\nsecond\u{7}{}", "x".repeat(5000));
+    let output = scripted_component_get(
+        Response {
+            status: 451,
+            headers: vec![],
+            body: json!({"message":message,"private":"SENTINEL"})
+                .to_string()
+                .into_bytes(),
+        },
+        "gh.repo.read",
+        json!({"owner":"octo","repo":"hello"}),
+        "/repos/octo/hello",
+    )?;
+    assert_eq!(output.status, 3);
+    assert_eq!(
+        output.stderr,
+        format!(
+            "HTTP 451: GitHub refused this call. GitHub says: first second{} [dekopon: truncated to 1024 bytes of 5012]\n",
+            "x".repeat(1012)
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn quota_exhaustion_prints_the_bucket_and_refill_from_github_date()
 -> Result<(), Box<dyn std::error::Error>> {
     let output = scripted_component_get(
@@ -1891,11 +2174,11 @@ fn quota_exhaustion_prints_the_bucket_and_refill_from_github_date()
         json!({"owner":"octo","repo":"hello"}),
         "/repos/octo/hello",
     )?;
-    assert_eq!(output.status, 3);
+    assert_eq!(output.status, 75);
     assert!(output.stdout.is_empty());
     assert_eq!(
         output.stderr,
-        "GitHub API quota used up for this account (core bucket, limit 5000). It refills at 19:28:20Z, in 4m 38s.\n"
+        "HTTP 403: GitHub API quota used up for this login (core bucket, limit 5000). It refills at 19:28:20Z, in 4m 38s. Every agent on this login shares it.\n"
     );
     print!("{}", output.stderr);
     Ok(())
@@ -1916,10 +2199,10 @@ fn forbidden_names_the_accepted_permission() -> Result<(), Box<dyn std::error::E
         json!({"owner":"octo","repo":"hello"}),
         "/repos/octo/hello",
     )?;
-    assert_ne!(output.status, 0);
+    assert_eq!(output.status, 3);
     assert_eq!(
         output.stderr,
-        "credential lacks a permission this call needs; GitHub accepts: contents=read\n"
+        "HTTP 403: GitHub refused this call. This endpoint accepts: contents=read. GitHub says: untrusted response body\n"
     );
     Ok(())
 }
@@ -1939,10 +2222,10 @@ fn forbidden_names_classic_scopes_against_held_scopes() -> Result<(), Box<dyn st
         json!({"owner":"octo","repo":"hello"}),
         "/repos/octo/hello",
     )?;
-    assert_ne!(output.status, 0);
+    assert_eq!(output.status, 3);
     assert_eq!(
         output.stderr,
-        "credential lacks a scope; GitHub accepts: repo; credential has: read:org\n"
+        "HTTP 403: GitHub refused this call. This endpoint accepts scopes: repo; this login has: read:org. GitHub says: untrusted response body\n"
     );
     Ok(())
 }
@@ -1960,12 +2243,15 @@ fn long_headers_are_bounded_without_rejecting_the_call() -> Result<(), Box<dyn s
         json!({"owner":"octo","repo":"hello"}),
         "/repos/octo/hello",
     )?;
-    assert_ne!(output.status, 0);
-    assert_eq!(output.stderr.len(), 4097);
-    assert!(
-        output
-            .stderr
-            .starts_with("credential lacks a permission this call needs; GitHub accepts: ")
+    assert_eq!(output.status, 3);
+    let prefix = "GitHub refused this call. This endpoint accepts: ";
+    assert_eq!(
+        output.stderr,
+        format!(
+            "HTTP 403: {prefix}{} [dekopon: truncated to 512 bytes of {}]; GitHub gave no reason.\n",
+            "x".repeat(512 - prefix.len()),
+            prefix.len() + 5001
+        )
     );
 
     let output = scripted_component_get(
@@ -2013,10 +2299,10 @@ fn empty_permission_header_falls_back_to_classic_scopes() -> Result<(), Box<dyn 
             json!({"owner":"octo","repo":"hello"}),
             "/repos/octo/hello",
         )?;
-        assert_ne!(output.status, 0);
+        assert_eq!(output.status, 3);
         assert_eq!(
             output.stderr,
-            "credential lacks a scope; GitHub accepts: repo; credential has: not reported\n"
+            "HTTP 403: GitHub refused this call. This endpoint accepts scopes: repo; this login has: not reported. GitHub gave no reason.\n"
         );
     }
     Ok(())
@@ -2034,10 +2320,10 @@ fn not_found_does_not_assert_existence() -> Result<(), Box<dyn std::error::Error
         json!({"owner":"octo","repo":"hello"}),
         "/repos/octo/hello",
     )?;
-    assert_ne!(output.status, 0);
+    assert_eq!(output.status, 3);
     assert_eq!(
         output.stderr,
-        "not found, or not visible to this credential\n"
+        "HTTP 404: not found, or not visible to this credential; GitHub gave no reason.\n"
     );
     Ok(())
 }
@@ -2054,10 +2340,10 @@ fn unauthorized_says_the_credential_was_rejected() -> Result<(), Box<dyn std::er
         json!({"owner":"octo","repo":"hello"}),
         "/repos/octo/hello",
     )?;
-    assert_ne!(output.status, 0);
+    assert_eq!(output.status, 3);
     assert_eq!(
         output.stderr,
-        "credential rejected: expired, revoked or malformed\n"
+        "HTTP 401: credential rejected: expired, revoked or malformed; GitHub gave no reason.\n"
     );
     Ok(())
 }
@@ -2091,7 +2377,10 @@ fn auth_status_reports_quota_and_expiry() -> Result<(), Box<dyn std::error::Erro
                 body: json!({
                     "resources": {
                         "core": {"limit": 5000, "remaining": 4999, "reset": 1791853200, "used": 1},
-                        "search": {"limit": 30, "remaining": 29, "reset": 1791850000}
+                        "search": {"limit": 30, "remaining": 29, "reset": 1791850000},
+                        "code_search": {"limit": 10, "remaining": 0, "reset": 1791850010},
+                        "graphql": {"limit": 5000, "remaining": 45, "reset": 1791850020},
+                        "other": {"limit": 20}
                     },
                     "rate": {"limit": 60, "remaining": 59, "reset": 1}
                 })
@@ -2104,6 +2393,12 @@ fn auth_status_reports_quota_and_expiry() -> Result<(), Box<dyn std::error::Erro
         )?;
         assert_eq!(output.status, 0, "{}", output.stderr);
         let mut expected = json!({"limit": 5000, "remaining": 4999, "reset": 1791853200});
+        expected["limits"] = json!({
+            "core":{"limit":5000,"remaining":4999,"reset":1791853200},
+            "search":{"limit":30,"remaining":29,"reset":1791850000},
+            "code_search":{"limit":10,"remaining":0,"reset":1791850010},
+            "graphql":{"limit":5000,"remaining":45,"reset":1791850020},
+        });
         if headers_present {
             expected["tokenExpiration"] = json!("2026-10-13 00:00:00 UTC");
             expected["scopes"] = json!("repo, read:org");
@@ -2125,10 +2420,10 @@ fn forbidden_without_permission_headers_stays_generic() -> Result<(), Box<dyn st
         json!({"owner":"octo","repo":"hello"}),
         "/repos/octo/hello",
     )?;
-    assert_ne!(output.status, 0);
+    assert_eq!(output.status, 3);
     assert_eq!(
         output.stderr,
-        "credential is not permitted to make this call\n"
+        "HTTP 403: GitHub refused this call. GitHub says: untrusted response body\n"
     );
     Ok(())
 }

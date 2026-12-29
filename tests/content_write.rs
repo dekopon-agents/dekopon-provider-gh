@@ -388,12 +388,23 @@ mod outcomes;
 
 #[test]
 fn real_component_http_failures_keep_status_and_stderr_without_retry() {
-    for case in &outcomes::CASES[..outcomes::CASES.len() - 1] {
-        let harness = Harness::<Gh>::get(component()).http(HttpScript::new(
-            "localhost",
-            "PUT",
-            reply(case.http_status),
-        ));
+    let conflict = outcomes::Case {
+        http_status: 409,
+        exit_status: 4,
+        stderr: "HTTP 409: GitHub refused the file write; nothing was written. GitHub says: Branch protected\n",
+    };
+    let empty = outcomes::CASES
+        .iter()
+        .filter(|case| case.http_status != 0)
+        .map(|case| (case, Vec::new()));
+    for (case, body) in empty.chain([(&conflict, br#"{"message":"Branch protected"}"#.to_vec())]) {
+        let response = Response {
+            status: case.http_status,
+            headers: vec![],
+            body,
+        };
+        let harness =
+            Harness::<Gh>::get(component()).http(HttpScript::new("localhost", "PUT", response));
         let base = format!("{}/gh", harness.origin().expect("origin"));
         let output = harness
             .settings(json!({"baseUrl":base}))

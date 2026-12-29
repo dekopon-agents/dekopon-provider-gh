@@ -5,7 +5,7 @@ use crate::{
 };
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{HttpError, Request, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
@@ -17,12 +17,18 @@ struct RateLimit {
     resources: Resources,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Resources {
     core: Quota,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search: Option<Quota>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_search: Option<Quota>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graphql: Option<Quota>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Quota {
     limit: u64,
     remaining: u64,
@@ -36,12 +42,9 @@ pub(crate) fn status(
 ) -> Result<Value, ProviderError> {
     let _input = serde_json::from_value::<StatusInput>(input).map_err(|_| invalid_input())?;
     let response = send_get(send, url(base, "/rate_limit")?, ACCEPT_JSON)?;
-    let quota = decode::<RateLimit>(&response.body)?.resources.core;
-    let mut output = json!({
-        "limit": quota.limit,
-        "remaining": quota.remaining,
-        "reset": quota.reset,
-    });
+    let limits = decode::<RateLimit>(&response.body)?.resources;
+    let mut output = json!(limits.core);
+    output["limits"] = json!(limits);
     for (header, field) in [
         ("github-authentication-token-expiration", "tokenExpiration"),
         ("x-oauth-scopes", "scopes"),

@@ -1,8 +1,8 @@
 use crate::{
     ACCEPT_JSON, Base, HttpError, HttpErrorCode, MAX_LABELS, Request, Response,
     error::ProviderError, github_json_request, github_request, method, percent_encode,
-    pulls::fetch_pull_with_raw, url, validate_login, validate_number, validate_repo, write_failed,
-    write_status_error,
+    pulls::fetch_pull_with_raw, status_error, url, validate_login, validate_number, validate_repo,
+    write_failed,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -105,7 +105,11 @@ impl Edit {
             }
             Err(error) => Err(Stop::Failed(write_failed(error.code))),
             Ok(response) if response.status == 200 => Ok(()),
-            Ok(response) => Err(Stop::Failed(write_status_error(&response))),
+            Ok(response) => Err(Stop::Failed(status_error(
+                &response,
+                crate::Access::Write,
+                None,
+            ))),
         }
     }
 }

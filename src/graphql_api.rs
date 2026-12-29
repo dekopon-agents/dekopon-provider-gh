@@ -262,7 +262,7 @@ pub(crate) fn execute(
         .transpose()?;
     let mut payload = options.payload()?;
     let mut seen = HashSet::new();
-    let mut first = true;
+    let mut array_open = false;
     loop {
         let body = serde_json::to_value(&payload).map_err(|_| invalid_input())?;
         let request =
@@ -272,6 +272,13 @@ pub(crate) fn execute(
         }
         let response = crate::graphql::post(&payload.query, request, send)?;
         let envelope: Value = crate::decode(&response.body)?;
+        let reported = envelope["errors"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Err(error) = crate::graphql::check_rate_limit(&response, reported) {
+            if array_open {
+                out.write_all(b"]\n").map_err(|_| invalid_response())?;
+            }
+            return Err(error);
+        }
         let errors = envelope
             .get("errors")
             .is_some_and(|e| !e.as_array().is_some_and(Vec::is_empty));
@@ -293,9 +300,7 @@ pub(crate) fn execute(
             _ => None,
         };
         let failure = if errors {
-            Some(crate::graphql::reported(
-                envelope["errors"].as_array().map_or(&[], Vec::as_slice),
-            ))
+            Some(crate::graphql::reported(reported))
         } else if cursor.is_some_and(|cursor| {
             !seen.insert(cursor.to_owned())
                 || payload.variables.get("endCursor").and_then(Value::as_str) == Some(cursor)
@@ -315,17 +320,17 @@ pub(crate) fn execute(
             )?;
         } else if !options.silent {
             if options.slurp {
-                out.write_all(if first { b"[" } else { b"," })
+                out.write_all(if array_open { b"," } else { b"[" })
                     .map_err(|_| invalid_response())?;
+                array_open = true;
             }
             out.write_all(&response.body)
                 .map_err(|_| invalid_response())?;
-            if options.slurp && cursor.is_none() {
+            if array_open && cursor.is_none() {
                 out.write_all(b"]").map_err(|_| invalid_response())?;
             }
             out.write_all(b"\n").map_err(|_| invalid_response())?;
         }
-        first = false;
         if let Some(error) = failure {
             return Err(error);
         }

@@ -85,7 +85,7 @@ Files that `--exclude` drops don't count, and files a cut leaves out do. A nine-
 it is taken for a link to it and left out. At most 80 folders are checked, those nearest the root first, and fewer
 when long names would pass the request limit; then a line says `guides: only the 80 folders nearest the root were
 checked`. When GitHub refuses the lookup or it fails on the way, the diff still comes at status 0, with a line such as
-`guides: lookup failed, 403`. When there is nothing to name and no folder was cut off, nothing is added.
+`guides: lookup failed, HTTP 403: GitHub refused this call. GitHub says: Policy blocked`. When there is nothing to name and no folder was cut off, nothing is added.
 
 The lookup is a GET of the pull request and one fixed read-only GraphQL query, so **`gh.pull-request.diff` needs a
 wider grant than one GET: `allowedMethods: [GET, POST]`, `maxRequests: 3`, `maxRequestBytes: 65536`.** Under the
@@ -188,25 +188,38 @@ after a mutation does not undo it. Do not send the mutation again.
 
 For a paginated query, declare `$endCursor`, request `pageInfo { hasNextPage endCursor }` on
 one connection and use `--paginate`. This repeats the supplied operation once per page.
-`--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. GitHub GraphQL
-errors preserve the returned JSON envelope and cause a nonzero exit. Stderr then carries GitHub's
-first error, also with `--silent`. A mutation may have taken effect even if the response reports
-an error. A document that holds the word `mutation` counts as a write when no answer comes.
+`--slurp` wraps the envelopes in an array. `--silent` suppresses response bodies. If any error on a page
+has type `RATE_LIMIT` or `RATE_LIMITED`, the provider suppresses the entire page, including
+partial data that can identify the account. It reports the wait on stderr and exits 75.
+With `--slurp`, it closes the array of earlier pages. A limit on the first page leaves
+stdout empty. Other GraphQL errors preserve the returned JSON
+envelope and exit 3. Stderr carries GitHub's first error even with `--silent`. A mutation may
+have taken effect even if the response reports an error. A document containing the word
+`mutation` counts as a write when GitHub gives no definitive answer.
 
 ## When a request fails
 
 | What happened | Exit | Stderr |
 |---|---:|---|
-| GitHub's GraphQL answer lists errors | 3 | `GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)` |
+| GitHub limits a request (including GraphQL over HTTP 200) | 75 | `HTTP 429: GitHub is throttling this login. Wait 60 s before the next request. Every agent on this login shares it.` |
+| GitHub redirects a read | 3 | `HTTP 307: GitHub redirected this request` |
+| GitHub fails on a read | 3 | `HTTP 502: GitHub failed, not your request; running it again may work` |
+| GitHub gives a retry delay on a 5xx read | 75 | `HTTP 502: GitHub failed, not your request. Wait 18 s before the next request.` |
+| GitHub refuses a merge (405 or 409) | 1 | `HTTP 405: GitHub refused the merge; nothing was merged. GitHub says: Checks pending` |
+| A write gets 408, 499, a redirect or a 5xx | 5 | `write outcome is unknown, read state first (HTTP 502)` |
+| GitHub's GraphQL answer lists other errors | 3 | `GitHub GraphQL: NOT_FOUND: Could not resolve to a Repository with the name 'example/none'. (2 more)` |
 | A read ran out of time | 3 | `GitHub didn't answer within this call's time limit; ask for fewer items or fields` |
 | A job log ran out of time | 3 | `GitHub didn't answer within this call's time limit; ask for one job with --job ID` |
 | The connection failed (`dns`, `connect`, `tls` or, on a read, `protocol`) | 3 | `the connection to GitHub failed (connect)` |
 | A write was sent and no usable answer came back | 5 | `write outcome is unknown, read state first (timeout)` |
 
 After exit 5 the write may have gone through. Read the state before trying again. A write whose
-connection was never made reports the failed connection and exits 3. GitHub's error text is
-untrusted, stripped of control characters and cut at 1024 bytes with a mark. `gh repo write-file`
-keeps [its own sentences](#single-file-writes-on-an-explicit-branch).
+connection was never made reports the failed connection and exits 3. Only GitHub's reason from an HTTP error body is
+shown, on one line with control characters removed and a marked cut at 1,024 bytes.
+The provider prefers a validation message or field/resource and code over a generic message.
+Without one, a 4xx refusal says `GitHub gave no reason.` A 404 saying only `Not Found`
+adds nothing. Redirects omit the address and rate limits omit account-specific text.
+The provider never waits or retries.
 
 ## Capabilities
 
@@ -238,8 +251,8 @@ keeps [its own sentences](#single-file-writes-on-an-explicit-branch).
 integrations), legacy commit statuses, and Actions workflow names at the pull's head SHA. The
 credential must be able to read all three endpoints; a refusal is an error, not a passing check.
 The read grant needs up to ten GET requests for bounded pagination. Text checks exit 8 while
-pending, 1 for failed or empty checks, and 3 for upstream, broker HTTP or ceiling failures;
-selected `--json` checks exit 0 and expose the verdict in `bucket`.
+pending, 1 for failed or empty checks, 75 for a rate limit or server retry delay, and 3 for
+other upstream, broker HTTP or ceiling failures. Successful reads with `--json` checks exit 0 and expose the verdict in `bucket`.
 
 Scoped search requires exactly one `--owner OWNER` or `-R OWNER/REPO` (`search repos` requires `--owner`). `--owner` matches personal and organization owners. Searches are bounded to ten REST requests and at most 100 matches. A shorter response can reflect GitHub's indexing delay; incomplete results and an inconsistent index count fail rather than being presented as a complete array. When `search code -R OWNER/REPO` finds nothing and GitHub says the search was incomplete, the error says that searching again will most likely not help and names `git clone` and `rg -i` instead. GitHub exposes at most the first 1,000 indexed matches. Query terms cannot set a repository or owner scope. `search prs`, `issues` and `repos` need no search words. `search commits` needs words, `--author` or a commit qualifier flag, and `search code` needs words or a code qualifier flag. A second `--owner` is refused: run the search once for each owner.
 
@@ -346,9 +359,11 @@ The [reviewer example](examples/pr-summarizer-linter/README.md)
 shows the broker grant steps. `gh.auth.status` is read-only, Low risk, and needs one allowed GET.
 It reports quota and available credential-header metadata, not repository visibility or credential
 kind. `gh auth status --active` (`-a`) is a no-op for the single broker-bound credential.
-`--json limit,remaining,reset,tokenExpiration,scopes` selects a closed subset of those fields;
-`{}` and plain `gh auth status` retain their existing full JSON response. The optional internal
-`_cliOutput` selection follows the existing command convention; it adds no HTTP authority.
+The top-level `limit`, `remaining` and `reset` describe `core`. Use `gh auth status --json limits`
+to see those three numbers for each supplied bucket among `core`, `search`, `code_search` and
+`graphql`, all from the same GET. The other selectable fields are `tokenExpiration` and `scopes`.
+Plain `gh auth status` and direct input `{}` return all available fields.
+
 
 GraphQL requests use `POST` in `allowedMethods`. Purpose-specific commands use provider-owned
 documents. The `gh.graphql.execute` grant accepts caller-supplied documents.
@@ -393,19 +408,24 @@ capabilities you enable (Read unless marked Write):
 | Error code | Message | What to do |
 |---|---|---|
 | `request-too-large` | `the review request would exceed 16384 bytes` | Shorten the line-comment bodies or submit fewer comments; no request was sent (exit 2). |
-| `unauthorized` | `credential rejected: expired, revoked or malformed` | Replace or renew the broker-bound token and restart the broker to load it. |
-| `forbidden` | `credential lacks a permission this call needs; GitHub accepts: <permissions>` | Check the fine-grained PAT or App permissions GitHub names, repository selection, and organization approval. |
-| `forbidden` | `credential lacks a scope; GitHub accepts: <scopes>; credential has: <scopes>` | Compare accepted classic PAT scopes with held scopes; grant only what this call needs. Missing held-scope metadata is reported as `not reported`. |
-| `forbidden` | `credential is not permitted to make this call` | Check credential permissions, repository access, and organization restrictions; GitHub supplied no accepted-permission or accepted-scope header. |
-| `not-found` | `not found, or not visible to this credential` | Check the resource spelling and the token's repository access; a 404 does not prove absence. |
-| `rate-limited` | GitHub's requested wait, quota refill time, or a one-minute minimum wait | Use the message to decide whether to retry. |
+| `unauthorized` | `HTTP 401: credential rejected: expired, revoked or malformed; GitHub says: Expired` | Renew the broker-bound token. |
+| `forbidden` | `HTTP 403: GitHub refused this call. This endpoint accepts: contents=read. GitHub says: Policy blocked` | Check GitHub's reason and repository access. |
+| `forbidden` | `HTTP 403: GitHub refused this call. This endpoint accepts scopes: repo; this login has: gist. GitHub gave no reason.` | Compare classic token scopes. Missing held scopes appear as `not reported`. |
+| `forbidden` | `HTTP 403: GitHub refused this call. This endpoint needs no permission. GitHub says: Policy blocked` | Check organization policy. |
+| `not-found` | `HTTP 404: not found, or not visible to this credential` | Check spelling and repository access. |
+| `unprocessable` | `HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch` | Correct the input. |
+| Other 4xx | `HTTP 451: GitHub refused this call. GitHub says: Unavailable` | Check GitHub's reason. |
+
+These refusals normally exit 3. Permission headers describe what the endpoint accepts.
+They do not establish why GitHub refused the call. Accepted permissions take precedence
+over classic token scopes. Without either header only the refusal and reason appear.
 
 A 404 from `gh.content.read` (`repo read-file`, `repo read-dir`) is followed by one
 `GET /repos/OWNER/REPO` with the same credential and grant, so the read spends two of its
 requests. No other capability makes this lookup, and nothing is retried. Grant it
 `maxRequests: 2` or more: under a grant of one, the broker ends the call with `host-call-limit`
-when the lookup is attempted, and the 404 is lost. The `not-found` message then says which of
-three things happened:
+when the lookup is attempted, and the 404 is lost. After `HTTP 404:` the message describes the result.
+The original read still exits 3 even if GitHub throttles the lookup.
 
 | Message starts | Meaning |
 |---|---|
@@ -417,11 +437,15 @@ A content reply GitHub mangles is `invalid-response` with `endpoint GET /repos/.
 invalid resource: field F ...`, naming the request and the field that is missing, of the wrong
 type, or doesn't echo the request.
 
-Accepted GitHub permissions take precedence over OAuth scopes when both headers are present.
-A 403 with `Retry-After` or `x-ratelimit-remaining: 0` reports `rate-limited`, as does
-every 429. Retry-After seconds take precedence over a quota reset with a valid GitHub
-`Date` header. The message includes the quota bucket and limit when available. Without valid
-timing headers the message gives a minimum wait of one minute. Diagnostics omit the response body.
+A 429, a GraphQL `RATE_LIMIT` or `RATE_LIMITED` error over HTTP 200, or a 403 with `Retry-After`,
+`x-ratelimit-remaining: 0` or “rate limit” in its message gives `rate-limited` (exit 75).
+`Retry-After` seconds take precedence over a refill calculated from GitHub's `Date` and
+reset headers for an exhausted bucket. Without timing information GitHub asks for at
+least one minute. Only `gh search code` adds the last sentence in this example.
+
+```text
+HTTP 403: GitHub API quota used up for this login (code_search bucket, limit 10). It refills at 19:28:20Z, in 48s. Every agent on this login shares it. A git clone searched with rg uses none of it.
+```
 
 ### `baseUrl`
 
@@ -536,7 +560,8 @@ limit: a terminal page whose cumulative unique count differs from `total_count` 
 `count-mismatch` (exit 3), even when the requested number of rows was emitted. Page-budget exhaustion
 before the limit, count drift, and unread annotation successors are incomplete and return
 `incomplete-results` (exit 3) after bounded rows. A failed later run page preserves rows and
-reports `page-failed` plus its typed `pageError` code.
+reports `page-failed` plus the original code in `coverage.pageError`. Stderr ends with
+the page failure and the command returns its exit status, including 75 for a rate limit.
 A deliberately selected job names `selected-job` scope in coverage and may exit 0 when that
 selected read is complete, while job-duration coverage explicitly remains partial. `--exit-status` returns `run-failed` (exit 1) for a completed unsuccessful attempt;
 incomplete results take precedence. Success, neutral and skipped are not failed conclusions.
@@ -552,8 +577,9 @@ explicit attempt, 21 with it: repository, latest run, optional attempt, individu
 jobs count probe and the same sixteen annotation requests. Every page contains at most 100 rows.
 Larger histories and annotation sets are explicitly incomplete. Grants can impose tighter bounds.
 An ambiguous 404 is the single typed `not-found-or-not-accessible` outcome: “not found or not
-accessible”, whether repository, run, attempt or job. Explicit permission (`forbidden`), rate limit
-(`rate-limited`) and incomplete outcomes remain distinct (exit 3).
+accessible”, whether repository, run, attempt or job. Refusals (`forbidden`) and incomplete
+results normally exit 3. Rate limits (`rate-limited`) exit 75.
+
 
 `gh pr checks` (`gh.pull-request.status`) reads only the current head and collapses repeated
 checks. It does not provide PR run history. Use `gh run list --branch BRANCH` or `--commit SHA`
@@ -615,7 +641,8 @@ by the request budget or incomplete metadata give exit 3. If a download fails,
 the command still prints the windows it already read. Finished jobs are read and printed
 before a job that still runs is reported, wherever it stands in the run. If those reads
 succeed, a running job exits 8 with `job still running; logs not final.` API 410/403/404 become `expired-logs`,
-`permission-denied`, `not-found-or-not-visible`; rate limiting remains separate.
+`permission-denied`, `not-found-or-not-visible`. GitHub API failures use the same
+status and reason as other reads. Rate limits exit 75.
 Storage 403/410 mean download authorization failure/expiry. Incomplete reads, changed
 sources, refused redirects and storage errors exit 3 with safe labels.
 
@@ -719,6 +746,9 @@ The default sort is last access descending. Closed `--json` fields are
 Both list capabilities make at most eleven GETs: repository plus ten 100-row pages.
 They reuse Actions coverage: caller-selected limits are notes; count drift, duplicates,
 failed successor pages and exhausted budgets are explicitly incomplete.
+Like `gh run list`, both commands print eligible rows before reporting a failed later page.
+JSON coverage includes `page-failed` and the original code in `coverage.pageError`.
+The command keeps the page's error message and exit status, including 75 for a rate limit.
 
 `gh cache delete ID|KEY -R OWNER/REPO` first discovers cache identities through at most
 ten pages; id deletion uses one DELETE by id, key deletion one DELETE by exact key,
@@ -730,10 +760,11 @@ Larger or inconsistent discovery returns incomplete before any deletion.
 `--succeed-on-no-caches` makes an empty match succeed without a write. A later failure
 can leave earlier deletions applied; there is no retry or rollback.
 
-New operations distinguish permission/invisible repository, target not found, inapplicable
-state/conflict, rate limit, dispatch validation and incomplete results. GitHub response
-text is untrusted, projected and bounded; upstream error bodies are never echoed.
-Existing run reads retain their existing error and output contract.
+If the observed state rules out a write, the command explains why, for example
+`run 7 already completed (success); nothing to cancel` or
+`workflow 5 is already active; nothing was changed`. A workflow conflict exits 3.
+Only GitHub's reason is shown from a refusal body, on one bounded line.
+Dispatch validation uses the same HTTP 422 diagnostic as other writes.
 
 Grant each new id separately; none is enabled in the example by default. Every grant
 uses only the existing GitHub API authority, GET for pre-reads, and the listed write
@@ -843,11 +874,13 @@ or exactly-once guarantee. Callers distinguish failures by exit status plus stab
 
 | Outcome inside the provider | Exit status | Stderr without permission headers |
 |---|---:|---|
-| `content-conflict` (HTTP 409) | 4 | `file write refused: content conflict or repository rule violation` |
-| `forbidden` (HTTP 403) | 3 | `credential is not permitted to make this call` |
-| `not-found` (HTTP 404) | 3 | `not found, or not visible to this credential` |
-| `unprocessable` (HTTP 422) | 3 | `endpoint refused the request as invalid` |
-| `write-outcome-unknown` (transport failure or unconfirmed/unreadable HTTP reply) | 5 | `file write outcome is unknown; read state before deciding what to do next` |
+| `content-conflict` (HTTP 409) | 4 | `HTTP 409: GitHub refused the file write; nothing was written. GitHub gave no reason.` |
+| `forbidden` (HTTP 403) | 3 | `HTTP 403: GitHub refused this call. GitHub gave no reason.` |
+| `not-found` (HTTP 404) | 3 | `HTTP 404: not found, or not visible to this credential` |
+| `unprocessable` (HTTP 422) | 3 | `HTTP 422: endpoint refused the request as invalid; GitHub says: Invalid branch` |
+| `rate-limited` | 75 | GitHub's wait or quota refill time |
+| `write-outcome-unknown` (unexpected status) | 5 | `write outcome is unknown, read state first (HTTP 502)` |
+| `write-outcome-unknown` (transport failure or unreadable success) | 5 | `file write outcome is unknown; read state before deciding what to do next` |
 
 HTTP 408/499, every 5xx response (including 500/502/503/504), and unexpected success or
 redirect responses are unknown: a received response does not establish whether the write
@@ -855,14 +888,10 @@ committed. A confirmed 201 create or 200 update whose reply cannot be decoded or
 path/type/identifiers fail validation is also unknown: the commit may have happened even though
 the provider cannot report it. These outcomes are never retried automatically.
 
-Other exit-3 messages for 401, rate limiting, or permission/scope diagnostics are also definitive
-API refusals.
-
 The broker retains the status and message; its generic detail label is `provider-exit`, not the
 provider's internal outcome name. A broker-side operation timeout instead arrives as a broker
 failure without an exit status: also treat it as unknown and read state before deciding what to
-do next. Do not blindly retry either unknown result. Stdout stays empty on failure; neither
-upstream response bodies nor submitted content are printed.
+do next. Do not blindly retry either unknown result. Stdout stays empty on failure. Only GitHub's reason is taken from the error body.
 
 GitHub's [published REST description](https://github.com/github/rest-api-description/blob/main/descriptions/api.github.com/api.github.com.json)
 for this endpoint includes both `basic-error` and `repository-rule-violation-error` under HTTP 409.
@@ -917,9 +946,9 @@ Name both branches in the same repository. Use `--draft` for a draft or `--body-
 for a piped description. The provider limits the entire serialized request to 16 KiB
 including JSON escaping so Cedar can inspect both branch names. The HTTP grant allows
 additional room for headers. Success prints the pull request number and URL.
-When GitHub refuses one of these writes as invalid (HTTP 422), the command exits 3 and prints
-GitHub's own reason on one line, cut at 1024 bytes:
-`endpoint refused the request as invalid; GitHub says: A pull request already exists for example-org:proposals/theme.`
+An invalid request (HTTP 422) normally exits 3 with GitHub's reason, for example
+`HTTP 422: endpoint refused the request as invalid; GitHub says: A pull request already exists for example-org:proposals/theme.`
+A branch that already exists or a non-fast-forward update still exits 4.
 An unconfirmed write exits 5 unless the connection was never made. Read state first, including
 after a broker timeout.
 No command retries a write.

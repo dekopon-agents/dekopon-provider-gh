@@ -307,7 +307,7 @@ fn submit_review(
     let response = send(github_json_request(method::POST, uri, &body)?)
         .map_err(|error| crate::write_failed(error.code))?;
     if response.status != 200 {
-        return Err(status_error(&response));
+        return Err(status_error(&response, crate::Access::Write, None));
     }
 
     review_output(
@@ -448,14 +448,14 @@ pub(crate) fn merge(
         .map_err(|error| crate::write_failed(error.code))?;
     // GitHub refuses a blocked or conflicting merge with 405, and a stale head with 409. The
     // sha pin makes 409 reachable only in the race window between pre-read and merge.
-    if matches!(response.status, 405 | 409) {
-        return Err(ProviderError::new(
-            "merge-conflict",
-            "the merge was refused as conflicting or blocked",
-        ));
-    }
     if response.status != 200 {
-        return Err(status_error(&response));
+        let conflict = matches!(response.status, 405 | 409).then(|| {
+            ProviderError::new(
+                "merge-conflict",
+                "GitHub refused the merge; nothing was merged.",
+            )
+        });
+        return Err(status_error(&response, crate::Access::Write, conflict));
     }
 
     let merged = decode::<RawMerge>(&response.body)?;
@@ -521,6 +521,7 @@ mod tests {
 
     use crate::invoke_with;
     use crate::testutil::{capability, json_response, scripted, step};
+    use dekopon_provider_sdk::provider::Failure;
 
     fn pull(state: &str, draft: bool, merged: bool) -> Value {
         json!({
@@ -699,30 +700,51 @@ mod tests {
     }
 
     #[test]
-    fn native_approval_mutation_errors_keep_graphql_error_without_another_request() {
-        for kind in ["FORBIDDEN", "RATE_LIMITED"] {
-            let mut response = approval_echo("APPROVED", &"a".repeat(40));
-            response["errors"] = json!([{"type":kind,"message":"error text"}]);
-            let error = invoke_with(
-                &capability("gh.pull-request.approve"),
-                json!({"owner":"octo","repo":"hello","number":7}),
-                scripted(vec![
-                    step(
-                        assert_approval_lookup,
-                        json_response(200, &approval_pull("OPEN", false)),
-                    ),
-                    step(
-                        |request| assert_approval_mutation(request, None),
-                        json_response(200, &response),
-                    ),
-                ]),
-            )
-            .expect_err("GraphQL refusal fails");
-            assert_eq!(error.code(), "graphql-error");
-            assert_eq!(
-                error.message(),
-                format!("GitHub GraphQL: {kind}: error text")
-            );
+    fn native_approval_queries_and_mutations_distinguish_limits_without_another_request() {
+        let wait = "HTTP 200: GitHub is throttling this login. Wait 60 s before the next request. Every agent on this login shares it.";
+        for (kind, code, status, message) in [
+            (
+                "FORBIDDEN",
+                "graphql-error",
+                3,
+                "GitHub GraphQL: FORBIDDEN: error text",
+            ),
+            ("RATE_LIMIT", "rate-limited", 75, wait),
+            ("RATE_LIMITED", "rate-limited", 75, wait),
+        ] {
+            for mutation in [false, true] {
+                let mut response = if mutation {
+                    approval_echo("APPROVED", &"a".repeat(40))
+                } else {
+                    approval_pull("OPEN", false)
+                };
+                response["errors"] = json!([{"type":kind,"message":"error text"}]);
+                let refusal = crate::testutil::response_with_headers(
+                    200,
+                    &[("Retry-After", "60")],
+                    &response,
+                );
+                let steps = if mutation {
+                    vec![
+                        step(
+                            assert_approval_lookup,
+                            json_response(200, &approval_pull("OPEN", false)),
+                        ),
+                        step(|request| assert_approval_mutation(request, None), refusal),
+                    ]
+                } else {
+                    vec![step(assert_approval_lookup, refusal)]
+                };
+                let error = invoke_with(
+                    &capability("gh.pull-request.approve"),
+                    json!({"owner":"octo","repo":"hello","number":7}),
+                    scripted(steps),
+                )
+                .expect_err("GraphQL refusal fails");
+                assert_eq!(error.code(), code);
+                assert_eq!(Failure::code(&error).status().get(), status);
+                assert_eq!(error.message(), message);
+            }
         }
     }
 
@@ -795,7 +817,7 @@ mod tests {
             &capability("gh.pull-request.merge"),
             json!({"owner": "octo", "repo": "hello", "number": 7, "mergeMethod": "squash"}),
             scripted(vec![
-                step(|_| {}, json_response(200, &pull("open", false, false))),
+                step(|r| assert_eq!(r.uri, "https://api.github.com/repos/octo/hello/pulls/7"), json_response(200, &pull("open", false, false))),
                 step(
                     |request| {
                         assert_eq!(request.method, "PUT");
@@ -819,17 +841,46 @@ mod tests {
         assert_eq!(output["merged"], true);
         assert_eq!(output["sha"], "e".repeat(40));
 
-        for conflict_status in [405_u16, 409] {
+        for (conflict_status, body, detail) in [
+            (
+                405,
+                br#"{"message":"Protected branch"}"#.to_vec(),
+                "GitHub says: Protected branch",
+            ),
+            (409, vec![], "GitHub gave no reason."),
+        ] {
             let error = invoke_with(
                 &capability("gh.pull-request.merge"),
                 json!({"owner": "octo", "repo": "hello", "number": 7, "mergeMethod": "merge"}),
                 scripted(vec![
-                    step(|_| {}, json_response(200, &pull("open", false, false))),
-                    step(|_| {}, json_response(conflict_status, &json!({}))),
+                    step(
+                        |r| assert_eq!(r.uri, "https://api.github.com/repos/octo/hello/pulls/7"),
+                        json_response(200, &pull("open", false, false)),
+                    ),
+                    step(
+                        |r| {
+                            assert_eq!(
+                                r.uri,
+                                "https://api.github.com/repos/octo/hello/pulls/7/merge"
+                            )
+                        },
+                        Ok(crate::Response {
+                            status: conflict_status,
+                            headers: vec![],
+                            body,
+                        }),
+                    ),
                 ]),
             )
             .expect_err("conflict fails");
             assert_eq!(error.code(), "merge-conflict", "status {conflict_status}");
+            assert_eq!(Failure::code(&error).status().get(), 1);
+            assert_eq!(
+                error.message(),
+                format!(
+                    "HTTP {conflict_status}: GitHub refused the merge; nothing was merged. {detail}"
+                )
+            );
         }
     }
 

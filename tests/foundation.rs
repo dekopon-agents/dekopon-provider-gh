@@ -543,6 +543,10 @@ fn auth_empty_input_and_its_grant_are_unchanged_while_json_is_optional()
         (vec!["auth", "status"], json!({})),
         (vec!["auth", "status", "-a"], json!({})),
         (
+            vec!["auth", "status", "--json", "limits"],
+            json!({"_cliOutput":"limits"}),
+        ),
+        (
             vec!["auth", "status", "--json", "remaining,limit"],
             json!({"_cliOutput":"remaining,limit"}),
         ),
@@ -588,8 +592,11 @@ fn auth_empty_input_and_its_grant_are_unchanged_while_json_is_optional()
                 .settings(json!({"baseUrl":base}))
                 .call(capability.as_str(), input)?;
             assert_eq!(output.status, 0, "{}", output.stderr);
+            let core = json!({"limit":5000,"remaining":4999,"reset":42});
             let expected = if expected == json!({}) {
-                json!({"limit":5000,"remaining":4999,"reset":42})
+                json!({"limit":5000,"remaining":4999,"reset":42,"limits":{"core":core}})
+            } else if expected["_cliOutput"] == "limits" {
+                json!({"limits":{"core":core}})
             } else if expected.get("_cliJq").is_some() {
                 json!(4999)
             } else {

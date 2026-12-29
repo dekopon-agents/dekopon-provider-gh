@@ -68,7 +68,7 @@ pub(crate) fn request<V: Serialize>(
 ) -> Result<Envelope, ProviderError> {
     let body = json!({"query":document,"variables":variables});
     let request = crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
-    crate::decode(&post(document, request, send)?.body)
+    Envelope::decode(&post(document, request, send)?)
 }
 
 pub(crate) fn api_base(base: &Base) -> Result<Base, ProviderError> {
@@ -85,15 +85,20 @@ pub(crate) fn post(
     request: Request,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Response, ProviderError> {
+    let access = if mentions_mutation(document) {
+        crate::Access::Write
+    } else {
+        crate::Access::Read
+    };
     let response = send(request).map_err(|error| {
-        if mentions_mutation(document) {
+        if access == crate::Access::Write {
             crate::write_failed(error.code)
         } else {
             crate::http_failed(error.code)
         }
     })?;
     if response.status != 200 {
-        return Err(crate::status_error(&response));
+        return Err(crate::status_error(&response, access, None));
     }
     Ok(response)
 }
@@ -127,7 +132,26 @@ pub(crate) fn reported(errors: &[serde_json::Value]) -> ProviderError {
     ProviderError::new("graphql-error", message)
 }
 
+pub(crate) fn check_rate_limit(
+    response: &Response,
+    errors: &[serde_json::Value],
+) -> Result<(), ProviderError> {
+    if errors
+        .iter()
+        .any(|error| matches!(error["type"].as_str(), Some("RATE_LIMIT" | "RATE_LIMITED")))
+    {
+        return Err(crate::rate_limited(response));
+    }
+    Ok(())
+}
+
 impl Envelope {
+    pub(crate) fn decode(response: &Response) -> Result<Self, ProviderError> {
+        let envelope: Self = crate::decode(&response.body)?;
+        check_rate_limit(response, &envelope.errors)?;
+        Ok(envelope)
+    }
+
     pub(crate) fn complete(self) -> Result<serde_json::Value, ProviderError> {
         if !self.errors.is_empty() {
             return Err(reported(&self.errors));

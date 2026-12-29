@@ -278,14 +278,16 @@ where
 {
     let send: &mut dyn FnMut(Request) -> Result<Response, HttpError> = &mut send;
     let base = &GITHUB_API;
+    let complete = |(output, error): (Value, Option<ProviderError>)| error.map_or(Ok(output), Err);
     match capability.as_str() {
-        ids::CACHE_DELETE => caches::run(ids::CACHE_DELETE, input, base, send),
-        ids::CACHE_LIST => caches::run(ids::CACHE_LIST, input, base, send),
-        ids::WORKFLOW_DISABLE => workflows::run(ids::WORKFLOW_DISABLE, input, base, send),
-        ids::WORKFLOW_ENABLE => workflows::run(ids::WORKFLOW_ENABLE, input, base, send),
-        ids::WORKFLOW_RUN => workflows::run(ids::WORKFLOW_RUN, input, base, send),
-        ids::WORKFLOW_READ => workflows::run(ids::WORKFLOW_READ, input, base, send),
-        ids::WORKFLOW_LIST => workflows::run(ids::WORKFLOW_LIST, input, base, send),
+        id @ (ids::CACHE_DELETE | ids::CACHE_LIST) => {
+            caches::run(id, input, base, send).and_then(complete)
+        }
+        id @ (ids::WORKFLOW_DISABLE
+        | ids::WORKFLOW_ENABLE
+        | ids::WORKFLOW_RUN
+        | ids::WORKFLOW_READ
+        | ids::WORKFLOW_LIST) => workflows::run(id, input, base, send).and_then(complete),
         ids::RUN_DELETE => action_writes::run(ids::RUN_DELETE, input, base, send),
         ids::RUN_RERUN => action_writes::run(ids::RUN_RERUN, input, base, send),
         ids::RUN_FORCE_CANCEL => action_writes::run(ids::RUN_FORCE_CANCEL, input, base, send),
@@ -1057,7 +1059,7 @@ fn send_get(
     let response =
         send(github_request(method::GET, uri, accept)?).map_err(|error| http_failed(error.code))?;
     if response.status != 200 {
-        return Err(status_error(&response));
+        return Err(status_error(&response, Access::Read, None));
     }
     Ok(response)
 }
@@ -1083,38 +1085,109 @@ fn view_items(
     Ok(items)
 }
 
-/// Maps a non-success GitHub status to a stable, model-safe error code.
-fn status_error(response: &Response) -> ProviderError {
-    match response.status {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
+fn refusal(response: &Response) -> Value {
+    serde_json::from_slice(&response.body).unwrap_or(Value::Null)
+}
+
+fn status_error(
+    response: &Response,
+    access: Access,
+    specific: Option<ProviderError>,
+) -> ProviderError {
+    let status = response.status;
+    if access == Access::Write && (!(400..=499).contains(&status) || matches!(status, 408 | 499)) {
+        return ProviderError::unconfirmed(format_args!("HTTP {status}"));
+    }
+    if status == 429 {
+        return rate_limited(response);
+    }
+    if (300..400).contains(&status) {
+        return specific
+            .unwrap_or_else(|| ProviderError::redirected("unexpected-status"))
+            .http(status, None);
+    }
+    let body = refusal(response);
+    if status == 403
+        && (rate_limit_exhausted(response)
+            || header_text(response, "retry-after").is_some()
+            || body["message"]
+                .as_str()
+                .is_some_and(|text| text.to_ascii_lowercase().contains("rate limit")))
+    {
+        return rate_limited(response);
+    }
+    let mut why = reason(&body);
+    let error = specific.unwrap_or_else(|| match status {
         401 => ProviderError::new(
             "unauthorized",
             "credential rejected: expired, revoked or malformed",
         ),
-        403 if rate_limit_exhausted(response) || header_text(response, "retry-after").is_some() => {
-            rate_limited(response)
-        }
-        403 => forbidden(response),
+        403 => ProviderError::new("forbidden", forbidden(response)),
         404 => ProviderError::new("not-found", "not found, or not visible to this credential"),
         422 => ProviderError::new("unprocessable", "endpoint refused the request as invalid"),
-        429 => rate_limited(response),
-        _ => unexpected_status(),
+        400..=499 => ProviderError::new("unexpected-status", "GitHub refused this call."),
+        500..=599 => match rate_limit_number(response, "retry-after") {
+            Some(seconds) => ProviderError::retry_after(seconds),
+            None => ProviderError::new(
+                "unexpected-status",
+                "GitHub failed, not your request; running it again may work",
+            ),
+        },
+        _ => ProviderError::new(
+            "unexpected-status",
+            "GitHub returned an unexpected HTTP status",
+        ),
+    });
+    if status == 404 && why.as_deref() == Some("Not Found") {
+        why = None;
+    } else if (400..=499).contains(&status) && why.is_none() {
+        return error.http(status, Some("GitHub gave no reason."));
     }
+    error.http(
+        status,
+        why.map(|text| format!("GitHub says: {text}")).as_deref(),
+    )
 }
 
-fn forbidden(response: &Response) -> ProviderError {
-    let message = if let Some(permissions) = header_text(response, "x-accepted-github-permissions")
-    {
-        format!("credential lacks a permission this call needs; GitHub accepts: {permissions}")
+fn forbidden(response: &Response) -> String {
+    let mut message = "GitHub refused this call.".to_owned();
+    if let Some(permissions) = header_text(response, "x-accepted-github-permissions") {
+        if permissions.contains("allows_permissionless_access=true") {
+            message.push_str(" This endpoint needs no permission.");
+        } else {
+            message.push_str(&format!(" This endpoint accepts: {permissions}."));
+        }
     } else if let Some(accepted) = header_text(response, "x-accepted-oauth-scopes") {
         let held = header_text(response, "x-oauth-scopes").unwrap_or("not reported");
-        format!("credential lacks a scope; GitHub accepts: {accepted}; credential has: {held}")
-    } else {
-        "credential is not permitted to make this call".to_owned()
+        message.push_str(&format!(
+            " This endpoint accepts scopes: {accepted}; this login has: {held}."
+        ));
+    }
+    actions::clean(&message, 512).replace('\n', " ")
+}
+
+fn reason(refusal: &Value) -> Option<String> {
+    use graphql::{MAX_ERROR_BYTES, line};
+    let errors = refusal["errors"].as_array().map_or(&[][..], Vec::as_slice);
+    let message = |from: &Value| line(from, "message", MAX_ERROR_BYTES);
+    let code = |key: &str| {
+        errors.iter().find_map(|error| {
+            let place = line(error, key, 64)?;
+            Some(format!("{place}: {}", line(error, "code", 64)?))
+        })
     };
-    ProviderError::new(
-        "forbidden",
-        truncate_text(&message, MAX_MESSAGE_OUT_BYTES).0,
-    )
+    errors
+        .iter()
+        .find_map(message)
+        .or_else(|| code("field"))
+        .or_else(|| code("resource"))
+        .or_else(|| message(refusal))
 }
 
 fn header_text<'a>(response: &'a Response, name: &'a str) -> Option<&'a str> {
@@ -1127,16 +1200,21 @@ fn rate_limited(response: &Response) -> ProviderError {
     let bucket = rate_limit_bucket(response);
     let message = if let Some(seconds) = rate_limit_number(response, "retry-after") {
         format!(
-            "GitHub is throttling this account{bucket}. Wait {seconds} s before the next request."
+            "GitHub is throttling this login{bucket}. Wait {seconds} s before the next request."
         )
     } else if let Some(refill) = rate_limit_refill(response) {
-        format!("GitHub API quota used up for this account{bucket}. It refills {refill}.")
+        format!("GitHub API quota used up for this login{bucket}. It refills {refill}.")
     } else {
-        format!("GitHub asks for at least one minute before retrying{bucket}.")
+        format!(
+            "GitHub is throttling this login{bucket}. It asks for at least one minute before the next request."
+        )
     };
     ProviderError::new(
         "rate-limited",
-        truncate_text(&message, MAX_MESSAGE_OUT_BYTES).0,
+        format!(
+            "HTTP {}: {message} Every agent on this login shares it.",
+            response.status
+        ),
     )
 }
 
@@ -1454,14 +1532,6 @@ fn http_failed(code: HttpErrorCode) -> ProviderError {
     no_answer(code, "ask for fewer items or fields")
 }
 
-fn write_status_error(response: &Response) -> ProviderError {
-    if !(400..=499).contains(&response.status) || matches!(response.status, 408 | 499) {
-        ProviderError::unconfirmed(format_args!("HTTP {}", response.status))
-    } else {
-        status_error(response)
-    }
-}
-
 fn write_failed(code: HttpErrorCode) -> ProviderError {
     match code {
         HttpErrorCode::Timeout
@@ -1478,13 +1548,6 @@ fn write_failed(code: HttpErrorCode) -> ProviderError {
         | HttpErrorCode::Denied
         | HttpErrorCode::HostCallLimit => http_failed(code),
     }
-}
-
-fn unexpected_status() -> ProviderError {
-    ProviderError::new(
-        "unexpected-status",
-        "endpoint returned an unexpected status",
-    )
 }
 
 fn invalid_response() -> ProviderError {
@@ -2510,21 +2573,26 @@ mod tests {
         )
         .expect_err("GitHub refuses the request");
         assert_eq!(error.code(), "rate-limited");
-        assert_eq!(error.message(), message);
+        assert_eq!(provider::Failure::code(&error).status().get(), 75);
+        assert_eq!(
+            error.message(),
+            format!("HTTP {status}: {message} Every agent on this login shares it.")
+        );
         assert!(error.message().len() <= MAX_MESSAGE_OUT_BYTES);
     }
 
     const GITHUB_DATE: (&str, &str) = ("Date", "Sun, 22 Nov 2026 19:23:42 GMT");
     const RESET: (&str, &str) = ("x-ratelimit-reset", "1795375700");
     const EXHAUSTED: (&str, &str) = ("x-ratelimit-remaining", "0");
-    const MINUTE_FALLBACK: &str = "GitHub asks for at least one minute before retrying.";
+    const MINUTE_FALLBACK: &str =
+        "GitHub is throttling this login. It asks for at least one minute before the next request.";
 
     #[test]
     fn native_retry_after_on_403_reports_throttling_without_primary_exhaustion() {
         assert_native_rate_limit(
             403,
             &[("Retry-After", "60")],
-            "GitHub is throttling this account. Wait 60 s before the next request.",
+            "GitHub is throttling this login. Wait 60 s before the next request.",
         );
     }
 
@@ -2539,7 +2607,7 @@ mod tests {
                 GITHUB_DATE,
                 ("x-ratelimit-resource", "core"),
             ],
-            "GitHub is throttling this account (core bucket). Wait 60 s before the next request.",
+            "GitHub is throttling this login (core bucket). Wait 60 s before the next request.",
         );
     }
 
@@ -2554,7 +2622,7 @@ mod tests {
                 ("x-ratelimit-resource", "core"),
                 ("x-ratelimit-limit", "5000"),
             ],
-            "GitHub API quota used up for this account (core bucket, limit 5000). It refills at 19:28:20Z, in 4m 38s.",
+            "GitHub API quota used up for this login (core bucket, limit 5000). It refills at 19:28:20Z, in 4m 38s.",
         );
     }
 
@@ -2577,7 +2645,7 @@ mod tests {
             assert_native_rate_limit(
                 403,
                 &[EXHAUSTED, RESET, ("date", date)],
-                "GitHub API quota used up for this account. It refills now.",
+                "GitHub API quota used up for this login. It refills now.",
             );
         }
     }
@@ -2593,7 +2661,7 @@ mod tests {
                 ("x-ratelimit-resource", "search"),
                 ("x-ratelimit-limit", "30"),
             ],
-            "GitHub API quota used up for this account (search bucket, limit 30). It refills at 19:28:20Z, in 8s.",
+            "GitHub API quota used up for this login (search bucket, limit 30). It refills at 19:28:20Z, in 8s.",
         );
     }
 
@@ -2610,7 +2678,7 @@ mod tests {
                 ("x-ratelimit-resource", "private text"),
                 ("x-ratelimit-limit", "secret"),
             ],
-            "GitHub API quota used up for this account. It refills at 19:28:20Z, in 4m 38s.",
+            "GitHub API quota used up for this login. It refills at 19:28:20Z, in 4m 38s.",
         );
         for headers in [
             [

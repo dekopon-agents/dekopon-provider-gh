@@ -777,16 +777,20 @@ fn diff_output(
     )?)
     .map_err(|error| crate::http_failed(error.code))?;
     if response.status == 406 {
-        return Err(ProviderError::new(
-            "diff-too-large",
-            format!(
-                "GitHub will not render this diff (over 300 files or 20,000 lines); list files with gh pr view {} -R {}/{} --json files",
-                input.number, input.owner, input.repo
-            ),
+        return Err(crate::status_error(
+            &response,
+            crate::Access::Read,
+            Some(ProviderError::new(
+                "diff-too-large",
+                format!(
+                    "GitHub will not render this diff (over 300 files or 20,000 lines); list files with gh pr view {} -R {}/{} --json files",
+                    input.number, input.owner, input.repo
+                ),
+            )),
         ));
     }
     if response.status != 200 {
-        return Err(crate::status_error(&response));
+        return Err(crate::status_error(&response, crate::Access::Read, None));
     }
     let text = core::str::from_utf8(&response.body).map_err(|_| invalid_response())?;
     let sections = crate::diff::sections(text, input.name_only, &patterns)?;
@@ -1560,7 +1564,7 @@ mod tests {
             assert_eq!(Failure::code(&error).status().get(), 3);
             assert_eq!(
                 error.message(),
-                "GitHub will not render this diff (over 300 files or 20,000 lines); list files with gh pr view 7 -R octo/hello --json files"
+                "HTTP 406: GitHub will not render this diff (over 300 files or 20,000 lines); list files with gh pr view 7 -R octo/hello --json files; GitHub says: diff: too_large"
             );
         }
     }

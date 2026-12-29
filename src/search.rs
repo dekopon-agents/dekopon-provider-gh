@@ -330,7 +330,14 @@ pub(crate) fn run(
         },
         |item| result_key(id, item),
         |item| project(id, fields, item),
-    )?;
+    )
+    .map_err(|error| {
+        if id == crate::ids::SEARCH_CODE {
+            error.for_code_search()
+        } else {
+            error
+        }
+    })?;
     if !single_page
         && rows.len() < input.limit.unwrap_or(30)
         && total.is_some_and(|count| count > received)

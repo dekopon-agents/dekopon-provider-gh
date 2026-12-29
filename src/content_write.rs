@@ -202,14 +202,10 @@ pub(crate) fn write(
         ));
     }
     let response = send(request).map_err(|_| ProviderError::write(WriteOutcome::Unknown))?;
-    if response.status == 409 {
-        return Err(ProviderError::write(WriteOutcome::Conflict));
-    }
     if response.status != expected_status {
-        if !(400..=499).contains(&response.status) || matches!(response.status, 408 | 499) {
-            return Err(ProviderError::write(WriteOutcome::Unknown));
-        }
-        return Err(status_error(&response));
+        let conflict =
+            (response.status == 409).then(|| ProviderError::write(WriteOutcome::Conflict));
+        return Err(status_error(&response, crate::Access::Write, conflict));
     }
     let written = decode::<Written>(&response.body)
         .map_err(|_| ProviderError::write(WriteOutcome::Unknown))?;

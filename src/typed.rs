@@ -293,7 +293,7 @@ capability!(
     AuthStatusInput,
     crate::ids::AUTH_STATUS,
     "auth.status",
-    "Reads the credential core quota, token expiration, and scopes",
+    "Reads core, search, code search and GraphQL quotas, token expiration, and scopes",
     crate::auth::status,
     EffectKind::ReadOnly,
     RiskLevel::Low

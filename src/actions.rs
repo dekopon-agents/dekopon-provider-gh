@@ -45,8 +45,6 @@ const CONCLUSIONS: &[&str] = &[
 #[derive(Debug, PartialEq)]
 enum ActionError {
     NotFoundOrNotAccessible,
-    Permission,
-    RateLimit,
     Incomplete,
     RunFailed,
 }
@@ -56,11 +54,6 @@ impl From<ActionError> for ProviderError {
             ActionError::NotFoundOrNotAccessible => {
                 ("not-found-or-not-accessible", "not found or not accessible")
             }
-            ActionError::Permission => (
-                "forbidden",
-                "credential is not permitted to read Actions or Checks",
-            ),
-            ActionError::RateLimit => ("rate-limited", "endpoint rate limit is exhausted"),
             ActionError::Incomplete => (
                 "incomplete-results",
                 "Actions results are incomplete; inspect coverage",
@@ -277,29 +270,19 @@ impl Reads<'_> {
         if response.status == 200 {
             return Ok(response);
         }
-        if self.target_errors
-            && let Some(error) = crate::action_writes::status(&response, false)
-        {
-            return Err(error.into());
+        if self.target_errors {
+            return Err(crate::action_writes::refused(
+                &response,
+                crate::Access::Read,
+                false,
+            ));
         }
-        if let Some(error) = action_status(&response) {
-            return Err(error.into());
-        }
-        Err(crate::status_error(&response))
+        let missing = (response.status == 404).then(|| ActionError::NotFoundOrNotAccessible.into());
+        Err(crate::status_error(&response, crate::Access::Read, missing))
     }
 
     pub(crate) fn value(&mut self, path: &str) -> Result<Value, ProviderError> {
         crate::decode(&self.get(path)?.body)
-    }
-}
-
-fn action_status(response: &Response) -> Option<ActionError> {
-    match response.status {
-        404 => Some(ActionError::NotFoundOrNotAccessible),
-        403 if crate::rate_limit_exhausted(response) => Some(ActionError::RateLimit),
-        403 => Some(ActionError::Permission),
-        429 => Some(ActionError::RateLimit),
-        _ => None,
     }
 }
 
@@ -309,7 +292,7 @@ pub(crate) struct Coverage {
     total: Option<u64>,
     reasons: Vec<&'static str>,
     notes: Vec<&'static str>,
-    page_error: Option<String>,
+    pub(crate) page_error: Option<ProviderError>,
 }
 impl Coverage {
     fn mark(&mut self, reason: &'static str) {
@@ -318,7 +301,11 @@ impl Coverage {
         }
     }
     pub(crate) fn json(&self) -> Value {
-        json!({"returnedCount":self.returned,"total_count":self.total,"incomplete":!self.reasons.is_empty(),"reasons":self.reasons,"notes":self.notes,"pageError":self.page_error})
+        let page_error = self
+            .page_error
+            .as_ref()
+            .map(dekopon_provider_sdk::provider::Failure::code);
+        json!({"returnedCount":self.returned,"total_count":self.total,"incomplete":!self.reasons.is_empty(),"reasons":self.reasons,"notes":self.notes,"pageError":page_error.as_ref().map(|code| code.as_str())})
     }
 }
 pub(crate) fn pages(
@@ -352,11 +339,7 @@ pub(crate) fn pages_with(
             Ok(response) => response,
             Err(error) if limit_note && coverage.total.is_some() => {
                 coverage.mark("page-failed");
-                coverage.page_error = Some(
-                    dekopon_provider_sdk::provider::Failure::code(&error)
-                        .as_str()
-                        .to_owned(),
-                );
+                coverage.page_error = Some(error);
                 break;
             }
             Err(error) => return Err(error),
@@ -435,6 +418,15 @@ pub(crate) fn list(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Value, ProviderError> {
+    let (output, error) = list_with_coverage(input, base, send)?;
+    error.map_or(Ok(output), Err)
+}
+
+fn list_with_coverage(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<(Value, Option<ProviderError>), ProviderError> {
     let input: ListInput = serde_json::from_value(input).map_err(|_| invalid_input())?;
     input.validate()?;
     let mut reads = Reads {
@@ -478,9 +470,10 @@ pub(crate) fn list(
     let target = match (&input.workflow, selected) {
         (Some(_), Some(id)) => format!("{root}/actions/workflows/{id}/runs?"),
         (Some(_), None) if !workflow_coverage.reasons.is_empty() => {
-            return Ok(
+            return Ok((
                 json!({"runs":[],"coverage":{"returnedCount":0,"total_count":null,"incomplete":true,"reasons":["workflow-unresolved"]},"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used}),
-            );
+                None,
+            ));
         }
         (Some(_), None) => return Err(ActionError::NotFoundOrNotAccessible.into()),
         (None, _) => format!("{root}/actions/runs?"),
@@ -531,9 +524,10 @@ pub(crate) fn list(
     for reason in coverage_reasons {
         coverage.mark(reason);
     }
-    Ok(
+    Ok((
         json!({"runs":output,"coverage":coverage.json(),"workflowCoverage":workflow_coverage.json(),"requestsUsed":reads.used}),
-    )
+        coverage.page_error,
+    ))
 }
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str, ProviderError> {
@@ -787,19 +781,15 @@ pub(crate) fn read(
     run["requestsUsed"] = json!(reads.used);
     Ok(run)
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum LogMetadataError {
     SourceChanged,
     NotFound,
-    PermissionDenied,
-    RateLimited,
+    Refused(ProviderError),
     RequestLimit,
     Transport(HttpErrorCode),
     InvalidRequest,
     InvalidResponse,
-    Unauthorized,
-    Unprocessable,
-    UnexpectedStatus,
 }
 
 struct LogMetadataReads<'a> {
@@ -819,21 +809,10 @@ impl LogMetadataReads<'_> {
         self.used += 1;
         let response =
             (self.send)(request).map_err(|error| LogMetadataError::Transport(error.code))?;
-        match response.status {
-            200 => Ok(response),
-            401 => Err(LogMetadataError::Unauthorized),
-            403 if crate::rate_limit_exhausted(&response)
-                || crate::header_text(&response, "retry-after")
-                    .is_some_and(|value| !value.trim().is_empty()) =>
-            {
-                Err(LogMetadataError::RateLimited)
-            }
-            403 => Err(LogMetadataError::PermissionDenied),
-            404 => Err(LogMetadataError::NotFound),
-            422 => Err(LogMetadataError::Unprocessable),
-            429 => Err(LogMetadataError::RateLimited),
-            _ => Err(LogMetadataError::UnexpectedStatus),
+        if response.status != 200 {
+            return Err(LogMetadataError::Refused(crate::logs::refused(&response)));
         }
+        Ok(response)
     }
     pub(crate) fn value(&mut self, path: &str) -> Result<Value, LogMetadataError> {
         serde_json::from_slice(&self.get(path)?.body).map_err(|_| LogMetadataError::InvalidResponse)
@@ -1049,6 +1028,16 @@ fn annotations(
     Ok((result, coverage))
 }
 
+pub(crate) fn write_output(
+    out: &mut dyn Write,
+    text: &str,
+    page_error: Option<ProviderError>,
+) -> Result<(), ProviderError> {
+    out.write_all(text.as_bytes())
+        .map_err(|_| invalid_response())?;
+    page_error.map_or(Ok(()), Err)
+}
+
 pub(crate) fn execute(
     id: &str,
     input: Value,
@@ -1062,10 +1051,10 @@ pub(crate) fn execute(
         .map(str::to_owned);
     let verbose = input["verbose"] == true;
     let exit = input["exitStatus"] == true;
-    let value = if id == crate::ids::RUN_LIST {
-        list(input, base, send)?
+    let (value, page_error) = if id == crate::ids::RUN_LIST {
+        list_with_coverage(input, base, send)?
     } else {
-        read(input, base, send)?
+        (read(input, base, send)?, None)
     };
     let rendered = match selection.as_deref() {
         Some("") => render(&value, id == crate::ids::RUN_LIST, verbose)?,
@@ -1076,8 +1065,7 @@ pub(crate) fn execute(
         }
         None => serde_json::to_string(&value).map_err(|_| invalid_response())? + "\n",
     };
-    out.write_all(rendered.as_bytes())
-        .map_err(|_| invalid_response())?;
+    write_output(out, &rendered, page_error)?;
     let reasons = value["coverage"]["reasons"]
         .as_array()
         .ok_or_else(invalid_response)?;
@@ -1381,48 +1369,14 @@ mod tests {
 
     #[test]
     fn native_log_metadata_transport_preserves_typed_failures_and_exact_requests() {
-        for (status, headers, body, expected) in [
-            (
-                403,
-                vec![],
-                b"{}".to_vec(),
-                LogMetadataError::PermissionDenied,
-            ),
-            (
-                403,
-                vec![
-                    dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "0")
-                        .unwrap(),
-                ],
-                b"{}".to_vec(),
-                LogMetadataError::RateLimited,
-            ),
-            (
-                403,
-                vec![
-                    dekopon_provider_sdk::provider::Header::text("Retry-After", "60").unwrap(),
-                    dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "100")
-                        .unwrap(),
-                ],
-                b"{}".to_vec(),
-                LogMetadataError::RateLimited,
-            ),
-            (404, vec![], b"{}".to_vec(), LogMetadataError::NotFound),
-            (429, vec![], b"{}".to_vec(), LogMetadataError::RateLimited),
-            (401, vec![], b"{}".to_vec(), LogMetadataError::Unauthorized),
-            (422, vec![], b"{}".to_vec(), LogMetadataError::Unprocessable),
-            (
-                500,
-                vec![],
-                b"{}".to_vec(),
-                LogMetadataError::UnexpectedStatus,
-            ),
-            (
-                200,
-                vec![],
-                b"bad json".to_vec(),
-                LogMetadataError::InvalidResponse,
-            ),
+        for (status, expected, exit) in [
+            (403, "permission-denied", 3),
+            (404, "not-found-or-not-visible", 3),
+            (429, "rate-limited", 75),
+            (401, "unauthorized", 3),
+            (422, "unprocessable", 3),
+            (500, "unexpected-status", 3),
+            (200, "invalid-response", 3),
         ] {
             let input = crate::logs::validate(
                 json!({"owner":"octo","repo":"hello","runId":7,"mode":"all"}),
@@ -1441,12 +1395,14 @@ mod tests {
                 );
                 Ok(Response {
                     status,
-                    headers: headers.clone(),
-                    body: body.clone(),
+                    headers: vec![],
+                    body: b"bad json".to_vec(),
                 })
             })
             .unwrap_err();
-            assert_eq!(error, expected);
+            let error = crate::logs::metadata_error(error);
+            assert_eq!(error.code(), expected);
+            assert_eq!(Failure::code(&error).status().get(), exit);
             assert_eq!(calls, 1);
         }
     }
@@ -1459,8 +1415,6 @@ mod tests {
                 "not-found-or-not-accessible",
                 3,
             ),
-            (ActionError::Permission, "forbidden", 3),
-            (ActionError::RateLimit, "rate-limited", 3),
             (ActionError::Incomplete, "incomplete-results", 3),
             (ActionError::RunFailed, "run-failed", 1),
         ] {
@@ -1468,9 +1422,9 @@ mod tests {
             assert_eq!(error.code(), code);
             assert_eq!(Failure::code(&error).status().get(), status);
         }
-        for (status, headers, variant) in [
-            (404, vec![], ActionError::NotFoundOrNotAccessible),
-            (403, vec![], ActionError::Permission),
+        for (status, headers, code, exit) in [
+            (404, vec![], "not-found-or-not-accessible", 3),
+            (403, vec![], "forbidden", 3),
             (
                 403,
                 vec![
@@ -1478,25 +1432,11 @@ mod tests {
                     dekopon_provider_sdk::provider::Header::text("x-ratelimit-remaining", "100")
                         .unwrap(),
                 ],
-                ActionError::Permission,
+                "rate-limited",
+                75,
             ),
-            (429, vec![], ActionError::RateLimit),
+            (429, vec![], "rate-limited", 75),
         ] {
-            assert_eq!(
-                action_status(&Response {
-                    status,
-                    headers: headers.clone(),
-                    body: vec![]
-                }),
-                Some(variant)
-            );
-            let expected_code = action_status(&Response {
-                status,
-                headers: headers.clone(),
-                body: vec![],
-            })
-            .map(ProviderError::from)
-            .expect("typed error");
             let calls = std::cell::Cell::new(0);
             let mut send = |request: Request| {
                 calls.set(calls.get() + 1);
@@ -1522,7 +1462,8 @@ mod tests {
                 target_errors: false,
             };
             let error = reads.get("/repos/o/r").expect_err("typed failure");
-            assert_eq!(error.code(), expected_code.code());
+            assert_eq!(error.code(), code);
+            assert_eq!(Failure::code(&error).status().get(), exit);
             assert_eq!(calls.get(), 1);
         }
     }

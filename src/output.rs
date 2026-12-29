@@ -27,7 +27,7 @@ pub(crate) fn fields(area: &str, verb: &str) -> Option<String> {
         ("cache", "list") => crate::caches::FIELDS,
         ("run", "list") => crate::actions::LIST_FIELDS,
         ("run", "view") => crate::actions::READ_FIELDS,
-        ("auth", "status") => "limit,remaining,reset,tokenExpiration,scopes",
+        ("auth", "status") => "limit,remaining,reset,limits,tokenExpiration,scopes",
         ("pr", "list" | "view") => PR,
         ("issue", "list" | "view") => ISSUE,
         ("repo", "view" | "list") => REPO,
@@ -489,7 +489,7 @@ mod tests {
             ("forbidden", 3),
             ("not-found", 3),
             ("unprocessable", 3),
-            ("rate-limited", 3),
+            ("rate-limited", 75),
             ("http-failed", 3),
             ("usage", 2),
         ] {
