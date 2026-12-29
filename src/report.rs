@@ -65,23 +65,23 @@ impl Report {
         out: &mut dyn Write,
         rendered: Option<&str>,
     ) -> Result<(), ProviderError> {
-        let unwritten = |cause: String| {
-            ProviderError::new(
-                "invalid-response",
-                format!("could not write output: {cause}"),
-            )
-        };
-        if let Some(text) = rendered {
+        let written = if let Some(text) = rendered {
             out.write_all(text.as_bytes())
         } else {
-            if id != ids::COMMIT_READ && self.value.is_object() {
+            if !matches!(id, ids::COMMIT_READ | ids::CACHE_DELETE) && self.value.is_object() {
                 self.annotate();
             }
             serde_json::to_writer(&mut *out, &self.value)
-                .map_err(|error| unwritten(error.to_string()))?;
-            out.write_all(b"\n")
+                .map_err(std::io::Error::other)
+                .and_then(|()| out.write_all(b"\n"))
+        };
+        if let Err(cause) = written {
+            let context = format!("could not write output: {cause}");
+            return Err(match self.failure {
+                Some(error) => error.with_context(context),
+                None => ProviderError::new("invalid-response", context),
+            });
         }
-        .map_err(|error| unwritten(error.to_string()))?;
         if !self.note.is_empty() {
             self.note.push('\n');
             stderr(&self.note);
@@ -232,5 +232,22 @@ impl Pages {
             &mut report,
         );
         report
+    }
+}
+
+#[test]
+fn native_an_output_failure_preserves_the_page_retry_delay_and_status() {
+    use dekopon_provider_sdk::provider::Failure;
+
+    for rendered in [Some("run\n"), None] {
+        let mut report = Report::from(json!({"runs":[]}));
+        report.failure = Some(ProviderError::retry_after(8));
+        let mut out = &mut [][..];
+        let error = report.write(ids::RUN_LIST, &mut out, rendered).unwrap_err();
+        assert_eq!(Failure::code(&error).status().get(), 75);
+        assert_eq!(
+            error.message(),
+            "GitHub failed, not your request. Wait 8 s before the next request. (could not write output: failed to write whole buffer)"
+        );
     }
 }

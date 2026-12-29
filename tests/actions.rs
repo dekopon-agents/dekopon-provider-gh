@@ -3429,10 +3429,10 @@ async fn workflow_and_cache_lists_print_eligible_rows_before_reporting_the_faile
         )
         .await;
         assert_eq!(status, 3);
-        assert_eq!(
-            stderr,
-            "Actions discovery is incomplete; no further writes attempted\n"
-        );
+        assert_eq!(stderr, "Actions results are incomplete; inspect coverage\n");
+        let (id, input) = b4b_proposal(&[command, "list", "-R", "octo/hello"], false).await;
+        let plain = invoke(&id, input, vec![get(ROOT, json!({"id":42})), first.clone()]).await;
+        assert_eq!(plain, (3, stderr, text.as_bytes().to_vec()));
         let value: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(value["coverage"]["reasons"], json!(["count-mismatch"]));
         assert_eq!(value["coverage"]["pageError"], Value::Null);
@@ -3471,30 +3471,81 @@ async fn workflow_and_cache_lists_print_eligible_rows_before_reporting_the_faile
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_delete_by_cache_key_may_have_taken_effect() {
-    let (exit, error, out) = invoke(
-        "gh.cache.delete",
-        json!({"owner":"octo","repo":"hello","key":"build-linux"}),
-        vec![
-            get(ROOT, json!({"id":42})),
-            get(
-                &format!("{ROOT}/actions/caches?key=build-linux&page=1&per_page=100"),
-                json!({"total_count":1,"actions_caches":[b4b_cache(5)]}),
-            ),
+    for (status, cause) in [
+        (502, "HTTP 502"),
+        (200, "endpoint returned an invalid resource"),
+    ] {
+        let (exit, error, out) = invoke(
+            "gh.cache.delete",
+            json!({"owner":"octo","repo":"hello","key":"build-linux"}),
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!("{ROOT}/actions/caches?key=build-linux&page=1&per_page=100"),
+                    json!({"total_count":1,"actions_caches":[b4b_cache(5)]}),
+                ),
+                b4b_write(
+                    &format!("{ROOT}/actions/caches?key=build-linux"),
+                    "DELETE",
+                    Value::Null,
+                    status,
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(exit, 5);
+        assert_eq!(
+            error,
+            format!("write outcome is unknown, read state first ({cause})\n")
+        );
+        assert!(out.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_delete_all_reports_completed_ids_and_stops_at_the_first_refusal_or_unknown_outcome()
+{
+    let (id, input) = b4b_proposal(&["cache", "delete", "--all", "-R", "octo/hello"], false).await;
+    for (status, exit, field, message) in [
+        (
+            404,
+            3,
+            "failed",
+            "HTTP 404: Actions target was not found; GitHub gave no reason.\n",
+        ),
+        (
+            502,
+            5,
+            "unknown",
+            "write outcome is unknown, read state first (HTTP 502)\n",
+        ),
+    ] {
+        let delete = |id, status| {
             b4b_write(
-                &format!("{ROOT}/actions/caches?key=build-linux"),
+                &format!("{ROOT}/actions/caches/{id}"),
                 "DELETE",
                 Value::Null,
-                502,
+                status,
+            )
+        };
+        let rows = (11..=14).map(b4b_cache).collect::<Vec<_>>();
+        let steps = vec![
+            get(ROOT, json!({"id":42})),
+            get(
+                &format!("{ROOT}/actions/caches?page=1&per_page=100"),
+                json!({"total_count":4,"actions_caches":rows}),
             ),
-        ],
-    )
-    .await;
-    assert_eq!(exit, 5);
-    assert_eq!(
-        error,
-        "write outcome is unknown, read state first (HTTP 502)\n"
-    );
-    assert!(out.is_empty());
+            delete(11, 204),
+            delete(12, 204),
+            delete(13, status),
+        ];
+        let (code, stderr, stdout) = invoke(&id, input.clone(), steps).await;
+        assert_eq!((code, stderr.as_str()), (exit, message));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).expect("progress"),
+            json!({"deletedIds":[11,12],(field):13})
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3571,21 +3622,32 @@ async fn b4b_cache_deletes_pre_read_ids_and_bound_all_before_the_first_write() {
         let out: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(out["deletedIds"], json!([]));
     }
-    let rows = (1..=21).map(b4b_cache).collect::<Vec<_>>();
-    let (status, _, out) = invoke(
-        "gh.cache.delete",
-        json!({"owner":"octo","repo":"hello","all":true}),
-        vec![
-            get(ROOT, json!({"id":42})),
-            get(
-                &format!("{ROOT}/actions/caches?page=1&per_page=100"),
-                json!({"total_count":21,"actions_caches":rows}),
-            ),
-        ],
-    )
-    .await;
-    assert_eq!(status, 3);
-    assert!(out.is_empty());
+    for (count, message) in [
+        (
+            21,
+            "21 caches match; at most 20 per call. Nothing was deleted.\n",
+        ),
+        (
+            20,
+            "the cache list could not be read whole; nothing was deleted\n",
+        ),
+    ] {
+        let rows = (1..=count).map(b4b_cache).collect::<Vec<_>>();
+        let (status, error, out) = invoke(
+            "gh.cache.delete",
+            json!({"owner":"octo","repo":"hello","all":true}),
+            vec![
+                get(ROOT, json!({"id":42})),
+                get(
+                    &format!("{ROOT}/actions/caches?page=1&per_page=100"),
+                    json!({"total_count":21,"actions_caches":rows}),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!((status, error.as_str()), (3, message));
+        assert!(out.is_empty());
+    }
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn b4b_invalid_inputs_and_refused_workflow_web_never_send_http() {
@@ -4175,7 +4237,7 @@ async fn b4b_key_cache_deletion_rejects_more_than_twenty_discovered_targets_with
     assert_eq!(status, 3);
     assert_eq!(
         error,
-        "Actions discovery is incomplete; no further writes attempted\n"
+        "21 caches match; at most 20 per call. Nothing was deleted.\n"
     );
     assert!(out.is_empty());
 }

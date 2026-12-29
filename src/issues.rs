@@ -314,16 +314,18 @@ pub(crate) fn comment(
         return Err(status_error(&response, crate::Access::Write, None));
     }
 
-    let comment = decode::<RawComment>(&response.body)?;
-    if comment.id == 0 {
-        return Err(invalid_response());
-    }
-    Ok(json!({
-        "commentId": comment.id,
-        "issueNumber": input.number,
-        "author": login_out(comment.user.as_ref()),
-        "createdAt": timestamp(&comment.created_at)?,
-    }))
+    crate::Access::Write.reply(|| {
+        let comment = decode::<RawComment>(&response.body)?;
+        if comment.id == 0 {
+            return Err(invalid_response());
+        }
+        Ok(json!({
+            "commentId": comment.id,
+            "issueNumber": input.number,
+            "author": login_out(comment.user.as_ref()),
+            "createdAt": timestamp(&comment.created_at)?,
+        }))
+    })
 }
 
 #[cfg(test)]

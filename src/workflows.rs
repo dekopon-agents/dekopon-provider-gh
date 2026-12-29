@@ -229,7 +229,7 @@ pub(crate) fn execute(
     };
     report.write(id, out, text.as_deref())?;
     if incomplete {
-        return Err(Outcome::Incomplete.into());
+        return Err(actions::ActionError::Incomplete.into());
     }
     Ok(())
 }

@@ -268,7 +268,8 @@ The comment capability pre-reads the pull request and pins the head it observed 
 The agent supplies the metadata head SHA using `--match-head-commit`, so a moved head refuses
 before the POST. A push between the provider pre-read and submission is not prevented. The agent’s orders
 say not to retry: the new revision needs a new review. Drafts may receive comments, but closed or
-merged pull requests are refused.
+merged pull requests are refused. On exit 5 the review may already be posted, even if the
+reply was unreadable or named another commit. Check the pull request before posting again.
 
 The final Slack answer reports what was posted and its review ID, after which the Agent session
 returns to `active` (or the fallback reaction is removed). On an internal failure it instead
@@ -354,7 +355,8 @@ external-write, Medium risk, Issues: Write, allowedMethods `[POST]`, allowedHost
 and up to eleven requests (ten lookup pages plus one mutation). PR numbers additionally need
 Pull requests: Read for GraphQL lookup. They use fixed documents and never accept a query or API path.
 They edit/delete issue comments and have no PR-head dependency. The compound edit-or-create id
-has its own grant because its fallback creates a comment. None of the three gives a read capability POST.
+has its own grant because its fallback creates a comment. Its receipt says `"action":"edited"`
+or `"action":"created"`. None of the three gives a read capability POST.
 
 ## Actions read grants
 

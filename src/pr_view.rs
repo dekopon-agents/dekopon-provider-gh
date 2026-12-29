@@ -269,7 +269,7 @@ fn fetch(
     let document = format!(
         "query PullView($owner:String!, $repo:String!, $number:Int!{page_var}) {{ repository(owner:$owner,name:$repo) {{ pullRequest(number:$number) {{ id number headRefOid {selections} }} }} }}"
     );
-    let envelope = graphql::request(&document, &vars, &graphql::api_base(base)?, send)?;
+    let envelope = graphql::request(&document, &vars, &graphql::api_base(base)?, send, Ok)?;
     if fields == ["projectItems"] && cursor.is_none() && !envelope.errors.is_empty() {
         let data = envelope.data.as_ref();
         let schema_or_scope_error = data.is_none_or(Value::is_null)

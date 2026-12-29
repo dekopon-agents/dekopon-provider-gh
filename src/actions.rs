@@ -43,7 +43,7 @@ const CONCLUSIONS: &[&str] = &[
 ];
 
 #[derive(Debug, PartialEq)]
-enum ActionError {
+pub(crate) enum ActionError {
     NotFoundOrNotAccessible,
     Incomplete,
     RunFailed,

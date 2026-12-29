@@ -684,12 +684,26 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         ),
         (
             &["cache", "list", "--help"],
-            &["At most 100; 30 if omitted"],
+            &[
+                "At most 100; 30 if omitted",
+                "Use --json id to see coverage.",
+            ],
+        ),
+        (
+            &["cache", "delete", "--help"],
+            &["Up to 11 reads and 20 deletes.", "check deletedIds"],
+        ),
+        (
+            &["issue", "comment", "--help"],
+            &["Up to 10 lookups and one mutation.", "edited or created"],
         ),
         (&["run", "list", "--help"], &["At most 100; 20 if omitted"]),
         (
             &["workflow", "list", "--help"],
-            &["At most 100; 50 if omitted"],
+            &[
+                "At most 100; 50 if omitted",
+                "Use --json id to see coverage.",
+            ],
         ),
     ] {
         let help = page(&runtime, &registry, argv);
