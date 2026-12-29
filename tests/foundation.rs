@@ -388,7 +388,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
             assert_eq!(error.message, expected, "{argv:?}");
         }
     }
-    let argv = ["pr", "view", "7", "-R", "octo/hello", "--jq", "--web"].map(str::to_owned);
+    let argv = ["pr", "view", "7", "-R", "octo/hello", "--template", "--web"].map(str::to_owned);
     let CommandRunOutcome::Failed { error } =
         runtime.block_on(registry.run_command("gh", &argv, false))?
     else {
@@ -396,7 +396,7 @@ fn every_inventory_refusal_is_known_to_the_real_component_without_http_imports()
     };
     assert_eq!(
         error.message,
-        "gh pr view --jq: not available in this environment (by policy)"
+        "gh pr view --template: not available in this environment (by policy)"
     );
     for (words, reason) in [
         (
@@ -533,13 +533,12 @@ fn auth_empty_input_and_its_grant_are_unchanged_while_json_is_optional()
         .expect("auth capability");
     assert_eq!(auth.input_schema["required"], json!([]));
     assert_eq!(
-        auth.input_schema["properties"]
-            .as_object()
-            .expect("properties")
-            .len(),
-        1
+        auth.input_schema["properties"],
+        json!({
+            "_cliOutput": {"type":"string","maxLength":512},
+            "_cliJq": {"type":"string"}
+        })
     );
-    assert!(auth.input_schema["properties"].get("_cliOutput").is_some());
     for (words, expected) in [
         (vec!["auth", "status"], json!({})),
         (vec!["auth", "status", "-a"], json!({})),
@@ -550,6 +549,17 @@ fn auth_empty_input_and_its_grant_are_unchanged_while_json_is_optional()
         (
             vec!["auth", "status", "--json", "remaining,limit"],
             json!({"_cliOutput":"remaining,limit"}),
+        ),
+        (
+            vec![
+                "auth",
+                "status",
+                "--json",
+                "remaining,limit",
+                "-q",
+                ".remaining",
+            ],
+            json!({"_cliOutput":"remaining,limit","_cliJq":".remaining"}),
         ),
     ] {
         let CommandRunOutcome::Proposed {
@@ -587,6 +597,8 @@ fn auth_empty_input_and_its_grant_are_unchanged_while_json_is_optional()
                 json!({"limit":5000,"remaining":4999,"reset":42,"limits":{"core":core}})
             } else if expected["_cliOutput"] == "limits" {
                 json!({"limits":{"core":core}})
+            } else if expected.get("_cliJq").is_some() {
+                json!(4999)
             } else {
                 json!({"remaining":4999,"limit":5000})
             };

@@ -103,7 +103,7 @@ pub(crate) fn post(
     Ok(response)
 }
 
-fn mentions_mutation(document: &str) -> bool {
+pub(crate) fn mentions_mutation(document: &str) -> bool {
     document
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|word| word == "mutation")

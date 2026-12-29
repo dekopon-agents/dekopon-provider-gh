@@ -1615,22 +1615,24 @@ mod tests {
     }
 
     #[test]
-    fn scripted_argv_checks_selects_runtime_output_and_exit_status() {
+    fn native_checks_return_the_verdict_only_for_text_even_when_jq_selects_a_failing_check() {
         use dekopon_provider_sdk::{
             CommandRunOutcome,
             provider::{self, Failure},
         };
         let head = "a".repeat(40);
-        for json_output in [false, true] {
+        for flags in [
+            &[][..],
+            &["--json", "name,bucket"],
+            &["--json", "name,bucket", "-q", ".[].bucket"],
+        ] {
             for (status, conclusion, bucket, text_exit) in [
                 ("completed", "failure", "fail", 1),
                 ("in_progress", "", "pending", 8),
                 ("completed", "success", "pass", 0),
             ] {
                 let mut argv = vec!["pr", "checks", "7", "-R", "octo/hello"];
-                if json_output {
-                    argv.extend(["--json", "name,bucket"]);
-                }
+                argv.extend_from_slice(flags);
                 let CommandRunOutcome::Proposed {
                     capability, input, ..
                 } = provider::command::<crate::Gh>(
@@ -1644,14 +1646,18 @@ mod tests {
                 let typed = serde_json::from_value::<crate::typed::PrStatusInput>(input)
                     .expect("proposed input must pass typed validation");
                 let mut stdout = Vec::new();
-                let mut send = scripted(checks_steps(
-                    json!({"total_count":1,"check_runs":[{
+                let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+                let mut send = counted_script(
+                    checks_steps(
+                        json!({"total_count":1,"check_runs":[{
                         "id":1,"name":"external-ci","status":status,
                         "conclusion": if conclusion.is_empty() { Value::Null } else { json!(conclusion) },
                         "details_url":"https://ci.example.invalid/1"}]}),
-                    json!({"sha":head,"total_count":0,"statuses":[]}),
-                    json!({"total_count":0,"workflow_runs":[]}),
-                ));
+                        json!({"sha":head,"total_count":0,"statuses":[]}),
+                        json!({"total_count":0,"workflow_runs":[]}),
+                    ),
+                    calls.clone(),
+                );
                 let result = crate::typed::PrStatus::run_with(
                     typed,
                     &serde_json::from_value(json!({})).expect("default settings"),
@@ -1663,7 +1669,11 @@ mod tests {
                     .map(|error| Failure::code(&error).status().get())
                     .unwrap_or(0);
                 let stdout = String::from_utf8(stdout).expect("UTF-8 output");
-                if json_output {
+                assert_eq!(calls.get(), 4);
+                if flags.contains(&"-q") {
+                    assert_eq!(exit, 0);
+                    assert_eq!(stdout, format!("{bucket}\n"));
+                } else if !flags.is_empty() {
                     assert_eq!(exit, 0, "selected JSON must not return a text verdict");
                     assert_eq!(
                         serde_json::from_str::<Value>(&stdout).expect("JSON output"),

@@ -49,6 +49,28 @@ fn reading_one_command_in_the_real_component_stays_under_twenty_million_fuel() {
     let mut over = vec![];
     for command in [
         "pr view 42 -R acme/widgets --json number",
+        "pr view 42 -R acme/widgets --json number --jq .number",
+        "pr view 42 -R acme/widgets --json commits -q .commits",
+        "pr list -R acme/widgets --json number -q .[].number",
+        "pr checks 42 -R acme/widgets --json bucket -q .[].bucket",
+        "auth status --json remaining -q .remaining",
+        "run view 42 -R acme/widgets --json jobs -q .jobs[].url",
+        "run list -R acme/widgets --json databaseId -q .[0].databaseId",
+        "workflow list -R acme/widgets --json name -q .[].name",
+        "cache list -R acme/widgets --json key -q .[].key",
+        "issue view 42 -R acme/widgets --json title -q .title",
+        "issue list -R acme/widgets --json title -q .[].title",
+        "repo view acme/widgets --json name -q .name",
+        "repo list acme --json name -q .[].name",
+        "repo read-file README.md -R acme/widgets --json content -q .content",
+        "repo read-dir src -R acme/widgets --json name -q .[].name",
+        "search prs term -R acme/widgets --json title -q .[].title",
+        "search issues term -R acme/widgets --json title -q .[].title",
+        "search repos term --owner acme --json name -q .[].name",
+        "search code term -R acme/widgets --json path -q .[].path",
+        "search commits term -R acme/widgets --json sha -q .[].sha",
+        "api user --jq .login",
+        "api graphql -f query={viewer{login}} -q .data.viewer.login",
         "pr checks 42 -R acme/widgets",
         "search prs term -R acme/widgets",
         "--help",
@@ -58,9 +80,15 @@ fn reading_one_command_in_the_real_component_stays_under_twenty_million_fuel() {
     ] {
         let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
         REMAINING.store(NOT_REPORTED, Ordering::SeqCst);
-        runtime
+        let outcome = runtime
             .block_on(registry.run_command("gh", &argv, false))
             .expect("import-free command");
+        if command.contains("-q ") || command.contains("--jq ") {
+            let dekopon_provider_sdk::CommandRunOutcome::Proposed { input, .. } = outcome else {
+                panic!("{command}: {outcome:?}");
+            };
+            assert_eq!(input["_cliJq"], argv.last().expect("filter").as_str());
+        }
         let remaining = REMAINING.load(Ordering::SeqCst);
         assert_ne!(remaining, NOT_REPORTED, "the host reported no fuel");
         let fuel = supplied - remaining;

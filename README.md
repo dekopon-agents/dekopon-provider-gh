@@ -151,8 +151,14 @@ The component uses the standard SDK export and clap parser, with no second argv 
 Supported upstream shorthands include `-F` for `--body-file`, review `-a/-c/-r`, merge `-m/-r/-s`,
 list `-s`, and PR-list `-A`, alongside `-R`, `-L`, and `-b`. The finite `gh api` REST reads
 return bounded upstream JSON. Direct typed invocation retains JSON output; failures
-write to stderr with a nonzero status. Filter stdout with the shell's
-`jq` builtin.
+write to stderr with a nonzero status. On `gh api` and commands with `--json FIELDS`, use
+`--jq EXPR` or `-q EXPR` to filter locally, for example
+`gh pr view 7 -R owner/repo --json title --jq .title`. Use `@tsv` or `@csv` to format rows,
+for example `gh pr list -R owner/repo --json number,title -q '.[] | [.number,.title] | @tsv'`.
+The filter uses jaq. `env`, `now`, `$ENV`, `input`, `inputs`, `IN`, `INDEX` and `tostream`
+are unavailable. Each result prints on its own line, with raw strings, a blank line for null and compact
+JSON for arrays and objects. Invalid expressions exit 2 before HTTP. A filter error after
+a successful request exits 3 and leaves earlier results on stdout.
 
 ## Agent-written GraphQL
 
@@ -176,8 +182,9 @@ Use `-f/--raw-field` for strings and `-F/--field` for automatic integer, boolean
 conversion. Bracketed keys build objects and arrays. Pipe a document to `-F query=@-` or
 a JSON request to `--input -`. Direct typed calls accept `query`, optional `operationName`
 and optional `variablesJson` containing a serialized JSON object. Each request is limited to
-64 KiB. This environment takes explicit repository values and piped data. Use the shell's
-`jq` for filtering.
+64 KiB. This environment takes explicit repository values and piped data. `--jq` filters
+each successful page separately and conflicts with `--slurp` and `--silent`. A filter failure
+after a mutation does not undo it. Do not send the mutation again.
 
 For a paginated query, declare `$endCursor`, request `pageInfo { hasNextPage endCursor }` on
 one connection and use `--paginate`. This repeats the supplied operation once per page.
@@ -537,11 +544,13 @@ selected attempt's total jobs. A selected job uses a one-row jobs count probe, s
 can explicitly cover 1 of 8 jobs; unfinished/unread jobs make the sum partial.
 
 Both commands accept closed `--json FIELDS`; inspect `gh run list --help` / `gh run view --help`
-for flags. Run fields are `databaseId,attempt,headSha,headBranch,event,status,conclusion,workflowName,
+for flags. Run fields are `databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,
 displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds`; view also
-accepts `jobs,latestAttempt,existingAttempts,completedJobDurationSeconds`. Identity and coverage
-remain mandatory even when selecting fields. JSON uses an envelope: list has `runs`, `coverage`,
-`workflowCoverage` and `requestsUsed`; view includes `coverage` and `jobDurationCoverage`.
+accepts `jobs,latestAttempt,existingAttempts,completedJobDurationSeconds`. Each job has a `url`.
+Without `--jq`, JSON keeps identity and coverage even when selecting fields. List has `runs`,
+`coverage`, `workflowCoverage` and `requestsUsed`. View includes `coverage` and `jobDurationCoverage`.
+With `--jq`, only selected fields reach the filter. For `run list`, `workflow list` and `cache list`
+the filter receives the bare array. Incomplete results keep their unfiltered coverage envelope.
 Coverage reports returned count, GitHub's raw `total_count`, an explicit `incomplete` boolean
 and reasons. GitHub's raw run count is not a claimed count after workflow-state filtering.
 A caller-selected list limit (including the default 20) stops paging once enough eligible rows

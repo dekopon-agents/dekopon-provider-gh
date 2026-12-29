@@ -20,11 +20,6 @@ fn value(name: &'static str, short: Option<char>) -> Arg {
         a
     }
 }
-fn json_arg() -> Arg {
-    value("json", None)
-        .num_args(0..=1)
-        .default_missing_value("")
-}
 fn limit(help: &'static str) -> Arg {
     value("limit", Some('L'))
         .value_parser(clap::value_parser!(u64).range(1..=100))
@@ -90,7 +85,8 @@ pub(crate) const WORKFLOWS: &[Leaf] = &[
                 .arg(repo())
                 .arg(limit("At most 100; 50 if omitted"))
                 .arg(flag("all", Some('a')))
-                .arg(json_arg())
+                .args(crate::commands::json_args())
+                .after_help(crate::commands::LIST_JQ_HELP)
         },
     },
     Leaf {
@@ -144,7 +140,8 @@ pub(crate) const CACHES: &[Leaf] = &[
             command
                 .arg(repo())
                 .arg(limit("At most 100; 30 if omitted"))
-                .arg(json_arg())
+                .args(crate::commands::json_args())
+                .after_help(crate::commands::LIST_JQ_HELP)
                 .arg(value("order", Some('O')).value_parser(["asc", "desc"]))
                 .arg(value("sort", Some('S')).value_parser([
                     "last_accessed_at",

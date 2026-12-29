@@ -76,7 +76,10 @@ const READ_ERRORS: &str = "A path GitHub doesn't find costs one more request, a 
   \"HTTP 404: not found, or not visible to this credential; the repository lookup that would tell which failed: REASON\": REASON says why.
 \"endpoint GET /repos/... returned an invalid resource: field F ...\": GitHub's reply lacked or mangled field F.";
 
-const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough";
+const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and REST reads of user, users/LOGIN, repos/OWNER/REPO/branches, repos/OWNER/REPO/branches/BRANCH, and repos/OWNER/REPO/commits/REF; no raw REST passthrough.
+--jq filters JSON locally without extra requests. Use @tsv or @csv for rows.
+env, now, $ENV, input, inputs, IN, INDEX and tostream are unavailable.
+  gh pr view 7 -R octo/hello --json title --jq .title";
 
 /// Runs one `gh …` argv the way the upstream tool would.
 ///
@@ -291,6 +294,7 @@ const SURFACE: &[Node] = &[
         grammar: |command| {
             command
                 .after_help(API_LIMITS)
+                .arg(jq_arg().conflicts_with_all(["silent", "slurp"]))
                 .arg(
                     Arg::new("field")
                         .short('F')
@@ -456,7 +460,7 @@ const AUTH: &[Leaf] = &[Leaf {
             .after_help(
                 "One GET reports the quotas shared by this login. Try gh auth status --json limits",
             )
-            .arg(json_arg())
+            .args(json_args())
             .arg(
                 Arg::new("active")
                     .long("active")
@@ -558,7 +562,7 @@ const REPOSITORIES: &[Leaf] = &[
                         .require_equals(true)
                         .value_parser(clap::value_parser!(bool)),
                 )
-                .arg(json_arg())
+                .args(json_args())
                 .after_help(READ_ERRORS)
         },
     },
@@ -570,7 +574,7 @@ const REPOSITORIES: &[Leaf] = &[
                 .arg(Arg::new("path").value_name("PATH"))
                 .arg(repo_arg(true))
                 .arg(Arg::new("ref").long("ref").value_name("REF"))
-                .arg(json_arg())
+                .args(json_args())
                 .after_help(READ_ERRORS)
         },
     },
@@ -581,7 +585,7 @@ const REPOSITORIES: &[Leaf] = &[
             command
                 .arg(Arg::new("owner").required(true).value_name("OWNER"))
                 .arg(limit_arg())
-                .arg(json_arg())
+                .args(json_args())
                 .args(crate::qualifiers::repo_args())
         },
     },
@@ -591,7 +595,7 @@ const REPOSITORIES: &[Leaf] = &[
         grammar: |command| {
             command
                 .arg(Arg::new("slug").value_name("OWNER/REPO").required(true))
-                .arg(json_arg())
+                .args(json_args())
         },
     },
 ];
@@ -707,7 +711,7 @@ fn search(command: Command, verb: &str) -> Command {
                 .help("The one user or organization to search"),
         )
         .arg(limit_arg())
-        .arg(json_arg());
+        .args(json_args());
     if verb != "repos" {
         sub = sub.arg(repo_arg(false));
     }
@@ -788,7 +792,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                         .help("Match author across bounded pages"),
                 )
                 .arg(limit_arg())
-                .arg(json_arg())
+                .args(json_args())
                 .args(crate::qualifiers::args("pr list"))
                 .after_help("--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.\nWith --search, headRefName, baseRefName, headRefOid, baseRefOid and mergedAt are null, even for a merged pull request.")
         },
@@ -810,7 +814,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 )
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
-                .arg(json_arg())
+                .args(json_args())
                 .after_help(format!(
                     "{}\n--json reviewRequests leaves out a team this credential can't see, as the real gh does.",
                     crate::pr_view::linked_help()
@@ -868,7 +872,7 @@ const PULL_REQUESTS: &[Leaf] = &[
             command
                 .arg(number_arg("Pull-request number"))
                 .arg(repo_arg(true))
-                .arg(json_arg())
+                .args(json_args())
                 .arg(
                     Arg::new("required")
                         .long("required")
@@ -973,7 +977,7 @@ const ISSUES: &[Leaf] = &[
                 )
                 .arg(number_arg("Issue number"))
                 .arg(repo_arg(true))
-                .arg(json_arg())
+                .args(json_args())
         },
     },
     Leaf {
@@ -991,7 +995,7 @@ const ISSUES: &[Leaf] = &[
                         .help("open, closed or all"),
                 )
                 .arg(limit_arg())
-                .arg(json_arg())
+                .args(json_args())
                 .args(crate::qualifiers::args("issue list"))
         },
     },
@@ -1018,18 +1022,29 @@ const ISSUES: &[Leaf] = &[
     },
 ];
 
-/// `-R owner/repo`, required wherever there is a repository to name.
-///
-/// There is no git working tree here, so nothing can be inferred: a missing `-R` is clap's own
-/// required-argument error naming the exact form, never a guess.
-fn json_arg() -> Arg {
-    Arg::new("json")
-        .long("json")
-        .value_name("FIELDS")
-        .help("Select fields; bare --json lists valid fields and exits 2")
-        .num_args(0..=1)
-        .default_missing_value("")
+fn jq_arg() -> Arg {
+    Arg::new("jq")
+        .long("jq")
+        .short('q')
+        .value_name("EXPR")
+        .allow_hyphen_values(true)
+        .help("Filter the JSON with a jq expression")
 }
+
+pub(crate) fn json_args() -> [Arg; 2] {
+    [
+        Arg::new("json")
+            .long("json")
+            .value_name("FIELDS")
+            .help("Select fields; bare --json lists valid fields and exits 2")
+            .num_args(0..=1)
+            .default_missing_value(""),
+        jq_arg(),
+    ]
+}
+
+pub(crate) const LIST_JQ_HELP: &str =
+    "--jq filters the list of selected rows without the coverage envelope.";
 
 fn limit_arg() -> Arg {
     Arg::new("limit")
@@ -1116,7 +1131,11 @@ fn dispatch(
         .subcommand()
         .ok_or_else(|| usage("gh: missing command"))?;
     if area == "api" {
-        return api_route(area_matches, stdin_piped);
+        let (id, mut input) = api_route(area_matches, stdin_piped)?;
+        if let Some(expr) = area_matches.get_one::<String>("jq") {
+            input["_cliJq"] = json!(expr);
+        }
+        return Ok((id, input));
     }
     let (verb, matches) = area_matches
         .subcommand()
@@ -1534,9 +1553,16 @@ fn dispatch(
             Value::from(matches.get_one::<u64>("limit").copied().unwrap_or(30)),
         );
     }
-    if let Some(fields) = crate::output::fields(area, verb)
-        .filter(|_| capability != ids::LOGS_READ && (area != "auth" || matches.contains_id("json")))
-    {
+    if let Some(fields) = crate::output::fields(area, verb) {
+        if let Some(expr) = matches.get_one::<String>("jq") {
+            if !matches.contains_id("json") {
+                return Err(usage("cannot use `--jq` without specifying `--json`"));
+            }
+            input.insert("_cliJq".into(), json!(expr));
+        }
+        if capability == ids::LOGS_READ || (area == "auth" && !matches.contains_id("json")) {
+            return Ok((capability, Value::Object(input)));
+        }
         let selection = match matches.get_one::<String>("json") {
             Some(value) if value.is_empty() => {
                 return Err(usage(format!(
@@ -2664,8 +2690,48 @@ mod tests {
     }
 
     #[test]
+    fn native_jq_requires_json_output_and_conflicts_with_silent_and_slurp() {
+        for args in [
+            &["auth", "status", "-q", "."][..],
+            &["run", "list", "-R", "o/r", "--jq", "."],
+            &["pr", "view", "7", "-R", "o/r", "--jq", ".title"],
+        ] {
+            let error = refuse(args);
+            assert_eq!(error.code(), "usage");
+            assert_eq!(
+                error.message(),
+                "cannot use `--jq` without specifying `--json`"
+            );
+        }
+        for flag in ["--silent", "--slurp"] {
+            let (_, stderr, status) = rendered(&[
+                "api",
+                "graphql",
+                "-f",
+                "query={viewer{login}}",
+                "--jq",
+                ".",
+                flag,
+            ]);
+            assert_eq!(status, 2);
+            assert!(
+                stderr.contains("--jq")
+                    && stderr.contains(flag)
+                    && stderr.contains("cannot be used"),
+                "{stderr}"
+            );
+        }
+        let (_, stderr, status) = rendered(&["workflow", "run", "--json", "--jq", "."]);
+        assert_eq!(status, 2);
+        assert!(stderr.contains("unexpected argument '--jq'"), "{stderr}");
+        let (_, stderr, status) = rendered(&["pr", "view", "7", "--json", "title", "-q", ".title"]);
+        assert_eq!(status, 2);
+        assert!(stderr.contains("--repo <OWNER/REPO>"), "{stderr}");
+    }
+
+    #[test]
     fn lying_flags_are_rejected_with_guidance() {
-        for flag in ["--web", "--jq", "--template"] {
+        for flag in ["--web", "--template"] {
             let mut words = vec!["pr", "view", "7", "-R", "o/r", flag];
             if flag != "--web" {
                 words.push(".");

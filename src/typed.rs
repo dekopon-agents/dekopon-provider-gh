@@ -41,6 +41,30 @@ fn input_schema(value: Value) -> Schema {
     }
 }
 
+fn rest_api(id: &str) -> bool {
+    use crate::ids::*;
+    matches!(id, USER_SELF_READ | USER_READ | BRANCH_READ | COMMIT_READ)
+}
+
+fn valid_output(id: &str, input: &Value) -> bool {
+    if id == crate::ids::USER_SELF_READ
+        && !input
+            .as_object()
+            .is_some_and(|obj| obj.keys().all(|key| key == "_cliJq"))
+    {
+        return false;
+    }
+    let fields = input.get("_cliOutput");
+    input.get("_cliJq").is_none_or(|expr| {
+        expr.is_string()
+            && (rest_api(id)
+                || fields
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()))
+    }) && input.get("_cli").is_none()
+        && crate::output::validate_selection(id, fields, input.get("_cliKind")).is_ok()
+}
+
 // The established per-capability schemas remain the model-facing contract. Each typed input
 // has its own schema and keeps the existing native validation at the HTTP boundary.
 macro_rules! capability {
@@ -51,10 +75,7 @@ macro_rules! capability {
         impl<'de> Deserialize<'de> for $input {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 let input = Value::deserialize(deserializer)?;
-                if (matches!($id, crate::ids::USER_SELF_READ) && input != Value::Object(Default::default()))
-                    || input.get("_cli").is_some()
-                    || crate::output::validate_selection($id, input.get("_cliOutput"), input.get("_cliKind")).is_err()
-                {
+                if !valid_output($id, &input) {
                     return Err(serde::de::Error::custom("invalid gh output selection"));
                 }
                 Ok(Self(input))
@@ -78,6 +99,9 @@ macro_rules! capability {
                         schema["properties"]["_cliKind"] = serde_json::json!({"type": "string", "enum": ["read-file", "read-dir"]});
                     }
                 }
+                if rest_api($id) || ($id != crate::ids::PR_DIFF && schema["properties"].get("_cliOutput").is_some()) {
+                    schema["properties"]["_cliJq"] = serde_json::json!({"type": "string"});
+                }
                 if has_piped_body($id) {
                     schema["properties"][STDIN_BODY_FIELD] = serde_json::json!({
                         "type": "boolean", "const": true,
@@ -95,7 +119,14 @@ macro_rules! capability {
                 send: &mut dyn FnMut(crate::Request) -> Result<crate::Response, crate::HttpError>,
                 out: &mut dyn Write,
             ) -> Result<(), ProviderError> {
-                let mut input = input.0;
+                crate::jq::command($id, input.0, out, |input, out| Self::unfiltered(input, settings, send, out))
+            }
+            fn unfiltered(
+                mut input: Value,
+                settings: &GhSettings,
+                send: &mut dyn FnMut(crate::Request) -> Result<crate::Response, crate::HttpError>,
+                out: &mut dyn Write,
+            ) -> Result<(), ProviderError> {
                 let base = settings.base()?;
                 if $id == crate::ids::RUN_DELETE { let result=crate::action_writes::run($id,input,base,send)?; serde_json::to_writer(&mut *out,&result).map_err(|_|crate::invalid_response())?; out.write_all(b"\n").map_err(|_|crate::invalid_response())?; return Ok(()); }
                 if $id == crate::ids::RUN_RERUN { let result=crate::action_writes::run($id,input,base,send)?; serde_json::to_writer(&mut *out,&result).map_err(|_|crate::invalid_response())?; out.write_all(b"\n").map_err(|_|crate::invalid_response())?; return Ok(()); }
