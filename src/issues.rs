@@ -220,13 +220,11 @@ pub(crate) fn list(
             &path,
             input.cli_limit.unwrap_or(30),
             crate::Projection::MayDropRows,
+            |raw| raw["pull_request"].is_null(),
             |raw| {
                 let issue = serde_json::from_value::<RawIssue>(raw.clone())
                     .map_err(|_| invalid_response())?;
-                if issue.pull_request.is_some() {
-                    return Ok(None);
-                }
-                cli_issue(&issue, &raw, fields).map(Some)
+                cli_issue(&issue, &raw, fields)
             },
         )?;
         return Ok(items.repository(

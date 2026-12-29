@@ -148,36 +148,36 @@ pub(crate) fn run(
             || input.label.is_some()
     });
     let fields = input.cli.as_deref().unwrap_or("");
-    let project = |raw: Value| -> Result<Option<Value>, ProviderError> {
+    let eligible = |raw: &Value| {
         if !pr && !raw["pull_request"].is_null() {
-            return Ok(None);
+            return false;
         }
         if search
             && numeric_milestone
                 .is_some_and(|number| raw["milestone"]["number"].as_u64() != Some(number))
         {
-            return Ok(None);
+            return false;
         }
         if !search && pr {
             if state == "merged" && raw["merged_at"].is_null() && raw["merged"] != true {
-                return Ok(None);
+                return false;
             }
             if input
                 .head
                 .as_deref()
                 .is_some_and(|head| raw["head"]["ref"].as_str() != Some(head))
             {
-                return Ok(None);
+                return false;
             }
             if input.draft.is_some_and(|draft| raw["draft"] != draft) {
-                return Ok(None);
+                return false;
             }
             if input.author.as_deref().is_some_and(|author| {
                 !raw["user"]["login"]
                     .as_str()
                     .is_some_and(|login| login.eq_ignore_ascii_case(author))
             }) {
-                return Ok(None);
+                return false;
             }
             if input.assignee.as_deref().is_some_and(|assignee| {
                 !raw["assignees"].as_array().is_some_and(|users| {
@@ -188,7 +188,7 @@ pub(crate) fn run(
                     })
                 })
             }) {
-                return Ok(None);
+                return false;
             }
             if input.label.as_ref().is_some_and(|labels| {
                 labels.iter().any(|label| {
@@ -201,13 +201,16 @@ pub(crate) fn run(
                     })
                 })
             }) {
-                return Ok(None);
+                return false;
             }
         }
+        true
+    };
+    let project = |raw: Value| {
         if pr && !search {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
-            return crate::pulls::cli_pull(&pull, &raw, fields).map(Some);
+            return crate::pulls::cli_pull(&pull, &raw, fields);
         }
         let issue = serde_json::from_value::<crate::issues::RawIssue>(raw.clone())
             .map_err(|_| invalid_response())?;
@@ -222,7 +225,7 @@ pub(crate) fn run(
                 "OPEN"
             });
         }
-        Ok(Some(row))
+        Ok(row)
     };
     let extract = |body: &[u8]| {
         if search {
@@ -248,6 +251,7 @@ pub(crate) fn run(
                 max_pages: crate::MAX_LIST_REQUESTS,
                 limit: input.limit.unwrap_or(30),
                 projection,
+                eligible,
                 accept: crate::ACCEPT_JSON,
             },
             extract,
@@ -264,8 +268,9 @@ pub(crate) fn run(
         let raw = extract(&response.body)?;
         let more = if raw.incomplete {
             crate::More::Early
-        } else if page == 1 && !next && raw.items.len() < per_page as usize {
-            crate::More::exhausted(raw.total, raw.items.len())
+        } else if !next && raw.items.len() < per_page as usize {
+            let offset = (page - 1) * per_page;
+            crate::More::exhausted(raw.total, offset as usize + raw.items.len())
         } else {
             projection.remaining(false, next, raw.total)
         };
@@ -273,7 +278,8 @@ pub(crate) fn run(
             .items
             .into_iter()
             .take(crate::MAX_LIST_ITEMS)
-            .filter_map(|row| project(row).transpose())
+            .filter(eligible)
+            .map(project)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(crate::Pages { rows, more }.repository(
             kind,

@@ -4293,3 +4293,103 @@ async fn empty_failed_logs_name_only_the_attempt_or_job_read() {
         assert!(stdout.is_empty());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_unresolved_runs_leave_coverage_and_jq_intact() {
+    let mut missing = run_body(2);
+    missing["id"] = json!(8);
+    missing["workflow_id"] = json!(77);
+    let mut last = run_body(2);
+    last["id"] = json!(9);
+    for (limit, jq) in [(1, false), (1, true), (2, true)] {
+        let mut input =
+            json!({"owner":"octo","repo":"hello","limit":limit,"_cliOutput":"databaseId"});
+        if jq {
+            input["_cliJq"] = json!(".[].databaseId");
+        }
+        let page = get(
+            &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+            json!({"total_count":3,"workflow_runs":[run_body(2),missing,last]}),
+        );
+        let (status, stderr, stdout) = invoke(
+            "gh.run.list",
+            input,
+            vec![get(ROOT, json!({"id":42})), workflows(), page],
+        )
+        .await;
+        if limit == 2 {
+            assert_eq!(
+                (status, stderr.as_str()),
+                (3, "Actions results are incomplete; inspect coverage\n")
+            );
+            let value: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(value["coverage"]["reasons"], json!(["workflow-unresolved"]));
+            assert_eq!(value["runs"].as_array().unwrap().len(), 2);
+            continue;
+        }
+        assert_eq!(
+            (status, stderr.as_str()),
+            (0, "showing the first 1; there are more. -L goes to 100\n")
+        );
+        if jq {
+            assert_eq!(stdout, b"7\n");
+        } else {
+            let value: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(
+                value["coverage"],
+                json!({"returnedCount":1,"total_count":3,"incomplete":false,"reasons":[],"notes":["limit"],"pageError":null})
+            );
+            assert_eq!(value["runs"].as_array().unwrap().len(), 1);
+            assert_eq!(value["runs"][0]["databaseId"], 7);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_actions_rows_need_only_identity_and_filter_fields() {
+    for (kind, path, key, first, extra, field, note) in [
+        (
+            "cache",
+            "caches?sort=last_accessed_at&direction=desc&",
+            "actions_caches",
+            b4b_cache(7),
+            json!({"id":8}),
+            "id",
+            "showing 1 of 2; -L goes to 100\n",
+        ),
+        (
+            "workflow",
+            "workflows?",
+            "workflows",
+            b4b_workflow("active"),
+            json!({"id":8,"state":"active"}),
+            "id",
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+        (
+            "run",
+            "runs?",
+            "workflow_runs",
+            run_body(2),
+            json!({"id":8,"workflow_id":9}),
+            "databaseId",
+            "showing the first 1; there are more. -L goes to 100\n",
+        ),
+    ] {
+        let mut steps = vec![get(ROOT, json!({"id":42}))];
+        if kind == "run" {
+            steps.push(workflows());
+        }
+        steps.push(get(
+            &format!("{ROOT}/actions/{path}page=1&per_page=100"),
+            json!({"total_count":2,(key):[first,extra]}),
+        ));
+        let (status, stderr, stdout) = invoke(
+            &format!("gh.{kind}.list"),
+            json!({"owner":"octo","repo":"hello","limit":1,"_cliOutput":field,"_cliJq":format!(".[].{field}")}),
+            steps,
+        ).await;
+        assert_eq!((status, stderr.as_str()), (0, note), "{kind}");
+        assert_eq!(stdout, if kind == "workflow" { b"9\n" } else { b"7\n" });
+    }
+}

@@ -1316,16 +1316,16 @@ impl Projection {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Listing {
+struct Listing<F> {
+    eligible: F,
     max_pages: usize,
     limit: usize,
     projection: Projection,
     accept: &'static str,
 }
 
-impl Listing {
-    fn per_page(self) -> usize {
+impl<F> Listing<F> {
+    fn per_page(&self) -> usize {
         match self.projection {
             Projection::KeepsEveryRow => self.limit.min(MAX_REST_PAGE),
             Projection::MayDropRows => MAX_REST_PAGE,
@@ -1370,7 +1370,8 @@ fn collect_pages(
     path: &str,
     limit: usize,
     projection: Projection,
-    project: impl FnMut(Value) -> Result<Option<Value>, ProviderError>,
+    eligible: impl Fn(&Value) -> bool,
+    project: impl FnMut(Value) -> Result<Value, ProviderError>,
 ) -> Result<Pages, ProviderError> {
     if !(1..=MAX_CLI_LIMIT).contains(&limit) {
         return Err(invalid_input());
@@ -1380,6 +1381,7 @@ fn collect_pages(
         base,
         path,
         Listing {
+            eligible,
             max_pages: MAX_LIST_REQUESTS,
             limit,
             projection,
@@ -1395,10 +1397,10 @@ fn collect_pages_with(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
     path: &str,
-    listing: Listing,
+    listing: Listing<impl Fn(&Value) -> bool>,
     mut extract: impl FnMut(&[u8]) -> Result<Page, ProviderError>,
     mut identity: impl FnMut(&Value) -> Option<String>,
-    mut project: impl FnMut(Value) -> Result<Option<Value>, ProviderError>,
+    mut project: impl FnMut(Value) -> Result<Value, ProviderError>,
 ) -> Result<Pages, ProviderError> {
     let limit = listing.limit;
     if !(1..=MAX_CLI_LIMIT * MAX_LIST_REQUESTS).contains(&limit) {
@@ -1423,14 +1425,12 @@ fn collect_pages_with(
         let mut extra = false;
         for item in items {
             let key = identity(&item).ok_or_else(invalid_response)?;
-            if seen.insert(key)
-                && let Some(row) = project(item)?
-            {
+            if seen.insert(key) && (listing.eligible)(&item) {
                 if rows.len() == limit {
                     extra = true;
                     break;
                 }
-                rows.push(row);
+                rows.push(project(item)?);
             }
         }
         let next = has_next_link(&response);

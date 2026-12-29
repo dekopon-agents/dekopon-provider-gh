@@ -256,12 +256,9 @@ pub(crate) fn run(
             &format!("{root}/actions/workflows?"),
             "workflows",
             10,
-            input.limit,
-            Some(crate::Projection::drops_rows_when(!input.all)),
-            |v| {
-                let row = row(v)?;
-                Ok((input.all || row["state"] == "active").then_some(row))
-            },
+            actions::Collection::List(input.limit, crate::Projection::drops_rows_when(!input.all)),
+            |v, _| Ok(input.all || v["state"] == "active"),
+            row,
         )?;
         let rows = if let Some(fields) = input.output.filter(|s| !s.is_empty()) {
             rows.iter()

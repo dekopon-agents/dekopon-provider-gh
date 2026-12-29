@@ -164,9 +164,9 @@ pub(crate) fn run(
             &p,
             "actions_caches",
             10,
-            i.limit,
-            Some(crate::Projection::KeepsEveryRow),
-            |v| Ok(Some(row(v)?)),
+            actions::Collection::List(i.limit, crate::Projection::KeepsEveryRow),
+            |_, _| Ok(true),
+            row,
         )?;
         let rows = if let Some(fields) = i.output.filter(|s| !s.is_empty()) {
             rows.iter()
@@ -189,8 +189,13 @@ pub(crate) fn run(
     let root = actions::root(&i.owner, &i.repo);
     writes::repository(&mut reads, &root)?;
     let p = path(&root, i.key.as_deref(), i.reference.as_deref());
-    let (rows, coverage) =
-        actions::pages_with(&mut reads, &p, "actions_caches", 10, 1000, None, |v| {
+    let (rows, coverage) = actions::pages_with(
+        &mut reads,
+        &p,
+        "actions_caches",
+        10,
+        actions::Collection::Complete(1000),
+        |v, _| {
             row(v)?;
             let selected = if let Some(id) = i.cache_id {
                 v["id"] == id.0
@@ -206,8 +211,10 @@ pub(crate) fn run(
             {
                 return Err(invalid_response());
             }
-            Ok(selected.then(|| v.clone()))
-        })?;
+            Ok(selected)
+        },
+        |v| Ok(v.clone()),
+    )?;
     if coverage.json()["incomplete"] == true {
         return Err(Outcome::Incomplete.into());
     }

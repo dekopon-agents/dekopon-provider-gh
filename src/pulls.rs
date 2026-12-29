@@ -457,22 +457,20 @@ pub(crate) fn list(
             input.cli_limit.unwrap_or(30),
             projection,
             |raw| {
-                if merged && raw["merged_at"].is_null() && raw["merged"] != true {
-                    return Ok(None);
-                }
-                if input.author.as_deref().is_some_and(|author| {
-                    !raw["user"]["login"]
-                        .as_str()
-                        .is_some_and(|login| login.eq_ignore_ascii_case(author))
-                }) {
-                    return Ok(None);
-                }
+                (!merged || !raw["merged_at"].is_null() || raw["merged"] == true)
+                    && input.author.as_deref().is_none_or(|author| {
+                        raw["user"]["login"]
+                            .as_str()
+                            .is_some_and(|login| login.eq_ignore_ascii_case(author))
+                    })
+            },
+            |raw| {
                 let pull = serde_json::from_value::<RawPull>(raw.clone())
                     .map_err(|_| invalid_response())?;
                 if !is_sha(&pull.head.sha) || !is_sha(&pull.base.sha) {
                     return Err(invalid_response());
                 }
-                cli_pull(&pull, &raw, fields).map(Some)
+                cli_pull(&pull, &raw, fields)
             },
         )?;
         return Ok(items.repository(
@@ -975,6 +973,7 @@ pub(crate) fn status(
             base,
             &format!("{path}/check-runs?filter=all"),
             crate::Listing {
+                eligible: |_: &Value| true,
                 max_pages: crate::MAX_LIST_REQUESTS,
                 limit: crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS,
                 projection: crate::Projection::KeepsEveryRow,
@@ -982,7 +981,7 @@ pub(crate) fn status(
             },
             |body| checks_page(body, "check_runs", &mut check_total).map(crate::Page::plain),
             crate::list_key,
-            |row| Ok(Some(row)),
+            Ok,
         )?
         .complete()?;
         checks_complete(&check_runs, check_total)?;
@@ -1019,6 +1018,7 @@ pub(crate) fn status(
             base,
             &format!("/repos/{owner}/{repo}/actions/runs?head_sha={head}"),
             crate::Listing {
+                eligible: |_: &Value| true,
                 max_pages: crate::MAX_LIST_REQUESTS,
                 limit: crate::MAX_CLI_LIMIT * crate::MAX_LIST_REQUESTS,
                 projection: crate::Projection::KeepsEveryRow,
@@ -1026,7 +1026,7 @@ pub(crate) fn status(
             },
             |body| checks_page(body, "workflow_runs", &mut action_total).map(crate::Page::plain),
             crate::list_key,
-            |row| Ok(Some(row)),
+            Ok,
         )?
         .complete()?;
         checks_complete(&actions, action_total)?;

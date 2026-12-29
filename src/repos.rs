@@ -221,6 +221,39 @@ pub(crate) fn list(
         input.cli_limit.unwrap_or(30),
         projection,
         |raw| {
+            let archived = raw["archived"] == true;
+            (input.source != Some(true) || raw["fork"] == false)
+                && (input.fork != Some(true) || raw["fork"] == true)
+                && (input.archived != Some(true) || archived)
+                && (input.no_archived != Some(true) || !archived)
+                && visibility.is_none_or(|visibility| {
+                    raw["visibility"]
+                        .as_str()
+                        .unwrap_or(if raw["private"] == true {
+                            "private"
+                        } else {
+                            "public"
+                        })
+                        == visibility
+                })
+                && input.language.as_deref().is_none_or(|language| {
+                    raw["language"]
+                        .as_str()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(language))
+                })
+                && input.topic.as_ref().is_none_or(|topics| {
+                    topics.iter().all(|topic| {
+                        raw["topics"].as_array().is_some_and(|values| {
+                            values.iter().any(|value| {
+                                value
+                                    .as_str()
+                                    .is_some_and(|value| value.eq_ignore_ascii_case(topic))
+                            })
+                        })
+                    })
+                })
+        },
+        |raw| {
             let repo =
                 serde_json::from_value::<RawRepo>(raw.clone()).map_err(|_| invalid_response())?;
             validate_repo(&repo.name).map_err(|_| invalid_response())?;
@@ -236,37 +269,7 @@ pub(crate) fn list(
             {
                 return Err(invalid_response());
             }
-            if (input.source == Some(true) && repo.fork)
-                || (input.fork == Some(true) && !repo.fork)
-                || (input.archived == Some(true) && !repo.archived)
-                || (input.no_archived == Some(true) && repo.archived)
-                || visibility.is_some_and(|visibility| {
-                    repo.visibility.as_deref().unwrap_or(if repo.private {
-                        "private"
-                    } else {
-                        "public"
-                    }) != visibility
-                })
-                || input.language.as_deref().is_some_and(|language| {
-                    !raw["language"]
-                        .as_str()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(language))
-                })
-                || input.topic.as_ref().is_some_and(|topics| {
-                    topics.iter().any(|topic| {
-                        !raw["topics"].as_array().is_some_and(|values| {
-                            values.iter().any(|value| {
-                                value
-                                    .as_str()
-                                    .is_some_and(|value| value.eq_ignore_ascii_case(topic))
-                            })
-                        })
-                    })
-                })
-            {
-                return Ok(None);
-            }
-            Ok(Some(json!({
+            Ok(json!({
                 "name": repo.name, "owner": raw["owner"]["login"],
                 "nameWithOwner": raw["full_name"], "url": raw["html_url"],
                 "createdAt": raw["created_at"], "isPrivate": repo.private,
@@ -275,7 +278,7 @@ pub(crate) fn list(
                 "description": marked_optional(repo.description.as_deref(), MAX_DESCRIPTION_OUT_BYTES),
                 "pushedAt": repo.pushed_at, "updatedAt": timestamp(&repo.updated_at)?,
                 "visibility": repo.visibility,
-            })))
+            }))
         },
     )?;
     let count = pages.rows.len();

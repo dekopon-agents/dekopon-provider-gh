@@ -3218,3 +3218,104 @@ async fn commit_files_and_cut_text_keep_their_payloads_free_of_notices() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_search_lists_compare_the_last_page_offset_and_raw_hits_with_the_total() {
+    for (id, kind, key) in [
+        ("gh.issue.list", "issue", "issues"),
+        ("gh.pull-request.list", "pr", "pullRequests"),
+    ] {
+        let path = format!(
+            "/search/issues?q=bug%20repo%3Ao%2Fr%20is%3A{kind}%20is%3Aopen&page=2&per_page=20"
+        );
+        let items = (21..=37).map(list_item).collect::<Vec<_>>();
+        for (total, exit, note) in [
+            (37, 0, ""),
+            (40, 3, "GitHub counted 40 matches and sent 37\n"),
+        ] {
+            let page = list_page(
+                &path,
+                json!({"total_count":total,"incomplete_results":false,"items":items}),
+                false,
+            );
+            let (status, stderr, stdout) = invoke(
+                id,
+                json!({"owner":"o","repo":"r","search":"bug","page":2,"perPage":20}),
+                vec![page],
+            )
+            .await;
+            assert_eq!((status, stderr.as_str()), (exit, note), "{id}");
+            let result: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(result["page"], 2);
+            assert_eq!(result["hasMore"], false);
+            assert_eq!(
+                result.get("note").and_then(Value::as_str),
+                (exit == 3).then_some(note.trim_end())
+            );
+            let numbers = result[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["number"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(numbers, (21..=37).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_issues_and_pulls_need_only_identity_and_filter_fields() {
+    let mut second = list_item(2);
+    second["labels"] = json!(vec![json!({"name":"bug"}); 21]);
+    for (id, path, filter) in [
+        ("gh.issue.list", "issues", json!({})),
+        ("gh.pull-request.list", "pulls", json!({"author":"dev"})),
+        ("gh.pull-request.list", "pulls", json!({"draft":false})),
+    ] {
+        let mut input = filter;
+        input["owner"] = json!("o");
+        input["repo"] = json!("r");
+        input["_cliLimit"] = json!(1);
+        input["_cliOutput"] = json!("labels");
+        let mut first = list_item(1);
+        first["draft"] = json!(false);
+        second["draft"] = json!(false);
+        let page = list_page(
+            &format!("/repos/o/r/{path}?state=open&page=1&per_page=100"),
+            json!([first, second]),
+            false,
+        );
+        let (status, stderr, stdout) = invoke(id, input, vec![page]).await;
+        assert_eq!(
+            (status, stderr.as_str()),
+            (0, "showing the first 1; there are more. -L goes to 100\n"),
+            "{id}"
+        );
+        assert_eq!(stdout, b"[{\"labels\":[]}]\n");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surplus_repositories_need_only_identity_and_filter_fields() {
+    let first = json!({"id":1,"name":"r","full_name":"o/r","owner":{"login":"o"},"language":"Rust",
+        "default_branch":"main","private":false,"fork":false,"updated_at":"2026-01-02T00:00:00Z"});
+    let page = list_page(
+        "/users/o/repos?type=owner&page=1&per_page=100",
+        json!([first,{"id":2,"language":"Go"},{"id":3,"language":"Rust"}]),
+        false,
+    );
+    let (status, stderr, stdout) = invoke(
+        "gh.repo.list",
+        json!({"owner":"o","language":"Rust","_cliLimit":1,"_cliOutput":"name"}),
+        vec![page],
+    )
+    .await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (
+            0,
+            "public repositories only\nshowing the first 1; there are more. -L goes to 100\n"
+        )
+    );
+    assert_eq!(stdout, b"[{\"name\":\"r\"}]\n");
+}

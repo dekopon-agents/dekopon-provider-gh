@@ -284,6 +284,7 @@ pub(crate) fn run(
         base,
         &path,
         crate::Listing {
+            eligible: |_: &Value| true,
             limit: input.limit.unwrap_or(30),
             max_pages: if single_page {
                 1
@@ -399,7 +400,7 @@ fn text_matches(value: &Value) -> Value {
     Value::Array(fragments)
 }
 
-fn project(id: &str, fields: &str, item: Value) -> Result<Option<Value>, ProviderError> {
+fn project(id: &str, fields: &str, item: Value) -> Result<Value, ProviderError> {
     let mut row = serde_json::Map::new();
     for field in fields.split(',') {
         if field == "textMatches" {
@@ -470,7 +471,7 @@ fn project(id: &str, fields: &str, item: Value) -> Result<Option<Value>, Provide
             },
         );
     }
-    Ok(Some(Value::Object(row)))
+    Ok(Value::Object(row))
 }
 
 fn result_key(id: &str, item: &Value) -> Option<String> {

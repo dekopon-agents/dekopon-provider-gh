@@ -330,19 +330,35 @@ pub(crate) fn pages(
     bound: usize,
     limit: usize,
 ) -> Result<(Vec<Value>, Coverage), ProviderError> {
-    pages_with(reads, path, field, bound, limit, None, |value| {
-        Ok(Some(value.clone()))
-    })
+    pages_with(
+        reads,
+        path,
+        field,
+        bound,
+        Collection::Complete(limit),
+        |_, _| Ok(true),
+        |value| Ok(value.clone()),
+    )
 }
+
+pub(crate) enum Collection {
+    Complete(usize),
+    List(usize, crate::Projection),
+}
+
 pub(crate) fn pages_with(
     reads: &mut Reads<'_>,
     path: &str,
     field: &str,
     bound: usize,
-    limit: usize,
-    listing: Option<crate::Projection>,
-    mut project: impl FnMut(&Value) -> Result<Option<Value>, ProviderError>,
+    collection: Collection,
+    mut eligible: impl FnMut(&Value, bool) -> Result<bool, ProviderError>,
+    mut project: impl FnMut(&Value) -> Result<Value, ProviderError>,
 ) -> Result<(Vec<Value>, Coverage), ProviderError> {
+    let (limit, listing) = match collection {
+        Collection::Complete(limit) => (limit, None),
+        Collection::List(limit, projection) => (limit, Some(projection)),
+    };
     let mut result = Vec::new();
     let mut coverage = Coverage::default();
     let mut seen = HashSet::new();
@@ -379,8 +395,9 @@ pub(crate) fn pages_with(
                 coverage.mark("duplicate-id");
                 continue;
             }
-            if let Some(row) = project(item)? {
-                if result.len() < limit {
+            let row = (result.len() < limit).then(|| project(item)).transpose()?;
+            if eligible(item, row.is_some())? {
+                if let Some(row) = row {
                     result.push(row);
                 } else {
                     extra = true;
@@ -509,32 +526,36 @@ pub(crate) fn list(
         &path,
         "workflow_runs",
         ListInput::MAX_RUN_PAGES,
-        input.limit,
-        Some(crate::Projection::drops_rows_when(filter)),
+        Collection::List(input.limit, crate::Projection::drops_rows_when(filter)),
+        |run, needed| {
+            if !filter {
+                return Ok(true);
+            }
+            let Some(workflow) = run["workflow_id"].as_u64() else {
+                return Ok(false);
+            };
+            match states.get(&workflow) {
+                Some(&"active") => Ok(true),
+                Some(state) => {
+                    if state.starts_with("disabled_") {
+                        disabled.insert(workflow);
+                    }
+                    Ok(false)
+                }
+                None => {
+                    if needed {
+                        coverage_reasons.push("workflow-unresolved");
+                    }
+                    Ok(false)
+                }
+            }
+        },
         |run| {
             let mut row = run_row(run, None, None)?;
             selected_fields(&mut row, run, input.output.as_deref())?;
-            let workflow = positive(run, "workflow_id")?;
-            let eligible = if !filter {
-                true
-            } else {
-                match states.get(&workflow) {
-                    Some(state) => {
-                        if state.starts_with("disabled_") {
-                            disabled.insert(workflow);
-                        }
-                        *state == "active"
-                    }
-                    None => {
-                        coverage_reasons.push("workflow-unresolved");
-                        false
-                    }
-                }
-            };
-            Ok(eligible.then_some(row))
+            Ok(row)
         },
     )?;
-    coverage.returned = output.len();
     for reason in coverage_reasons {
         coverage.mark(reason);
     }
