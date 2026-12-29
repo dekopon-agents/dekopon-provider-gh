@@ -255,6 +255,7 @@ fn refused(
     {
         CommandRunOutcome::Failed { error } => {
             assert_eq!(error.code, "usage", "{argv:?}");
+            assert_eq!(provider::Code::USAGE.status().get(), 2);
             error.message
         }
         other => panic!("{argv:?} must refuse: {other:?}"),
@@ -268,6 +269,10 @@ fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
     let release =
         "gh release: not available here. For versions, read CHANGELOG.md with gh repo read-file.";
     for (command, line) in [
+        (
+            "pr comment 7 -R o/r",
+            "gh pr comment: not available here. Use gh issue comment N; it works on pull requests.",
+        ),
         ("release list", release),
         ("release list -R octo/hello", release),
         ("release ls --json tagName --limit 3", release),
@@ -572,6 +577,27 @@ fn jq_help_covers_every_json_output_command_and_explains_bare_lists() {
 fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
+    for (group, command, limit) in [
+        ("issue", "comment", "4096 bytes"),
+        ("pr", "merge", "4096 bytes"),
+        ("pr", "review", "4096 bytes"),
+        ("repo", "write-file", "4096 bytes"),
+        ("pr", "list", "512 bytes"),
+        ("issue", "list", "512 bytes"),
+        ("search", "prs", "512 bytes"),
+        ("search", "issues", "512 bytes"),
+        ("search", "repos", "512 bytes"),
+        ("search", "commits", "512 bytes"),
+        ("search", "code", "512 bytes"),
+    ] {
+        let help = page(&runtime, &registry, &[group, command, "--help"]);
+        assert!(help.contains(limit), "{help}");
+    }
+    let create = page(&runtime, &registry, &["pr", "create", "--help"]);
+    assert!(
+        create.contains("16 KiB") && !create.contains("Body text, up to 4096"),
+        "{create}"
+    );
     for (argv, phrases) in [
         (
             &["api", "--help"][..],

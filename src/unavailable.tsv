@@ -153,7 +153,7 @@ absent	issue transfer	-
 absent	issue unlock	-
 absent	issue unpin	-
 absent	pr close	-
-absent	pr comment	-
+absent	pr comment	R2
 absent	pr lock	-
 absent	pr ready	-
 absent	pr reopen	-

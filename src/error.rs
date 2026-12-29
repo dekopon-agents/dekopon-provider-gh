@@ -188,17 +188,17 @@ impl Failure for ProviderError {
             "expired-logs"
             | "permission-denied"
             | "not-found-or-not-visible"
-            | "download-authorization-failure"
-            | "download-expiry"
             | "incomplete-read"
-            | "source-changed"
             | "redirect-refused"
             | "storage-error" => Code::new(code).exiting(3),
             "run-failed" => Code::new("run-failed").exiting(1),
             "not-found-or-not-accessible" => Code::new("not-found-or-not-accessible").exiting(3),
             "checks-failed" => Code::new("checks-failed").exiting(1),
             "checks-empty" => Code::new("checks-empty").exiting(1),
-            "rate-limited" => Code::new(code).exiting(75),
+            "rate-limited"
+            | "source-changed"
+            | "download-authorization-failure"
+            | "download-expiry" => Code::new(code).exiting(75),
             "unauthorized" | "forbidden" | "not-found" | "unprocessable" | "unexpected-status"
             | "invalid-response" | "http-failed" | "invalid-request" | "request-ceiling"
             | "incomplete-results" | "index-ceiling" | "graphql-error" | "diff-too-large" => {
