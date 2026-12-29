@@ -46,15 +46,26 @@ must allow `/repos/OWNER/REPO/branches` as well as the paths below it, or the li
 
 Supported `gh pr list/view`, `gh issue list/view`, `gh repo view/list/read-file/read-dir` commands
 accept closed, comma-separated `--json FIELDS`; bare, unknown and repeated fields refuse as usage.
-Without `--json`, these commands print tab-separated rows (files print decoded content).
+Without `--json`, lists print tab-separated rows and files print their contents.
+`gh pr view` and `gh issue view` print `title:`, `state:`, `author:` and `url:` on separate
+lines, then `--` and the body. An open draft says `DRAFT` and a merged PR says `MERGED`.
+`--comments` adds one bounded page of issue comments. On a PR, stderr points to
+`--json reviews` for reviews. Direct calls carry notices in `note`.
+
 `gh pr list` accepts `--state merged`, filtering closed pulls to merged results, and both
 PR and issue lists accept `--state all`. PR lists accept base/head, label, assignee, draft,
 app-author and scoped search filters. Issue lists accept assignee, label, author, mention,
-milestone, app-author, issue type and scoped search filters. New fields are optional;
-legacy inputs retain their output. Filters collect matching rows within the existing
-ten-request bound. A search-backed PR list uses the search result's issue-shaped projection;
-GitHub does not include head/base refs in that response, so those selected fields are null.
-`pr view --comments` and `issue view --comments` render the existing bounded comments page in text.
+milestone, app-author, issue type and scoped search filters. Filters collect matching
+rows within the ten-request bound.
+
+`gh pr list --search` and `--app` use GitHub's search endpoint. Text shows `-` for the
+branch and explains why on stderr. Selecting `headRefName`, `headRefOid`, `baseRefName`
+or `baseRefOid` exits 2 before HTTP. Use `gh pr view 7 -R o/r --json headRefName` instead.
+`gh pr list -R o/r --search fix --state merged --json state,mergedAt` shows `MERGED`
+and the merge time from the search result. An explicit null stays null. An omitted
+time also prints as null with a notice on stderr. `gh search prs -R o/r --json state` uses
+lowercase `open`, `closed` and `merged`.
+
 `pr diff --patch` selects the patch Accept header; `--name-only` extracts names from the same
 diff GET. They cannot be combined. Repeated/comma-separated `--exclude` globs filter
 file sections, matching a full path or basename. The typed command prints the diff as text, byte for
@@ -124,6 +135,8 @@ the metadata response’s `base.repo.id`. Only the consecutive `page` changes. J
 All 46 fields of upstream gh v2.107.0 are accepted for numbered `pr view --json`.
 Counts, merge state and single pending user or team requests use the pull-detail GET.
 When there are multiple requests, one GraphQL read preserves GitHub’s reviewer order.
+`reviewRequests` reports on stderr how many entries it skipped because they were
+neither users nor visible teams. A null PR author appears as `ghost` with `is_bot: false`.
 Profiles, reviews, comments and other PR-local fields can also require a POST to
 `/graphql` under `gh.pull-request.read`. File entries use gh’s `changeType` spelling.
 The provider retains its documented 3,000-file listing and text byte limits.
@@ -136,13 +149,15 @@ of `gh.pull-request.read` and `gh.pull-request.status`. It needs the GitHub cred
 for the base repo, GET for pull detail and files, and POST for fixed read-only GraphQL
 selections. Scope the credential to the intended repositories. A REST path fence cannot
 inspect GraphQL variables. Project items require project read access for complete results.
-Like gh, a known unsupported Projects field or GitHub project-scope refusal yields an
-empty project-item list. Broker denials and other errors propagate to the caller.
+When the server lacks `projectItems` or GitHub denies project access, the list is
+empty and stderr names the reason. A successful read with no projects returns `[]`
+silently. Broker denials and other errors propagate to the caller.
 
 When GitHub links to another page of commit files, `gh api repos/OWNER/REPO/commits/REF`
 keeps the raw reply and reports the file count shown on stderr. `gh repo read-file` keeps up
 to 192 KiB of text on a UTF-8 boundary. If cut, stderr gives the byte counts and points to
-`git clone`. Both plain text and JSON content contain only file data.
+`git clone`. Files that aren't valid UTF-8 print as base64 with a notice on stderr.
+Both plain text and JSON content contain only file data.
 Other text fields cut at their byte bound end, in JSON and text alike, with the line
 `[dekopon: truncated to N bytes of M]`.
 A command GitHub's gh has and this provider doesn't answers before HTTP with one line and no usage
@@ -272,6 +287,7 @@ credential must be able to read all three endpoints; a refusal is an error, not 
 The read grant needs up to ten GET requests for bounded pagination. Text checks exit 8 while
 pending, 1 for failed or empty checks, 75 for a rate limit or server retry delay, and 3 for
 other upstream, broker HTTP or ceiling failures. Successful reads with `--json` checks exit 0 and expose the verdict in `bucket`.
+A cancelled check prints `cancelled` in text, keeps the JSON bucket `cancel` and by itself exits 0.
 
 Scoped search requires exactly one `--owner OWNER` or `-R OWNER/REPO` (`search repos` requires `--owner`). `--owner` matches personal and organization owners. A cut search shows the returned count and GitHub's total on stderr. A completed empty search says
 `no results among repositories this login can see`. If GitHub stops early or sends fewer hits

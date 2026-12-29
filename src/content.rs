@@ -395,6 +395,9 @@ fn project_file(
         "content": text,
         "contentTruncated": truncated,
     }));
+    if encoding == "base64" {
+        report.add("this file is binary; printed as base64");
+    }
     if truncated {
         report.add(&format!(
             "showing {kept} of {} bytes; a git clone has the whole file",
@@ -579,6 +582,13 @@ mod tests {
         let typed = read(&big, false).expect("direct typed envelope keeps truncation metadata");
         assert_eq!(typed["contentTruncated"], true);
         assert_eq!(typed["encoding"], "base64");
+        assert_eq!(
+            typed["note"],
+            format!(
+                "this file is binary; printed as base64\nshowing {bound} of {} bytes; a git clone has the whole file",
+                big.len()
+            )
+        );
         let decoded = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             typed["content"].as_str().expect("base64 string"),

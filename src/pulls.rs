@@ -129,7 +129,7 @@ pub(crate) fn read(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     read_view(input, base, send, false)
 }
 
@@ -137,7 +137,7 @@ pub(crate) fn read_linked(
     input: Value,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     read_view(input, base, send, true)
 }
 
@@ -146,7 +146,7 @@ fn read_view(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     linked: bool,
-) -> Result<Value, ProviderError> {
+) -> Result<crate::Report, ProviderError> {
     let mut input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
     if input.comments && input.cli.is_none() {
         input.cli = Some(String::new());
@@ -160,7 +160,7 @@ fn read_view(
     let (pull, raw, classic) =
         fetch_pull_with_raw(send, base, &input.owner, &input.repo, input.number)?;
     if let Some(fields) = input.cli.as_deref() {
-        let mut projected = cli_pull(&pull, &raw, "")?;
+        let mut report = crate::Report::from(cli_pull(&pull, &raw, "")?);
         let path = format!(
             "/repos/{}/{}/",
             percent_encode(&input.owner),
@@ -177,7 +177,7 @@ fn read_view(
                     )
                 })
                 .transpose()?;
-            projected["files"] = json!(file_items(
+            report.value["files"] = json!(file_items(
                 send,
                 base,
                 &format!("{path}pulls/{}/files?per_page=100", input.number),
@@ -186,7 +186,7 @@ fn read_view(
         }
         if !fields.is_empty() {
             crate::pr_view::expand(
-                &mut projected,
+                &mut report,
                 fields,
                 &raw,
                 crate::pr_view::Target {
@@ -200,10 +200,11 @@ fn read_view(
             )?;
         }
         if input.comments && fields.is_empty() {
-            projected["comments"] = json!(crate::view_items(send, base, &format!("{path}issues/{}/comments?per_page=100", input.number), &["created_at"])?
+            report.add("reviews are not shown; use --json reviews");
+            report.value["comments"] = json!(crate::view_items(send, base, &format!("{path}issues/{}/comments?per_page=100", input.number), &["created_at"])?
                 .into_iter().map(|comment| json!({"author": comment["user"]["login"].as_str().map(|login| json!({"login": login})), "body": comment["body"], "createdAt": comment["created_at"]})).collect::<Vec<_>>());
         }
-        return Ok(projected);
+        return Ok(report);
     }
 
     let (title, _) = truncate_text(&pull.title, MAX_TITLE_OUT_BYTES);
@@ -227,7 +228,8 @@ fn read_view(
         "mergeableState": pull.mergeable_state,
         "createdAt": timestamp(&pull.created_at)?,
         "updatedAt": timestamp(&pull.updated_at)?,
-    }))
+    })
+    .into())
 }
 
 fn file_items(

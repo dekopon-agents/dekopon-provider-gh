@@ -334,9 +334,12 @@ A byte or request refusal fails the whole read without partial output.
 
 ## Batch 1 grant choices
 
-Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two GETs, so text
-`pr view --comments` can fetch its single comments page; the agent's normal metadata selection
-still makes one request. Diff name-only, patch and exclusions
+Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two requests.
+Text `pr view` shows the title, state, author and URL before the body in one GET.
+`pr view --comments` uses the second GET for one page of issue comments. Its stderr
+points to `--json reviews`, which uses a GraphQL POST after the metadata GET.
+Only one page of reviews fits this grant.
+Diff name-only, patch and exclusions
 share the diff's grant of three requests: the diff, the base commit and one POST that looks up the guides.
 The COMMENT grant still allows one pre-read and one POST, with a 16384-byte request ceiling.
 Optional line-comment arrays fit that grant and require a positive line and validated content path;
