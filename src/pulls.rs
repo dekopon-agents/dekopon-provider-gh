@@ -141,6 +141,16 @@ pub(crate) fn read_linked(
     read_view(input, base, send, true)
 }
 
+pub(crate) fn validate_comments(fields: &str) -> Result<(), ProviderError> {
+    if !fields.is_empty() && !fields.split(',').any(|field| field == "comments") {
+        return Err(ProviderError::new(
+            "usage",
+            "with --json, ask for comments as a field: --json comments",
+        ));
+    }
+    Ok(())
+}
+
 fn read_view(
     input: Value,
     base: &Base,
@@ -149,6 +159,9 @@ fn read_view(
 ) -> Result<crate::Report, ProviderError> {
     let input = serde_json::from_value::<ReadInput>(input).map_err(|_| invalid_input())?;
     let fields = input.cli.as_deref().unwrap_or("");
+    if input.comments {
+        validate_comments(fields)?;
+    }
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     validate_number(input.number)?;

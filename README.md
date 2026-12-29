@@ -33,9 +33,12 @@ Every supported operation maps to exactly one `gh.*` capability. The rewrite is 
 `gh.pull-request.read --number 7` takes. Naming a capability the caller was not granted produces a
 denial, not an escalation.
 
-Only the authorized invocation reads piped input. The 4 KiB limit for `--body-file -` and
-`gh workflow run --json` has two [proposal](#proposing-changes-by-pull-request) exceptions.
-`gh pr create` fits the entire JSON request in 16 KiB and `gh repo commit` reads a file batch.
+Only the authorized invocation reads piped input. Comments, reviews, merge bodies and
+`repo write-file` content each take up to 4096 UTF-8 bytes. A longer body reports its byte count
+and the limit. With `--body-file -` the reader stops at 4097 bytes and reports
+`body is at least 4097 bytes; the limit is 4096`. The limit for `gh workflow run --json` is 4 KiB.
+For [proposals](#proposing-changes-by-pull-request), `gh pr create` fits the entire JSON request
+in 16 KiB and `gh repo commit` reads a file batch.
 Nothing piped is a usage error rather than an empty comment. The REST form of `gh api` accepts five named GET routes (`user`, `users/LOGIN`, `repos/OWNER/REPO/branches`,
 `repos/OWNER/REPO/branches/BRANCH`, `repos/OWNER/REPO/commits/REF`). Any other route is refused by a message that names these. `gh api user` requires the separate `gh.user-self.read` grant;
 `gh api users/LOGIN` requires `gh.user.read`. REST paths and flags are constrained by the selected route.
@@ -54,8 +57,10 @@ milestone, app-author, issue type and scoped search filters. New fields are opti
 legacy inputs retain their output. Filters collect matching rows within the existing
 ten-request bound. A search-backed PR list uses the search result's issue-shaped projection;
 GitHub does not include head/base refs in that response, so those selected fields are null.
-`pr view --comments` and `issue view --comments` read up to 100 comments in two GETs.
-A next link adds a notice on stderr. Issue detail and CLI issue and PR lists show up to
+In text mode, `pr view --comments` and `issue view --comments` read up to 100 comments in two GETs.
+A next link adds a notice on stderr.
+With `pr view --comments --json`, include `comments` in the field list or the command exits 2.
+Issue detail and CLI issue and PR lists show up to
 20 labels and 50 assignees when requested. A cut field reports the counts on stderr.
 Direct reads carry these notices in `note`. Direct PR reads with comments and
 PR lists filtered on the pulls endpoint keep all returned labels and assignees.
@@ -157,6 +162,8 @@ A command GitHub's gh has and this provider doesn't answers before HTTP with one
 page: `gh release: not available here.`, plus where to look instead when there is somewhere. It
 names the family when the whole family is missing and the command when its group works
 (`gh pr close: not available here.`), whatever flags come with it, `--help` and `gh help` included.
+For a pull request conversation the refusal says
+`gh pr comment: not available here. Use gh issue comment N; it works on pull requests.`
 Commands and flags classified as Backburner or Excluded refuse with
 `gh <cmd> [flag or scope]: not available in this environment (<reason>)`. The registry in
 [`src/unavailable.tsv`](src/unavailable.tsv) supplies both refusals and help. `gh --help` and each
@@ -297,10 +304,14 @@ Search qualifier flags are closed typed fields: logins, SHAs, dates/ISO times, c
 enums and quoted free text. Counts and dates support `>`, `>=`, `<`, `<=`, closed `N..M`
 and open `N..*`/`*..N` ranges. A free-text value becomes one quoted term, so a label such as
 `area:db` or `x repo:elsewhere/repo` cannot change scope. Quotes, backslashes and controls in
-these values refuse before HTTP. Raw list `--search` text retains the shipped scope-word rule;
-its text plus supplied typed terms on new search paths must fit 512 bytes, excluding
-provider-appended scope/kind terms. Existing queries without new query terms retain their
-legacy author/state accounting. REST-only filters do not acquire a search-query length limit.
+these values refuse before HTTP. In search words and list `--search` text, the provider refuses
+`repo:`, `org:`, `user:`, `owner:` and the word `or`, which can widen a search. Move the scope
+to a supported flag, for example `gh search prs fix -R o/r`. For `or`, search each side
+separately. This plugin limits the query with its flags to 512 bytes, excluding provider-appended
+scope and kind terms. Existing queries without new query terms retain their legacy author/state
+accounting. REST-only filters do not acquire a search-query length limit.
+`search prs --locked=false` exits 2. A search with `--order` alone returns its results and
+prints `--order was ignored: it needs --sort` on stderr.
 Issue semantic/hybrid searches use the fixed `search_type` REST parameter and return at most one
 page, up to 100 results. They exclude `--include-prs`, explicit `--sort` and explicit `--order`.
 An app filter and author filter are mutually exclusive on issue/PR lists and searches.
@@ -687,11 +698,17 @@ Complete reads and reads with only earlier bytes missing exit 0. Jobs left unrea
 by the request budget or incomplete metadata give exit 3. If a download fails,
 the command still prints the windows it already read. Finished jobs are read and printed
 before a job that still runs is reported, wherever it stands in the run. If those reads
-succeed, a running job exits 8 with `job still running; logs not final.` API 410/403/404 become `expired-logs`,
-`permission-denied`, `not-found-or-not-visible`. GitHub API failures use the same
-status and reason as other reads. Rate limits exit 75.
-Storage 403/410 mean download authorization failure/expiry. Incomplete reads, changed
-sources, refused redirects and storage errors exit 3 with safe labels.
+succeed, a running job exits 8 with `job still running; logs not final.` Rate limits exit 75.
+Download failures below name the job, or the run (for example `run 7:`) when no single job is
+known. Storage and redirect failures include the HTTP status when available.
+
+| What happened | Exit | Stderr |
+|---|---:|---|
+| API 410 | 3 | `job 13: GitHub has deleted this log` |
+| The source changed | 75 | `job 13: the log changed while it was being read. Read it again from the start, without --log-cursor` |
+| Storage 403 or 410 | 75 | `job 13: the download link stopped working before the log was read; run it again` |
+| Storage error or refused redirect | 3 | `job 13: GitHub's log storage did not give the file (HTTP 500)` |
+| Incomplete read | 3 | `job 13: the log ended before all of it was read; what was printed is not the whole log` |
 
 Signed storage is covered by scripted signed-download component tests and has no cassette.
 

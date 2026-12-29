@@ -4,7 +4,7 @@ use crate::{
     decode, encode_path,
     error::{ProviderError, WriteOutcome},
     github_json_request, invalid_input, invalid_response, is_sha, repo_schema,
-    required_sha_property, send_get, status_error, url, validate_body, validate_login,
+    required_sha_property, send_get, status_error, url, validate_login, validate_message,
     validate_repo,
 };
 use dekopon_provider_sdk::provider;
@@ -319,7 +319,7 @@ pub(crate) fn commit(
     let input: Commit = serde_json::from_value(input).map_err(|_| invalid_input())?;
     let repo = repository(&input.owner, &input.repo)?;
     branch_name(&input.branch)?;
-    validate_body(&input.message).map_err(|_| {
+    validate_message(&input.message).map_err(|_| {
         ProviderError::new(
             "invalid-input",
             "supply a commit message of 1–4096 UTF-8 bytes",
@@ -399,7 +399,7 @@ pub(crate) fn pull(input: Value, base: &Base, send: &mut Send<'_>) -> Result<Val
     let repo = repository(&input.owner, &input.repo)?;
     branch_name(&input.head)?;
     branch_name(&input.base)?;
-    validate_body(&input.title).map_err(|_| {
+    validate_message(&input.title).map_err(|_| {
         ProviderError::new(
             "invalid-input",
             "supply a pull request title of 1–4096 UTF-8 bytes",

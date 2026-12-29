@@ -1728,6 +1728,28 @@ async fn log_inputs_and_conflicting_flags_refuse_without_any_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn refused_log_metadata_requests_keep_the_api_reason_before_any_download() {
+    for (status, expected) in [
+        (301, "HTTP 301: GitHub redirected this request\n"),
+        (
+            410,
+            "HTTP 410: GitHub refused this call. GitHub says: Gone\n",
+        ),
+    ] {
+        let mut step = get(ROOT, json!({"message":"Gone"}));
+        step["response"]["status"] = json!(status);
+        let (exit, stderr, output) = invoke(
+            "gh.actions.logs.read",
+            json!({"owner":"octo","repo":"hello","runId":7,"mode":"all"}),
+            vec![step],
+        )
+        .await;
+        assert_eq!((exit, stderr.as_str()), (3, expected));
+        assert!(output.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn log_host_denial_prints_no_log_lines() {
     for mode in ["all", "failed"] {
         let mut steps = start();
@@ -1764,13 +1786,17 @@ async fn failed_log_collection_stops_metadata_at_ten_job_pages_without_annotatio
         ));
         steps.push(step);
     }
-    let (status, _, out) = invoke(
+    let (status, stderr, out) = invoke(
         "gh.actions.logs.read",
         json!({"owner":"octo","repo":"hello","runId":7,"attempt":1,"mode":"failed"}),
         steps,
     )
     .await;
     assert_eq!(status, 3);
+    assert_eq!(
+        stderr,
+        "run 7: the log ended before all of it was read; what was printed is not the whole log\n"
+    );
     assert!(out.is_empty());
 }
 
@@ -2194,7 +2220,7 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
             api_then(api(410, &[], vec![])),
             any(),
             "expired-logs",
-            "HTTP 410: the job logs have expired; GitHub gave no reason.\n",
+            "job 11: GitHub has deleted this log\n",
             0,
         ),
         (
@@ -2254,77 +2280,77 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
             api_then(api(301, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "HTTP 301: GitHub redirected this request\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 301)\n",
             0,
         ),
         (
             api_then(api(303, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "HTTP 303: GitHub redirected this request\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 303)\n",
             0,
         ),
         (
             api_then(api(307, &[("location", SIGNED)], vec![])),
             any(),
             "redirect-refused",
-            "HTTP 307: GitHub redirected this request\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 307)\n",
             0,
         ),
         (
             signed(),
             storage(403, &[], b""),
             "download-authorization-failure",
-            "download authorization failure\n",
+            "job 11: the download link stopped working before the log was read; run it again\n",
             1,
         ),
         (
             signed(),
             storage(410, &[], b""),
             "download-expiry",
-            "download expiry\n",
+            "job 11: the download link stopped working before the log was read; run it again\n",
             1,
         ),
         (
             signed(),
             storage(500, &[], b""),
             "storage-error",
-            "storage-error\n",
+            "job 11: GitHub's log storage did not give the file (HTTP 500)\n",
             1,
         ),
         (
             signed(),
             storage(416, &[], b""),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-0/abc")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-0/0")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes */10")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
         (
             signed(),
             storage(206, &[("content-range", "bytes 0-1/10")], b"x"),
             "incomplete-read",
-            "incomplete-read\n",
+            "job 11: the log ended before all of it was read; what was printed is not the whole log\n",
             1,
         ),
     ] {
@@ -2337,7 +2363,17 @@ async fn api_storage_and_redirect_failures_keep_distinct_typed_outcomes_without_
         assert_eq!(call.rejection, None, "{outcome}");
         assert_eq!(
             (call.status, call.stderr.as_str()),
-            (if outcome == "rate-limited" { 75 } else { 3 }, stderr),
+            (
+                if matches!(
+                    outcome,
+                    "rate-limited" | "download-expiry" | "download-authorization-failure"
+                ) {
+                    75
+                } else {
+                    3
+                },
+                stderr
+            ),
             "{outcome}"
         );
         assert!(call.output.is_empty());
@@ -2658,7 +2694,7 @@ async fn a_later_log_error_preserves_the_tail_and_its_retry_command() {
     assert_eq!(call.output, labelled("build", &log[34_500..]));
     let command = call
         .stderr
-        .strip_suffix("\nHTTP 410: the job logs have expired; GitHub gave no reason.\n")
+        .strip_suffix("\njob 11: GitHub has deleted this log\n")
         .unwrap()
         .strip_prefix("build: 34500 bytes missing. ")
         .unwrap();
@@ -2808,7 +2844,7 @@ async fn a_failed_download_keeps_its_own_error_and_still_names_the_running_job()
         call.stderr,
         unread("--log-failed", 1)
             + &unread("--log-failed", 0)
-            + "HTTP 410: the job logs have expired; GitHub gave no reason.\n"
+            + "job 12: GitHub has deleted this log\n"
     );
 }
 
@@ -2868,9 +2904,10 @@ async fn tampered_cursors_send_nothing_and_changed_size_commit_or_attempt_stops_
         assert!(out.is_empty());
     }
     let input = json!({"owner":"octo","repo":"hello","runId":7,"mode":"all","cursor":cursor});
+    let changed_log = "job 11: the log changed while it was being read. Read it again from the start, without --log-cursor\n";
     log.push(b'!');
     let call = windows(input.clone(), &log, None, &[11]).await;
-    assert_eq!((call.status, call.stderr.as_str()), (3, "source-changed\n"));
+    assert_eq!((call.status, call.stderr.as_str()), (75, changed_log));
     assert!(call.output.is_empty());
     for (key, changed) in [
         ("head_sha", json!("b".repeat(40))),
@@ -2885,7 +2922,7 @@ async fn tampered_cursors_send_nothing_and_changed_size_commit_or_attempt_stops_
         job[key] = changed;
         steps.push(get(&format!("{ROOT}/actions/jobs/11"), job));
         let (status, error, out) = invoke("gh.actions.logs.read", input.clone(), steps).await;
-        assert_eq!((status, error.as_str()), (3, "source-changed\n"));
+        assert_eq!((status, error.as_str()), (75, changed_log));
         assert!(out.is_empty());
     }
 }

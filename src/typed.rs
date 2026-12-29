@@ -229,7 +229,13 @@ fn read_piped_body(id: &str, input: &mut Value) -> Result<(), ProviderError> {
         return Err(if id == crate::ids::PR_CREATE {
             crate::proposals::pull_too_large()
         } else {
-            crate::invalid_input()
+            ProviderError::new(
+                "invalid-input",
+                format!(
+                    "body is at least {} bytes; the limit is {limit}",
+                    body.len()
+                ),
+            )
         });
     }
     input["body"] = Value::String(String::from_utf8(body).map_err(|_| crate::invalid_input())?);

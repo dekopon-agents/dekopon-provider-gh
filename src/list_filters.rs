@@ -37,7 +37,7 @@ pub(crate) fn run(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<crate::Report, ProviderError> {
-    crate::qualifiers::validate(command, &value).map_err(|_| invalid_input())?;
+    crate::qualifiers::validate_input(command, &value)?;
     let input: Input = serde_json::from_value(value.clone()).map_err(|_| invalid_input())?;
     crate::validate_login(&input.owner)?;
     crate::validate_repo(&input.repo)?;

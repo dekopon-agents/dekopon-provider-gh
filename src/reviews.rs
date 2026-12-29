@@ -421,7 +421,7 @@ pub(crate) fn merge(
         validate_body(body)?;
     }
     if let Some(subject) = &input.subject {
-        validate_body(subject)?;
+        crate::validate_message(subject)?;
     }
     let pull = pinned_pull(
         send,
