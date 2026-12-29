@@ -290,7 +290,8 @@ enums and quoted free text. Counts and dates support `>`, `>=`, `<`, `<=`, close
 and open `N..*`/`*..N` ranges. A free-text value becomes one quoted term, so a label such as
 `area:db` or `x repo:elsewhere/repo` cannot change scope. Quotes, backslashes and controls in
 these values refuse before HTTP. In search words and list `--search` text, the provider refuses
-`repo:`, `org:`, `user:`, `owner:` and the word `or`, which can widen a search. Search each side
+`repo:`, `org:`, `user:`, `owner:` and the word `or`, which can widen a search. Move the scope
+to a supported flag, for example `gh search prs fix -R o/r`. For `or`, search each side
 separately. This plugin limits the query with its flags to 512 bytes, excluding provider-appended
 scope and kind terms. Existing queries without new query terms retain their legacy author/state
 accounting. REST-only filters do not acquire a search-query length limit.

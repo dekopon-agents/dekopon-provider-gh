@@ -1728,6 +1728,28 @@ async fn log_inputs_and_conflicting_flags_refuse_without_any_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn refused_log_metadata_requests_keep_the_api_reason_before_any_download() {
+    for (status, expected) in [
+        (301, "HTTP 301: GitHub redirected this request\n"),
+        (
+            410,
+            "HTTP 410: GitHub refused this call. GitHub says: Gone\n",
+        ),
+    ] {
+        let mut step = get(ROOT, json!({"message":"Gone"}));
+        step["response"]["status"] = json!(status);
+        let (exit, stderr, output) = invoke(
+            "gh.actions.logs.read",
+            json!({"owner":"octo","repo":"hello","runId":7,"mode":"all"}),
+            vec![step],
+        )
+        .await;
+        assert_eq!((exit, stderr.as_str()), (3, expected));
+        assert!(output.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn log_host_denial_prints_no_log_lines() {
     for mode in ["all", "failed"] {
         let mut steps = start();

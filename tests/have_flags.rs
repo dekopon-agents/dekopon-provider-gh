@@ -1142,6 +1142,34 @@ async fn searches_missing_a_scope_words_or_a_single_owner_name_what_to_add() {
     let code = "gh search code: add words to find; GitHub refuses a code search with only an owner or repository";
     let commits = "gh search commits: add words to find, or --author LOGIN; GitHub refuses a commit search with only an owner or repository";
     for (argv, expected) in [
+        (
+            "search prs fix repo:o/r",
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search issues fix org:o",
+            "org: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search repos fix user:o",
+            "user: isn't allowed in the query; use --owner",
+        ),
+        (
+            "search commits fix owner:o",
+            "owner: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        (
+            "search code fix REPO:o/r",
+            "repo: isn't allowed in the query; use -R OWNER/REPO or --owner",
+        ),
+        ("search prs fix", scope),
+        ("search issues fix", scope),
+        ("search commits fix", scope),
+        ("search code fix", scope),
+        (
+            "search repos fix",
+            "gh search: name --owner; there is no global search here",
+        ),
         ("search prs --json number", scope),
         ("search issues --state open", scope),
         ("search commits --author hubot", scope),

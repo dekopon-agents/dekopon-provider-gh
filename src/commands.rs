@@ -1479,6 +1479,13 @@ fn dispatch(
             } else {
                 matches.get_one::<String>("repo")
             };
+            let keywords = matches.get_many::<String>("query").unwrap_or_default();
+            for keyword in keywords.clone() {
+                if keyword.chars().any(char::is_control) {
+                    return Err(usage("gh search: query cannot contain control characters"));
+                }
+                crate::qualifiers::check_keywords(&command, keyword)?;
+            }
             if owner.is_some() == repo.is_some() {
                 let scope = if verb == "repos" {
                     "--owner"
@@ -1497,25 +1504,12 @@ fn dispatch(
                 crate::validate_login(owner).map_err(|_| usage("gh search: invalid owner"))?;
                 input.insert("owner".into(), Value::String(owner.clone()));
             }
-            let keywords = matches
-                .get_many::<String>("query")
-                .into_iter()
-                .flatten()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            for keyword in &keywords {
-                if keyword.chars().any(char::is_control) {
-                    return Err(usage("gh search: query cannot contain control characters"));
-                }
-                crate::qualifiers::check_keywords(&command, keyword)?;
-            }
             let query = keywords
-                .iter()
                 .map(|keyword| {
                     if keyword.contains(char::is_whitespace) && !keyword.contains('"') {
                         format!("\"{keyword}\"")
                     } else {
-                        (*keyword).to_owned()
+                        keyword.to_owned()
                     }
                 })
                 .collect::<Vec<_>>()

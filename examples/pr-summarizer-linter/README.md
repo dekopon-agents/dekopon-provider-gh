@@ -335,7 +335,8 @@ A byte or request refusal fails the whole read without partial output.
 ## Batch 1 grant choices
 
 Four of the five pre-Actions capability ids retain their grants; `gh.pull-request.diff` has a wider one. The PR read grant allows two GETs, so text
-`pr view --comments` can fetch its single comments page; the agent's normal metadata selection
+`pr view --comments` can fetch its single comments page. With `--json`, include `comments`
+in the field list or the command exits 2 before HTTP. The agent's normal metadata selection
 still makes one request. Diff name-only, patch and exclusions
 share the diff's grant of three requests: the diff, the base commit and one POST that looks up the guides.
 The COMMENT grant still allows one pre-read and one POST, with a 16384-byte request ceiling.
@@ -376,7 +377,10 @@ Each plain log line starts with the job name and a tab. The command reads backwa
 64 KiB windows and prints each job in file order. Check stderr for `--job` commands for
 unread jobs (exit 3) and `--log-cursor` commands for earlier lines (exit 0 if otherwise
 successful). While other jobs still run, finished jobs are printed first, then stderr names
-the running ones (exit 8). Retry by job ID if hints were omitted. Signed storage is covered by scripted signed-download component tests and has no cassette.
+the running ones (exit 8). Retry by job ID if hints were omitted.
+If the log changed, start over without `--log-cursor`. If the download link expired or lost
+authorization, repeat the command to get a new link. Both cases exit 75.
+Signed storage is covered by scripted signed-download component tests and has no cassette.
 
 Caller-chosen run-list limits, including the default 20, stop collection once that many
 eligible runs are available. Check stderr for a limit notice and the number of disabled

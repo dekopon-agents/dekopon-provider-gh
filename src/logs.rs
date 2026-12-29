@@ -213,6 +213,12 @@ fn download_error(error: sd::DownloadError) -> Outcome {
     }
 }
 fn api_response(api: sd::ApiResponse, job: JobId) -> ProviderError {
+    let target = Target::Job(job);
+    match api.status {
+        410 => return Outcome::ExpiredLogs.error(target),
+        300..=399 => return Outcome::RedirectRefused(Some(api.status)).error(target),
+        _ => {}
+    }
     refused(
         &Response {
             status: api.status,
@@ -226,19 +232,18 @@ fn api_response(api: sd::ApiResponse, job: JobId) -> ProviderError {
                 .collect(),
             body: api.body,
         },
-        Target::Job(job),
+        target,
     )
 }
 
 fn refused(response: &Response, target: Target) -> ProviderError {
     let specific = match response.status {
-        410 => return Outcome::ExpiredLogs.error(target),
         403 => Some(ProviderError::new(
             "permission-denied",
             crate::forbidden(response),
         )),
         404 => Some(Outcome::NotFoundOrNotVisible.error(target)),
-        300..=399 => return Outcome::RedirectRefused(Some(response.status)).error(target),
+        300..=399 => Some(ProviderError::redirected("redirect-refused")),
         _ => None,
     };
     crate::status_error(response, crate::Access::Read, specific)
@@ -318,13 +323,27 @@ impl Job {
         })
     }
 
+    fn window_end(&mut self, total: u64) -> Result<u64, Outcome> {
+        match self.next {
+            Next::Earlier(prefix) if prefix.total != total => {
+                self.align();
+                self.next = Next::Tail;
+                Err(Outcome::SourceChanged)
+            }
+            Next::Earlier(prefix) => Ok(prefix.before),
+            Next::Tail => Ok(total),
+            Next::Running | Next::Done => Err(Outcome::IncompleteRead),
+        }
+    }
+
     fn fetch(
         &mut self,
         input: &Input,
         base: &Base,
         window: sd::Window,
     ) -> Result<(), ProviderError> {
-        let failure = |outcome: Outcome| outcome.error(Target::Job(self.id));
+        let target = Target::Job(self.id);
+        let failure = |outcome: Outcome| outcome.error(target);
         let api_uri = crate::url(
             base,
             &format!(
@@ -351,16 +370,7 @@ impl Job {
                 )
             }
         };
-        let end = match self.next {
-            Next::Earlier(prefix) => {
-                if prefix.total != coverage.total {
-                    return Err(failure(Outcome::SourceChanged));
-                }
-                prefix.before
-            }
-            Next::Tail => coverage.total,
-            Next::Running | Next::Done => return Err(failure(Outcome::IncompleteRead)),
-        };
+        let end = self.window_end(coverage.total).map_err(failure)?;
         if end == 0
             || coverage.end_exclusive != end
             || coverage.start != end.saturating_sub(u64::from(WINDOW))
@@ -743,6 +753,27 @@ mod tests {
                 outcome.error(input.target()).code()
             );
         }
+    }
+
+    #[test]
+    fn native_log_size_changes_keep_the_tail_without_a_stale_cursor_hint() {
+        let tail = b"part\nready\n";
+        let mut previous = cursor(20);
+        previous.before = previous.total - tail.len() as u64;
+        let mut job = Job::new(
+            &json!({"databaseId":11,"name":"build","status":"completed"}),
+            Some(&previous),
+        )
+        .unwrap();
+        job.bytes = tail.to_vec();
+        assert_eq!(job.window_end(21), Err(Outcome::SourceChanged));
+        job.align();
+        assert_eq!(job.bytes, b"ready\n");
+        let input = validate(input()).unwrap();
+        assert_eq!(
+            hints(&input, 2, &"a".repeat(40), &[job], STDERR_LIMIT).unwrap(),
+            ""
+        );
     }
 
     #[test]
