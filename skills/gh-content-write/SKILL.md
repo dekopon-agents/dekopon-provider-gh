@@ -46,7 +46,7 @@ gh repo write-file PATH -R OWNER/REPO --branch BRANCH --message TEXT --sha BLOB_
 Pipe UTF-8 content (0–4096 bytes); local file loading is unavailable. Message is required and
 at most 4096 UTF-8 bytes. The serialized JSON request must fit 16 KiB, including escaping.
 Exactly one of create and SHA-pinned update is required. Obtain the file blob SHA with the
-separately granted `gh repo read-file PATH -R OWNER/REPO --ref BRANCH`; it is not branch HEAD.
+separately granted `gh repo read-file PATH -R OWNER/REPO --ref BRANCH --json gitSHA -q .gitSHA`; it is not branch HEAD.
 Direct invocation requires owner, repo, path, branch, message, mode and body; update additionally
 requires sha, which create refuses. Unknown fields refuse.
 
@@ -73,7 +73,7 @@ Failures leave stdout empty. Use exit status plus stderr, not a named broker det
 
 A broker-side operation timeout is a broker failure without an exit status and must also be
 treated as unknown. Read state before deciding what to do next; never blindly retry an unknown
-result. See the [outcome and REST documentation](../../README.md#single-file-writes-on-an-explicit-branch).
+result.
 
 A skill grants no authority. The owner must separately grant `gh.content.write`, scoped by
 principal and agent, with Contents: Write and an exact file/branch request fence. Existing

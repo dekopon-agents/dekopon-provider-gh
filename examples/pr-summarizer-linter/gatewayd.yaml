@@ -1,41 +1,26 @@
-# dekopon-gatewayd — the unprivileged half. It hears the question and asks the model; it decides nothing.
-#
-# It holds a Slack app token, a Slack bot token, and a model endpoint. It holds no provider
-# credential, no policy, and no authorization. Every capability call a session makes is submitted
-# to the broker as an on-behalf-of proposal naming the sender's canonical subject, and the broker
-# alone turns that subject into a principal.
-#
-# chmod 0600 gatewayd.yaml. Relative paths resolve against this file's own directory.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 
 catalogPath: dekopon.yaml
 
 broker:
-  # Must be the socketPath from broker.yaml. serverUid is the UID that owns the broker process;
-  # the client verifies it before sending anything.
   socketPath: broker.sock
+  # The user ID the broker runs as.
   serverUid: 501
 
 transports:
   - name: workspace-slack
     kind: slackSocketMode
-    # Environment variable NAMES, never values. Pasting a token here is a startup failure, and a
-    # missing variable is reported by name. See the Slack section of the deployment guide for creating
-    # the app and both tokens.
+    # The names of environment variables, never the tokens themselves.
     appTokenEnv: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
     botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
-    experience: agent
 
 models:
   - name: local-reasoning
     kind: openaiCompatible
-    # Local Ollama. Any OpenAI-compatible chat-completions endpoint works here — llama.cpp, vLLM,
-    # a hosted API with `apiKeyEnv` naming the variable holding its key. The model never sees a
-    # provider credential either way; it only ever writes shell scripts.
     endpoint: http://127.0.0.1:11434/v1
     model: qwen3
     timeoutMs: 120000
-    # Matched against the agent's `modelClass` when a route names no model explicitly.
+    # What the agent's modelClass in dekopon.yaml asks for.
     classes: [reasoning]
 
 routes:
@@ -43,8 +28,6 @@ routes:
     conversation: { kind: [directMessage] }
     agent: pr-summarizer-linter
     limits:
-      # One review is a handful of steps: inspect metadata, files, diff, checks, optional source
-      # context, optionally post one comment and answer. Too little budget cannot finish; too much loops.
       maxSteps: 8
       maxCapabilityCalls: 16
     memory:

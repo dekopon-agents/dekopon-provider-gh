@@ -1,27 +1,5 @@
-//! A "fake `gh`": narrow GitHub operations as separately named Dekopon capabilities.
-//!
-//! The origin is `api.github.com` unless the owner sets `providerSettings.gh.baseUrl`;
-//! no model input names it. There is deliberately no generic
-//! `gh.api.*` passthrough: broker HTTP constraints bind host and method but not
-//! path, so path discipline is exactly what this guest exists to provide. A grant of
-//! `gh.pull-request.read` is authority to read pull requests, not authority over everything the
-//! broker credential can reach.
-//!
-//! Review events are separate capabilities (`gh.pull-request.approve`, `.comment`,
-//! `.request-changes`) rather than one capability with an `event` argument, so policy can grant
-//! approval authority independently of the other two. The review capabilities pre-read their pull
-//! request and pin the observed head SHA into the write, refusing closed, merged, and
-//! (for approval) draft pull requests, and refusing when the caller's `expectedHeadSha` no longer
-//! matches — a retry against the same head converges instead of blessing new commits.
-//!
-//! This guest never sets `authorization`; the host rejects the header from guests by construction,
-//! and broker-owned credential injection is the only path a credential takes — added inside the
-//! native HTTP engine, for destinations inside the binding, where no guest can observe it.
-//! Transport failures are worded from the host's closed error code, never from its message, so host
-//! detail never reaches a model.
-//!
-//! Unlike the workspace crates, this guest cannot `#![forbid(unsafe_code)]`: the generated
-//! component bindings contain `unsafe` by construction. No hand-written code here is unsafe.
+// Keep REST routes fixed per capability because the broker’s HTTP host and method constraints alone
+// cannot restrict which GitHub paths a credential reaches.
 
 use crate::error::ProviderError;
 use crate::report::{More, Pages, Report, RepositoryList, RepositoryOutput};
@@ -68,14 +46,12 @@ mod workflows;
 
 const GITHUB_API: Base = Base::from_static("https://api.github.com");
 
-/// The owner's `providerSettings.gh`: `baseUrl` replaces the GitHub API origin, for GitHub
-/// Enterprise Server or a recording proxy. The broker's grant decides what it may reach.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GhSettings {
     #[serde(default = "default_base")]
     base_url: Base,
-    /// Collected, not denied by serde: the SDK drops serde's error, and with it the key's name.
+    // Collected, not denied by serde: the SDK drops serde's error, and with it the key's name.
     #[serde(flatten)]
     unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -105,11 +81,11 @@ impl GhSettings {
 const ACCEPT_JSON: &str = "application/vnd.github+json";
 const ACCEPT_DIFF: &str = "application/vnd.github.diff";
 const API_VERSION: &str = "2022-11-28";
-/// Constant on purpose: GitHub rejects requests without a `user-agent`, and interpolating anything
-/// input-derived into it would hand a script a header side channel.
+// Constant on purpose: GitHub rejects requests without a `user-agent`, and anything taken from the
+// input would give a script a header to smuggle data in.
 const USER_AGENT: &str = "dekopon-gh-provider/0.1";
 
-// Input bounds, re-validated natively; the JSON Schemas below are model-facing metadata only.
+// Checked again here, because the JSON Schemas below are only shown to the model.
 const MAX_OWNER_BYTES: usize = 39;
 const MAX_REPO_BYTES: usize = 100;
 const MAX_NUMBER: u32 = 1_000_000;
@@ -119,8 +95,8 @@ const MAX_BODY_IN_BYTES: usize = 4 * 1024;
 const MAX_PAGE: u32 = 50;
 const MAX_PER_PAGE: u32 = 50;
 
-// Output projection bounds. The broker host already ceilings total serialized output; these keep
-// each field useful instead of failing the whole invocation on one large response.
+// The broker host limits the total. These keep each field useful, so one large response doesn't
+// fail the whole call.
 const MAX_TITLE_OUT_BYTES: usize = 256;
 const MAX_PR_BODY_OUT_BYTES: usize = 16 * 1024;
 const MAX_CONTENT_OUT_BYTES: usize = 192 * 1024;
@@ -136,11 +112,6 @@ const MAX_LIST_REQUESTS: usize = 10;
 const MAX_REST_PAGE: usize = 100;
 const MAX_LABELS: usize = 20;
 
-/// Every capability identifier this component exports, named once.
-///
-/// `capabilities()`, `invoke_with`, and the `gh` command tree in [`commands`] all read these, so
-/// renaming a capability is a compile error rather than an exit code a model discovers
-/// mid-session.
 pub(crate) mod ids {
     pub(crate) const CACHE_DELETE: &str = "gh.cache.delete";
     pub(crate) const CACHE_LIST: &str = "gh.cache.list";
@@ -265,12 +236,6 @@ mod export {
     dekopon_provider_sdk::export!(super::Gh);
 }
 
-/// Routes one invocation to its capability implementation.
-///
-/// The send function is injected so native tests script exact request/response exchanges without
-/// any network. It is `FnMut` rather than `FnOnce` because the write capabilities perform a
-/// pre-read before their write, and `gh.pull-request.status` reads the pull, real check runs,
-/// commit statuses, and Actions workflow names.
 #[cfg(test)]
 fn invoke_with<F>(
     capability: &CapabilityId,
@@ -338,10 +303,6 @@ where
         )),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Manifest
-// ---------------------------------------------------------------------------
 
 type CapabilityIdError = <CapabilityId as std::str::FromStr>::Err;
 
@@ -469,7 +430,6 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
             RiskLevel::High,
             proposals::pull_schema(),
         ),
-        // Tier 1 — the review workflow slice.
         read(
             ids::CONTENT_READ,
             <typed::ContentRead as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
@@ -529,7 +489,6 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
                 &["number"],
             ),
         ),
-        // Tier 2 — review completeness.
         write(
             ids::PR_COMMENT,
             <typed::PrComment as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
@@ -569,7 +528,6 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
             <typed::PrStatus as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
             repo_schema(json!({"number": number_property()}), &["number"]),
         ),
-        // Tier 3 — broader read surface plus the two remaining writes.
         read(
             ids::REPO_READ,
             <typed::RepoRead as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
@@ -588,7 +546,6 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
             <typed::ReleaseList as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
             repo_schema(json!({"limit": {"type": "integer", "minimum": 1, "maximum": MAX_REST_PAGE, "default": repos::default_release_limit()}}), &[]),
         ),
-        // Search scopes are required properties, but exactly one is checked by the handler.
         read(
             ids::SEARCH_PRS,
             <typed::SearchPrs as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
@@ -807,7 +764,6 @@ fn search_schema(id: &str) -> Value {
     object_schema(properties, &["query", "owner"])
 }
 
-/// Builds an object schema whose properties always include `owner` and `repo`.
 fn repo_schema(extra: Value, required: &[&str]) -> Value {
     let Value::Object(mut properties) = extra else {
         return json!({"not": {}, "description": "Invalid repository schema properties"});
@@ -866,12 +822,6 @@ fn body_property(description: &str) -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": MAX_BODY_IN_BYTES, "description": description})
 }
 
-// ---------------------------------------------------------------------------
-// Shared input validation
-// ---------------------------------------------------------------------------
-
-/// Validates a GitHub owner or user login: 1–39 of `[A-Za-z0-9-]`, no leading, trailing, or
-/// doubled hyphen. The same grammar guards every URL segment interpolation of a login.
 fn validate_login(value: &str) -> Result<(), ProviderError> {
     let bytes = value.as_bytes();
     if value.is_empty()
@@ -888,7 +838,6 @@ fn validate_login(value: &str) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Validates a repository name: 1–100 of `[A-Za-z0-9._-]`, and never a dot-only name.
 fn validate_repo(value: &str) -> Result<(), ProviderError> {
     if value.is_empty()
         || value.len() > MAX_REPO_BYTES
@@ -910,8 +859,6 @@ fn validate_number(value: u32) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Validates a git ref (branch, tag, or SHA): bounded, `[A-Za-z0-9._/-]`, no `..` segment, no
-/// leading `-` or `/`, no empty segment.
 fn validate_ref(value: &str) -> Result<(), ProviderError> {
     if value.is_empty()
         || value.len() > MAX_REF_BYTES
@@ -1020,10 +967,8 @@ fn validate_expected_sha(value: Option<&str>) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Percent-encodes one path segment, keeping only RFC 3986 unreserved bytes.
-///
-/// The validators above make this nearly a no-op, but encoding anyway means a future relaxation
-/// of a charset cannot silently become path injection.
+// The validators above make this nearly a no-op, but loosening one of them must not become path
+// injection.
 fn percent_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -1042,7 +987,6 @@ fn percent_encode(value: &str) -> String {
     encoded
 }
 
-/// Percent-encodes a validated multi-segment path, preserving `/` separators.
 fn encode_path(value: &str) -> String {
     value
         .split('/')
@@ -1051,19 +995,10 @@ fn encode_path(value: &str) -> String {
         .join("/")
 }
 
-// ---------------------------------------------------------------------------
-// Request construction
-// ---------------------------------------------------------------------------
-
-/// Joins a `/`-rooted request path onto the configured base, keeping any base path prefix once.
 fn url(base: &Base, path: &str) -> Result<String, ProviderError> {
     base.join(path).map_err(|_| invalid_request())
 }
 
-/// Builds a request carrying exactly the constant GitHub headers.
-///
-/// `authorization` is never set here or anywhere else in this guest: the host rejects guest-set
-/// credential headers, and broker-owned injection is the only path a credential may take.
 fn github_request(
     http_method: &'static str,
     uri: String,
@@ -1076,7 +1011,6 @@ fn github_request(
         .with_header(header("user-agent", USER_AGENT)?))
 }
 
-/// Builds a JSON write request: the constant headers plus `content-type` and a serialized body.
 fn github_json_request(
     http_method: &'static str,
     uri: String,
@@ -1092,7 +1026,6 @@ fn header(name: &'static str, value: &'static str) -> Result<Header, ProviderErr
     Header::text(name, value).map_err(|_| invalid_request())
 }
 
-/// Sends one GET and maps every non-200 status to its stable error code.
 fn send_get(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     uri: String,
@@ -1323,11 +1256,7 @@ fn rate_limit_refill(response: &Response) -> Option<String> {
     ))
 }
 
-/// Returns all values for a case-insensitive header name, in wire order.
-///
-/// `dekopon-provider-http` carried this as `Response::header_values` until 0.13.0 deleted it as
-/// unreferenced; it is two callers' worth of code, and duplicate field names are preserved on the
-/// wire, so the whole point is that it is an iterator rather than a lookup.
+// The host preserves repeated header fields, so `rel="next"` can appear in a later `Link` field.
 fn header_values<'a>(response: &'a Response, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
     response
         .headers
@@ -1340,7 +1269,6 @@ fn rate_limit_exhausted(response: &Response) -> bool {
     header_values(response, "x-ratelimit-remaining").any(|value| value == b"0")
 }
 
-/// Reports whether a paginated response advertises another page via `Link: rel="next"`.
 fn has_next_link(response: &Response) -> bool {
     header_values(response, "link").any(|value| {
         core::str::from_utf8(value)
@@ -1515,16 +1443,10 @@ fn list_key(item: &Value) -> Option<String> {
         })
 }
 
-// ---------------------------------------------------------------------------
-// Shared response handling
-// ---------------------------------------------------------------------------
-
-/// Decodes a JSON response body, collapsing every parse failure to `invalid-response`.
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, ProviderError> {
     serde_json::from_slice::<T>(body).map_err(|_| invalid_response())
 }
 
-/// Returns a bounded copy of `value` and whether it was truncated, never splitting a character.
 fn truncate_text(value: &str, max: usize) -> (String, bool) {
     if value.len() <= max {
         return (value.to_owned(), false);
@@ -1552,7 +1474,6 @@ fn marked_optional(value: Option<&str>, max: usize) -> Value {
     value.map_or(Value::Null, |text| Value::String(marked_text(text, max)))
 }
 
-/// Projects an optional free-text field into `(text, truncated)` JSON values.
 fn bounded_optional(value: Option<&str>, max: usize) -> (Value, bool) {
     match value {
         Some(text) => {
@@ -1563,7 +1484,6 @@ fn bounded_optional(value: Option<&str>, max: usize) -> (Value, bool) {
     }
 }
 
-/// Accepts a response timestamp only in its expected bounded shape.
 fn timestamp(value: &str) -> Result<&str, ProviderError> {
     if value.is_empty() || value.len() > MAX_TIMESTAMP_BYTES {
         return Err(invalid_response());
@@ -1571,7 +1491,6 @@ fn timestamp(value: &str) -> Result<&str, ProviderError> {
     Ok(value)
 }
 
-/// Projects an optional response login, bounding it rather than trusting response sizes.
 fn login_out(value: Option<&RawUser>) -> Value {
     match value {
         Some(user) if !user.login.is_empty() && user.login.len() <= MAX_LOGIN_OUT_BYTES => {
@@ -1581,15 +1500,10 @@ fn login_out(value: Option<&RawUser>) -> Value {
     }
 }
 
-/// The `user`/`author` object shape GitHub embeds in most resources.
 #[derive(Debug, serde::Deserialize)]
 struct RawUser {
     login: String,
 }
-
-// ---------------------------------------------------------------------------
-// Stable errors
-// ---------------------------------------------------------------------------
 
 fn invalid_input() -> ProviderError {
     ProviderError::new(
@@ -1605,6 +1519,7 @@ fn invalid_request() -> ProviderError {
     )
 }
 
+// Worded from the host's error code, never its message, which could tell a model about the host.
 fn no_answer(code: HttpErrorCode, ask_for_less: &str) -> ProviderError {
     let message = match code {
         HttpErrorCode::Timeout => {
@@ -1652,10 +1567,6 @@ fn invalid_response() -> ProviderError {
     ProviderError::new("invalid-response", "endpoint returned an invalid resource")
 }
 
-// ---------------------------------------------------------------------------
-// Test support and shared tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::collections::VecDeque;
@@ -1663,7 +1574,6 @@ pub(crate) mod testutil {
     use dekopon_provider_sdk::provider::{Header, HttpError, Request, Response};
     use serde_json::Value;
 
-    /// One scripted exchange: assertions to run on the request, then the canned reply.
     pub(crate) struct Step {
         pub check: Box<dyn Fn(&Request)>,
         pub reply: Result<Response, HttpError>,
@@ -1679,11 +1589,6 @@ pub(crate) mod testutil {
         }
     }
 
-    /// Builds a scripted send function that fails loudly on any extra or out-of-order request.
-    ///
-    /// Every request is also held to the guest's constant-header contract: `user-agent` and
-    /// `x-github-api-version` present, `authorization` absent — the latter asserted here so no
-    /// individual test can forget it.
     pub(crate) fn scripted(steps: Vec<Step>) -> impl FnMut(Request) -> Result<Response, HttpError> {
         let mut steps = steps.into_iter().collect::<VecDeque<_>>();
         move |request: Request| {
@@ -2242,7 +2147,6 @@ mod tests {
                 "{}",
                 capability.id
             );
-            // No passthrough capability wears the gh costume.
             assert!(
                 !capability.id.as_str().starts_with("gh.api"),
                 "{}",
@@ -2925,7 +2829,6 @@ mod tests {
         assert_eq!((text.as_str(), truncated), ("abcdef", false));
         let (text, truncated) = truncate_text("abcdefg", 6);
         assert_eq!((text.as_str(), truncated), ("abcdef", true));
-        // A four-byte scalar straddling the boundary is dropped whole.
         let (text, truncated) = truncate_text("abcd😀", 6);
         assert_eq!((text.as_str(), truncated), ("abcd", true));
     }

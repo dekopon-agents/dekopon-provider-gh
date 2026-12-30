@@ -26,6 +26,21 @@ const WRITER: &str = "drn:secret:prod/github/proposals";
 const READER: &str = "drn:secret:prod/github/reader";
 const READ: &[&str] = &["api", "repos/example-org/example-config/branches/main"];
 const CREATE: &[&str] = &["repo", "create-branch", HEAD, "-R", REPO, "--from", SHA];
+const DRAFT: &[&str] = &[
+    "pr",
+    "create",
+    "-R",
+    REPO,
+    "-B",
+    "main",
+    "-H",
+    HEAD,
+    "-t",
+    "Change theme",
+    "-b",
+    "Use dark mode",
+    "--draft",
+];
 const SUBJECT: &str = "drn:slack:user:t0123abc:ucontentwriter";
 
 const WRITER_VALUE: &str = "synthetic-proposal-writer";
@@ -36,13 +51,6 @@ enum Defaults {
     WriterOnly,
     Both,
     ReaderOnly,
-}
-
-fn readme() -> &'static str {
-    include_str!("../../../README.md")
-        .split_once("## Proposing changes by pull request")
-        .unwrap()
-        .1
 }
 
 fn write(path: &Path, contents: &str) {
@@ -156,15 +164,12 @@ fn loopback(dir: &Path, base: &str, defaults: Defaults) {
     write(&dir.join("writer"), WRITER_VALUE);
     map["secrets"][0]["source"] = json!({"kind":"secureFile","path":dir.join("writer")});
     if matches!(defaults, Defaults::Both | Defaults::ReaderOnly) {
-        let (_, yaml) = readme().split_once("```yaml\n").unwrap();
-        let (snippet, _) = yaml.split_once("```").unwrap();
-        let mut both: Value = serde_yaml_ng::from_str(snippet).unwrap();
-        broker["agents"] = both["agents"].take();
         let list = &mut broker["agents"]["content-writer"]["credentials"]["gh"]["default"];
-        assert_eq!(*list, json!([READER, WRITER]));
-        if matches!(defaults, Defaults::ReaderOnly) {
-            *list = json!([READER]);
-        }
+        *list = if matches!(defaults, Defaults::ReaderOnly) {
+            json!([READER])
+        } else {
+            json!([READER, WRITER])
+        };
         let mut read = sets[BRANCH].clone();
         read["constraints"]["http"]["allowedMethods"] = json!(["GET"]);
         sets["gh.branch.read"] = read;
@@ -287,15 +292,9 @@ fn as_writer(mut steps: Vec<Value>) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_three_writes_use_the_writer_and_an_existing_read_keeps_its_reader() {
-    let line = readme()
-        .lines()
-        .find(|line| line.starts_with("gh pr create "))
-        .unwrap();
-    let draft = shlex::split(line.strip_prefix("gh ").unwrap()).unwrap();
-    let draft: Vec<_> = draft.iter().map(String::as_str).collect();
     let commit_args = commit_args(HEAD);
     for defaults in [Defaults::WriterOnly, Defaults::Both] {
-        let mut calls = vec![(CREATE, 1), (&commit_args[..], 5), (&draft[..], 1)];
+        let mut calls = vec![(CREATE, 1), (&commit_args[..], 5), (DRAFT, 1)];
         let mut steps = vec![branch_step()];
         steps.extend(commit(HEAD));
         steps.push(pull_step("Use dark mode", true));

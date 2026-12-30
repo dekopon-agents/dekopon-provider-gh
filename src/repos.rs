@@ -1,5 +1,3 @@
-//! Repository, branch, commit, and user read capabilities.
-
 use crate::error::ProviderError;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{HttpError, Request, Response};

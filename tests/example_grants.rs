@@ -86,10 +86,7 @@ fn each_proposal_capability_has_one_github_app_binding_and_a_valid_cedar_policy(
 
 #[test]
 fn the_reviewer_fence_with_its_graphql_exception_is_valid_cedar_for_every_action_it_names() {
-    let (_, fence) = include_str!("../examples/pr-summarizer-linter/README.md")
-        .split_once("```cedar\n")
-        .expect("reviewer fence");
-    let (fence, _) = fence.split_once("```").expect("fence end");
+    let fence = include_str!("../examples/fences/one-organization.cedar");
     let actions = fence
         .split("Dekopon::Action::\"")
         .skip(1)
