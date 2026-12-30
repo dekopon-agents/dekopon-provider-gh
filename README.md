@@ -31,10 +31,18 @@ gh attestation verify gh-provider.wasm --repo dekopon-agents/dekopon-provider-gh
 A broker that installs its plugins from a registry takes `ghcr.io/dekopon-agents/provider-gh`
 [by its digest](https://dekopon-agents.github.io/providers/ship/#install).
 
-To upgrade, replace the file and restart the broker. From a registry, change the digest in the provider set
-and run `dekopon-brokerd provider sync` before the restart. Read the
-[release notes](https://github.com/dekopon-agents/dekopon-provider-gh/releases) first: a command you
-already use can need a wider grant than before, and fails until it has it.
+Before upgrading, read the [release notes](https://github.com/dekopon-agents/dekopon-provider-gh/releases).
+A command you already use can need a wider grant than before, and fails until it has it.
+
+For a local file, replace `gh-provider.wasm` and restart the broker.
+
+For a registry upgrade, change only the `gh` digest in your existing provider set. Run this with your
+installation's paths for the provider set, activation lock and store, then restart the broker if it succeeds.
+
+```sh
+dekopon-brokerd provider sync --provider-set providers.yaml \
+  --lock-file providers.lock.yaml --store store
+```
 
 ## Give it a login
 
