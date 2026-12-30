@@ -43,17 +43,17 @@ fn the_app_map_limits_the_reader_to_one_repository_and_seven_reads() {
     let broker = yaml(BROKER);
     let grants = &broker["capabilities"]["gh"]["capabilities"];
     let ids = [
-        READ,
-        "gh.pull-request.diff",
-        "gh.content.read",
-        "gh.pull-request.status",
-        "gh.run.list",
-        "gh.run.read",
-        "gh.actions.logs.read",
+        (READ, "pr-metadata"),
+        ("gh.pull-request.diff", "pr-diff"),
+        ("gh.content.read", "files"),
+        ("gh.pull-request.status", "pr-checks"),
+        ("gh.run.list", "runs"),
+        ("gh.run.read", "run"),
+        ("gh.actions.logs.read", "logs"),
     ];
     assert_eq!(grants.as_object().unwrap().len(), ids.len());
     assert_eq!(reader["bindings"].as_array().unwrap().len(), ids.len());
-    for id in ids {
+    for (id, name) in ids {
         let binding = reader["bindings"]
             .as_array()
             .unwrap()
@@ -61,6 +61,12 @@ fn the_app_map_limits_the_reader_to_one_repository_and_seven_reads() {
             .find(|b| b["capabilities"] == json!([id]))
             .unwrap();
         let http = &grants[id]["constraints"]["http"];
+        assert_eq!(binding["id"], name);
+        assert_eq!(
+            binding.get("allowQuery"),
+            (name != "pr-diff").then_some(&Value::Bool(true)),
+            "{name}"
+        );
         assert_eq!(binding["sink"], "httpBearer");
         assert_eq!(binding["allowedHosts"], http["allowedHosts"]);
         assert_eq!(binding["allowedMethods"], http["allowedMethods"]);
@@ -209,18 +215,47 @@ fn pull(login: &str) -> Value {
     })
 }
 
+fn reader_get(path: &str, query: &str, body: Value) -> Value {
+    json!({
+        "request":{"method":"GET","path":format!("/repos/{REPO}/{path}"),"query":query,
+            "headers":{"accept":"application/vnd.github+json"},"brokerAuthorization":"Bearer synthetic-reader"},
+        "response":{"status":200,"headers":{},"body":{"json":body}}
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn release_listing_and_head_pinned_reviews_each_need_their_own_opt_in() {
+async fn the_reader_can_read_files_and_checks_but_releases_and_reviews_need_opt_in() {
     brokerd::enable_test_component_memoization();
     for opt_in in [OptIn::None, OptIn::Comment, OptIn::Releases] {
         let post = opt_in == OptIn::Comment;
         let mut steps = vec![pull("reader")];
+        if opt_in == OptIn::None {
+            steps.extend([
+                reader_get(
+                    "contents/a.txt",
+                    &format!("ref={SHA}"),
+                    json!({"type":"file","path":"a.txt","sha":"abc","size":1,"encoding":"base64","content":"eA=="}),
+                ),
+                pull("reader"),
+                reader_get(
+                    &format!("commits/{SHA}/check-runs"),
+                    "filter=all&page=1&per_page=100",
+                    json!({"total_count":1,"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"success"}]}),
+                ),
+                reader_get(
+                    &format!("commits/{SHA}/status"),
+                    "page=1&per_page=100",
+                    json!({"sha":SHA,"total_count":0,"statuses":[]}),
+                ),
+                reader_get(
+                    "actions/runs",
+                    &format!("head_sha={SHA}&page=1&per_page=100"),
+                    json!({"total_count":0,"workflow_runs":[]}),
+                ),
+            ]);
+        }
         if opt_in == OptIn::Releases {
-            steps.push(json!({
-                "request":{"method":"GET","path":format!("/repos/{REPO}/releases"),"query":"per_page=11",
-                    "headers":{"accept":"application/vnd.github+json"},"brokerAuthorization":"Bearer synthetic-reader"},
-                "response":{"status":200,"headers":{},"body":{"json":[]}}
-            }));
+            steps.push(reader_get("releases", "per_page=11", json!([])));
         }
         if post {
             steps.push(pull("commenter"));
@@ -309,6 +344,16 @@ async fn release_listing_and_head_pinned_reviews_each_need_their_own_opt_in() {
             let result = invoked(command(&client, &view).await, READ);
             assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
             assert_eq!(server.egress(), 1);
+            if opt_in == OptIn::None {
+                let file = ["repo", "read-file", "a.txt", "-R", REPO, "--ref", SHA];
+                let result = invoked(command(&client, &file).await, "gh.content.read");
+                assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+                assert_eq!(server.egress(), 2);
+                let checks = ["pr", "checks", "7", "-R", REPO];
+                let result = invoked(command(&client, &checks).await, "gh.pull-request.status");
+                assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+                assert_eq!(server.egress(), 6);
+            }
             if opt_in == OptIn::Releases {
                 let result = invoked(command(&client, &releases).await, RELEASES);
                 assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
