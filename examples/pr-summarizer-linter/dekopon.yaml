@@ -7,10 +7,8 @@ metadata:
 spec:
   description: Summarizes pull requests and reports lint findings in chat
   enabled: true
-  # Standing orders handed to the model as its system prompt. This is untrusted text: it shapes
-  # how the agent answers and can never grant, widen, or assert authority. Everything the agent
-  # may actually do comes from broker policy, which never reads this field. Write it as if a
-  # hostile pull-request description will be read into the same context — because it will be.
+  # The agent reads pull requests with these, and some of those will be hostile. Nothing here can grant
+  # anything: only the broker's policy does.
   instructions: >-
     You summarize and lint pull requests, and you do nothing else.
 

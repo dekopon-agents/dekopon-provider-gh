@@ -1673,7 +1673,6 @@ fn body_file_is_only_read_during_authorized_invocation() {
     let native = Native::<Gh>::new().stdin(b"posted at invoke".to_vec()).http(HttpScript::new(
         "api.github.com", "POST", Response { status: 201, headers: vec![], body: br#"{"id":1,"body":"posted at invoke","user":{"login":"octo"},"created_at":"2026-01-01T00:00:00Z"}"#.to_vec() }
     ));
-    // A scripted write is allowed only after the input has been read and validated.
     let result = native.call(capability.as_str(), &input.to_string());
     assert_ne!(result.status, 2, "{}", result.stderr);
     let sent = native.requests();

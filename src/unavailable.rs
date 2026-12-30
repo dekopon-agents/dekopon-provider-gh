@@ -362,8 +362,8 @@ fn complete(mut command: Command, entries: &[&Entry], existing: bool) -> Command
     }
 }
 
-/// Clap names a command's full path in `bin_name` just before it expands the command, and sets
-/// `display_name` only then. `register` puts the same path there for help rendered without parsing.
+// Clap names a command's full path in `bin_name` just before it expands the command, and sets
+// `display_name` only then. This puts the same path there for help rendered without parsing.
 fn path_of(command: &Command) -> String {
     let name = command.get_bin_name().unwrap_or_default();
     name.strip_prefix("gh ").unwrap_or(name).to_owned()
@@ -488,7 +488,6 @@ fn message(entry: &Entry, subject: &str) -> String {
     }
 }
 
-/// The refusal `words` earn as a command, or `None` when they name one that works or none at all.
 pub(crate) fn named(root: &Command, words: &[&str]) -> Option<Usage> {
     let mut command = root;
     let mut path = Vec::new();

@@ -1,9 +1,5 @@
-//! Write capabilities: review submission (approve, comment, request changes) and merge.
-//!
-//! Every write pre-reads its pull request and pins the observed head SHA into the write body.
-//! The pre-read is what makes these `conditional` rather than `non-idempotent`: a retry against
-//! an unchanged head converges on the same review or merge state. A caller-supplied expected
-//! head is checked at pre-read; a push between that read and review submission is not prevented.
+// GitHub enforces the merge SHA at write time, but a review can still land on the old commit after
+// a push races the expectedHeadSha check.
 
 use crate::error::ProviderError;
 use crate::graphql;
@@ -112,7 +108,7 @@ impl MergeMethod {
     }
 }
 
-/// One review event, fixed per capability so policy separates the three authority levels.
+// One capability for each review event, so an owner can grant comments without approvals.
 #[derive(Clone, Copy)]
 enum ReviewEvent {
     Approve,
@@ -453,8 +449,8 @@ pub(crate) fn merge(
     }
     let response = send(github_json_request(method::PUT, uri, &body)?)
         .map_err(|error| crate::write_failed(error.code))?;
-    // GitHub refuses a blocked or conflicting merge with 405, and a stale head with 409. The
-    // sha pin makes 409 reachable only in the race window between pre-read and merge.
+    // GitHub refuses a blocked or conflicting merge with 405 and a stale head with 409, which the
+    // pinned SHA leaves only to a push after the read above.
     if response.status != 200 {
         let conflict = matches!(response.status, 405 | 409).then(|| {
             ProviderError::new(
@@ -507,7 +503,6 @@ fn pinned_pull(
     Ok(pull)
 }
 
-/// Refuses closed or merged pull requests before any write is constructed.
 fn require_open(pull: &RawPull) -> Result<(), ProviderError> {
     if pull.merged.unwrap_or(false) || pull.state != "open" {
         return Err(closed_pull());
@@ -519,7 +514,6 @@ fn closed_pull() -> ProviderError {
     ProviderError::new("pr-closed", "the pull request is closed or already merged")
 }
 
-/// Refuses a head that moved past the caller's expectation.
 fn require_expected_head(head_sha: &str, expected: Option<&str>) -> Result<(), ProviderError> {
     if let Some(expected) = expected
         && !head_sha.eq_ignore_ascii_case(expected)
@@ -810,7 +804,6 @@ mod tests {
 
     #[test]
     fn comment_reviews_are_allowed_on_drafts() {
-        // Only approval refuses drafts; a COMMENT review of a draft is ordinary feedback.
         invoke_with(
             &capability("gh.pull-request.comment"),
             json!({"owner": "octo", "repo": "hello", "number": 7, "body": "early note"}),

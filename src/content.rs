@@ -1,5 +1,3 @@
-//! `gh.content.read`: one file or directory listing at a path and optional ref.
-
 use crate::error::ProviderError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_provider_sdk::provider::endpoint::Base;
@@ -328,7 +326,6 @@ fn base64_bytes(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
     STANDARD.decode(&compact)
 }
 
-/// Decodes a file body and re-projects it bounded: UTF-8 text when valid, base64 otherwise.
 fn project_file(
     value: &Value,
     path: &str,

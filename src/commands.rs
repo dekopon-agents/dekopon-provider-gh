@@ -1,24 +1,3 @@
-//! GitHub-CLI-shaped command words over this provider's own `gh.*` capabilities.
-//!
-//! This is a command-line program, not a client. It owns a fixed subcommand vocabulary with `gh`-CLI
-//! spellings and maps each one onto exactly one `gh.*` capability, returning a
-//! `CommandInvocation` the broker then authorizes on the identical path a direct
-//! `gh.pull-request.read --number 7` takes — same constraint set, same Cedar decision, same
-//! credential injection. Rewriting proposes; it never grants.
-//!
-//! The command tree is declared once as a [`Command`] and parsed by the SDK's `clap` layer, so
-//! `gh --help` and `gh pr view --help` render on stdout at status 0, `gh bogus` and `gh pr view`
-//! (missing its number) render clap's own usage error on stderr at status 2, and only a
-//! well-formed argv reaches `dispatch`. Every subcommand names its capability through the
-//! `ids::*` constants `lib.rs` builds the manifest from, so a capability renamed there and
-//! forgotten here is a build error rather than an exit code a model discovers mid-session.
-//!
-//! Unsupported flags refuse rather than silently changing the meaning of a command.
-//! Rendering and closed JSON field selection are introduced alongside the output handlers.
-//!
-//! Every `gh.*` capability remains directly invocable as a command word
-//! (`gh.pull-request.read --owner o --repo r --number 7`) with none of this involved.
-
 use crate::error::ProviderError;
 use clap::{
     self, Arg, ArgAction, ArgGroup, ArgMatches, Command, CommandFactory, FromArgMatches, Parser,
@@ -82,11 +61,6 @@ const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and
 env, now, $ENV, input, inputs, IN, INDEX and tostream are unavailable.
   gh pr view 7 -R octo/hello --json title --jq .title";
 
-/// Runs one `gh …` argv the way the upstream tool would.
-///
-/// `argv` holds only the arguments after the command word: the broker selects the declaring
-/// provider by the word before the guest runs and carries it in its own protocol field, so
-/// `gh pr view 7` arrives as `["pr", "view", "7"]`.
 pub struct GhArgs(ArgMatches, Option<Usage>);
 impl CommandFactory for GhArgs {
     fn command() -> Command {
@@ -191,22 +165,12 @@ pub(crate) fn propose(args: GhArgs, stdin_piped: bool) -> Result<Proposal<crate:
     })
 }
 
-/// A usage failure the shell reports to the model verbatim.
 fn usage(message: impl Into<String>) -> ProviderError {
     ProviderError::new("usage", message)
 }
 
-// ---------------------------------------------------------------------------
-// The command tree
-// ---------------------------------------------------------------------------
-
-/// The whole `gh` surface by name, rebuilt on every call; clap expands only the command it parses.
-///
-/// A command word runs in a fresh store under a fuel bound, so there is no process-lifetime
-/// static to construct this into; the bound is what caps the work.
-///
-/// `help` is declared here because clap's own renders a page for a command that isn't available,
-/// where running that command refuses. Turning clap's off reaches every group, so each gets one.
+// Declared here because clap's own `help` prints a page for a command that isn't available, where
+// running that command refuses.
 fn tree() -> Command {
     let mut root = surface()
         .disable_help_subcommand(true)
@@ -434,7 +398,6 @@ fn supported_leaf(path: &str) -> Option<&'static Leaf> {
     })
 }
 
-/// The supported groups, with every command under them declared by name alone except `complete`.
 fn supported_tree(complete: Option<&str>) -> Command {
     let root = Command::new("gh")
         .bin_name("gh")
@@ -1099,7 +1062,6 @@ fn repo_arg(required: bool) -> Arg {
         .help("Repository to act on; there is no working tree to infer one from")
 }
 
-/// The single positional number, refused below 1 by the parser rather than by the capability.
 fn number_arg(help: &'static str) -> Arg {
     Arg::new("number")
         .value_name("NUMBER")
@@ -1115,7 +1077,6 @@ fn limited_body() -> [Arg; 2] {
     ))
 }
 
-/// `--body TEXT` or `--body-file -`, the one argument whose value may be piped in.
 fn body(help: impl Into<clap::builder::StyledStr>) -> [Arg; 2] {
     [
         Arg::new("body")
@@ -1140,7 +1101,6 @@ fn match_head_commit() -> Arg {
         .help("Refuse unless the pull request's head still matches this SHA")
 }
 
-/// One member of a mutually exclusive group, which is how `gh` spells a choice.
 fn event_flag(name: &'static str, help: &'static str) -> Arg {
     Arg::new(name)
         .short(match name {
@@ -1156,15 +1116,6 @@ fn event_flag(name: &'static str, help: &'static str) -> Arg {
         .help(help)
 }
 
-// ---------------------------------------------------------------------------
-// Dispatch
-// ---------------------------------------------------------------------------
-
-/// Turns clap's matches into the proposal the selected subcommand names.
-///
-/// Runs only after clap accepted the argv, so the subcommand and its required arguments are
-/// present; what remains is what clap cannot know — whether `owner/repo` is well formed, whether
-/// anything was piped, and which capability an event flag selects.
 fn dispatch(
     matches: ArgMatches,
     stdin_piped: bool,
@@ -1302,7 +1253,6 @@ fn dispatch(
                     .map_err(|_| usage("gh pr review --match-head-commit: invalid value"))?;
                 insert_text(&mut input, "expectedHeadSha", Some(sha));
             }
-            // The group is `required`, so exactly one of the three is set.
             if matches.get_flag("approve") {
                 insert_text(
                     &mut input,
@@ -1776,10 +1726,6 @@ fn branch_list_usage() -> ProviderError {
     )
 }
 
-/// Every `(area, verb)` `dispatch` answers, paired with the capability it proposes.
-///
-/// The table exists so a test can walk it against both the command tree and the manifest; nothing
-/// at runtime reads it.
 #[cfg(test)]
 pub(crate) const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("cache", "delete", ids::CACHE_DELETE),
@@ -1918,10 +1864,6 @@ fn mark_piped_body(input: &mut Map<String, Value>, matches: &ArgMatches) {
     }
 }
 
-/// Resolves `--body TEXT` or `--body-file -` into the text to post.
-///
-/// Whether anything was piped is exactly what clap cannot know, so `--body-file -` with nothing
-/// on stdin is a decline naming its cause rather than an empty comment.
 fn body_text(matches: &ArgMatches, stdin_piped: bool) -> Result<Option<String>, ProviderError> {
     if let Some(text) = matches.get_one::<String>("body") {
         return Ok(Some(text.clone()));
@@ -1935,7 +1877,6 @@ fn body_text(matches: &ArgMatches, stdin_piped: bool) -> Result<Option<String>, 
     Ok(None)
 }
 
-/// Splits `owner/repo`, structurally only; deeper grammar checks belong to the provider.
 fn parse_repo(value: &str) -> Result<(String, String), ProviderError> {
     let mut parts = value.splitn(2, '/');
     let owner = parts.next().unwrap_or_default();
@@ -2147,7 +2088,6 @@ mod tests {
         }
     }
 
-    /// The argv one `gh …` command line reaches the guest as: the word is not part of it.
     fn argv(arguments: &[&str]) -> Vec<String> {
         arguments
             .iter()
@@ -2155,7 +2095,6 @@ mod tests {
             .collect()
     }
 
-    /// Runs one `gh …` argv, asserting it proposed.
     fn dispatch(arguments: &[&str]) -> (String, Value) {
         match run(&argv(arguments), None).expect("gh proposes") {
             CommandRun::Proposal { capability, input } => (capability, input),
@@ -2163,12 +2102,10 @@ mod tests {
         }
     }
 
-    /// Runs one `gh …` argv, asserting the guest declined it outright.
     fn refuse(arguments: &[&str]) -> ProviderError {
         run(&argv(arguments), None).expect_err("gh must decline")
     }
 
-    /// Runs one `gh …` argv, asserting clap answered it as a command-line program would.
     fn rendered(arguments: &[&str]) -> (String, String, u8) {
         match run(&argv(arguments), None).expect("rendered, not declined") {
             CommandRun::Rendered {
@@ -2180,13 +2117,6 @@ mod tests {
         }
     }
 
-    /// The word is selected before the guest runs, so it is never in `argv`.
-    ///
-    /// `dekopon-provider-sdk`'s `Provider::run_command` says so outright — "the command word is
-    /// selected before this call; `argv` contains only the arguments after it" — and the broker
-    /// protocol's `RunCommand` frame carries it in its own field. A parser that dropped the first
-    /// element read `view` as the area and failed every `gh <area> <verb>` with a usage error, so
-    /// this asserts the wire shape directly rather than only through the helper above.
     #[test]
     fn the_first_argument_is_the_area_not_the_command_word() {
         let (capability, input) = dispatch(&["pr", "view", "7", "-R", "o/r"]);
@@ -2197,11 +2127,6 @@ mod tests {
         );
     }
 
-    /// The manifest is what the broker authorizes against, so a command word that proposes a
-    /// capability nobody declared would be an exit code a model discovers mid-session.
-    ///
-    /// The `ids::*` constants make a renamed capability a build error; this closes the other half,
-    /// that `capabilities()` still declares every one of them.
     #[test]
     fn every_dispatch_target_is_declared_in_the_manifest() {
         let declared = provider::manifest::<Gh>()
@@ -2218,8 +2143,6 @@ mod tests {
         }
     }
 
-    /// The command tree is what clap parses and what the help pages are rendered from, so it is
-    /// asserted directly: every dispatch target must be reachable as a subcommand.
     #[test]
     fn every_dispatch_target_is_a_subcommand_of_the_tree() {
         let tree = tree();
@@ -2486,8 +2409,6 @@ mod tests {
         assert_eq!(stdout, format!("gh {}\n", env!("CARGO_PKG_VERSION")));
     }
 
-    /// A bare `gh`, an unknown subcommand, and a missing argument are all usage errors on stderr
-    /// at status 2 — the shape a command-line program has, so `$(gh bogus)` captures nothing.
     #[test]
     fn malformed_argv_is_a_usage_error_on_stderr_at_status_two() {
         for words in [
@@ -2712,8 +2633,6 @@ mod tests {
         assert!(message.contains("--body"), "{message}");
     }
 
-    /// `--body-file -` is the one argument whose value is piped in, and nothing piped is a decline
-    /// naming its cause rather than an empty comment.
     #[test]
     fn a_body_file_dash_reads_the_piped_value() {
         let comment = run(
@@ -2758,7 +2677,6 @@ mod tests {
         assert!(error.message().contains("nothing was piped"), "{error:?}");
     }
 
-    /// A path argument is the one place `--body-file` could have pretended to read a file.
     #[test]
     fn a_body_file_path_is_refused_because_there_is_no_filesystem() {
         let (_, stderr, status) = rendered(&[
@@ -3054,12 +2972,6 @@ mod tests {
         assert!(failure.message().contains("owner/repo"), "{failure:?}");
     }
 
-    /// Whether a capability is *granted* is not this component's question.
-    ///
-    /// The rewrite names a capability; the broker decides whether the caller may reach it. That
-    /// split is what keeps this a pure function — it holds no session state and could not consult
-    /// a grant if it wanted to. `dekopon-shell` reports the ungranted case by name, and
-    /// `dekopon-broker` denies the invocation; both are tested there.
     #[test]
     fn rewriting_names_a_capability_without_asserting_any_authority() {
         let (capability, _) = dispatch(&["pr", "review", "7", "-R", "o/r", "--approve"]);

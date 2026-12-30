@@ -1,3 +1,6 @@
+// Lets one agent change one file on one branch that already exists. Put your own gateway, person, agent,
+// repository, file and branch in place of these. The login needs Contents: write on that repository, and
+// never Workflows. Whatever reads the file must treat it as data: the agent decides what's in it.
 @id("run-file-agent")
 permit(principal == Dekopon::Principal::"content-writer",
        action == Dekopon::Action::"agent.prompt",
@@ -27,6 +30,8 @@ permit(principal == Dekopon::Principal::"content-writer",
        resource == Dekopon::Provider::"gh")
 when { context.via == "content-write-gateway" && context.agent == "content-writer" };
 
+// A read names its branch in the query, so the write's fence, which allows no query, can't be copied here.
+// The second address is the lookup that follows a 404.
 @id("run-file-read-fence")
 forbid(principal, action == Dekopon::Action::"gh.content.read", resource)
 when { context has request }

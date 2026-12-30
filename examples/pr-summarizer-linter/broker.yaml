@@ -124,7 +124,31 @@ capabilities:
             signedDownload: github-actions-logs-v1
             allowPlaintextLoopback: false
 
-# Optional Actions grants also need matching secret bindings and Cedar permits.
+# Every grant also needs a binding in the secret map, with `allowQuery: true` for whatever reads a list or
+# names a ref, and a permit in the policy. Give writes a separate login from the reader's.
+# For larger PR reads, raise maxRequests and the pr-metadata binding's maxInjections together.
+# The repository path in that binding excludes pagination links starting with /repositories/ID/.
+# If the broker refuses a request, the command loses what it has already read.
+#
+# Methods, and the most requests one call makes, for what isn't written out in this file or in
+# examples/proposals and examples/content-write:
+#   one GET: gh.auth.status, gh.repo.read, gh.branch.read, gh.commit.read, gh.user.read, gh.user-self.read
+#   GET, 2: gh.issue.read
+#   GET, 10: gh.pull-request.list, gh.issue.list, gh.repo.list, gh.search.*
+#   gh.pull-request.read and gh.pull-request.read-linked: one metadata GET, one more for plain --comments.
+#     With --json, allow up to 30 more GETs for files, one POST for GraphQL fields,
+#     a separate POST for projectItems and one per additional page.
+#     Above 32, raise hostLimits too, or ask for fewer fields at a time
+#   GET and POST, 2: gh.pull-request.request-changes
+#   GET and PUT, 2: gh.pull-request.merge
+#   POST, 1: gh.issue.comment
+#   POST to /graphql, 2: gh.pull-request.approve
+#   POST to /graphql, 11: gh.issue.comment-edit, gh.issue.comment-delete, gh.issue.comment-edit-or-create
+#   GET and POST, one more than the labels: gh.pull-request.label-add
+#   GET and DELETE, one more than the labels: gh.pull-request.label-remove
+#   POST to /graphql, one a page: gh.graphql.execute, whose requests can be 64 KiB
+#
+# The other Actions commands, off until you take the # away:
 #      gh.run.cancel:
 #        constraints:
 #          timeoutMs: 30000

@@ -65,8 +65,6 @@ fn valid_output(id: &str, input: &Value) -> bool {
         && crate::output::validate_selection(id, fields, input.get("_cliKind")).is_ok()
 }
 
-// The established per-capability schemas remain the model-facing contract. Each typed input
-// has its own schema and keeps the existing native validation at the HTTP boundary.
 macro_rules! capability {
     ($name:ident, $input:ident, $id:expr, $short:expr, $description:expr, $handler:path $(=> $operation:path)?, $effect:expr, $risk:expr) => {
         #[derive(Serialize)]
@@ -199,8 +197,8 @@ macro_rules! capability {
     };
 }
 
-// Only the internal flag together with this body value requests stdin. A literal body of these
-// bytes, from either argv or a direct invocation, remains literal even when stdin is piped.
+// Only the internal flag together with this body asks for stdin. The same text typed as a body, in
+// argv or a direct call, stays text even when something is piped.
 pub(crate) const STDIN_BODY: &str = "\u{0}gh:body-file:-\u{0}";
 pub(crate) const STDIN_BODY_FIELD: &str = "_stdinBody";
 

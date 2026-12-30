@@ -590,11 +590,8 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn real_broker_with_the_readme_fence_reruns_the_named_file_for_reviews_and_nothing_else() {
-    let (_, fence) = include_str!("../README.md")
-        .split_once("```cedar\n")
-        .expect("README policy");
-    let (fence, _) = fence.split_once("```").expect("README policy end");
+async fn real_broker_with_the_rerun_fence_reruns_the_named_file_for_reviews_and_nothing_else() {
+    let fence = include_str!("../examples/fences/reruns-of-one-workflow.cedar");
     let (agent, _) = include_str!("../examples/content-write/policies.cedar")
         .split_once("@id(\"run-file-write\")")
         .expect("agent grant");
@@ -672,10 +669,7 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
 #[tokio::test(flavor = "multi_thread")]
 async fn real_broker_with_the_reviewer_fence_lets_the_diff_look_up_guides_in_its_organization_only()
 {
-    let (_, fence) = include_str!("../examples/pr-summarizer-linter/README.md")
-        .split_once("```cedar\n")
-        .expect("reviewer fence");
-    let (fence, _) = fence.split_once("```").expect("fence end");
+    let fence = include_str!("../examples/fences/one-organization.cedar");
     let (before, rest) = fence.split_once("action in [").expect("fenced actions");
     let (_, after) = rest.split_once(']').expect("fenced actions end");
     let fence = format!("{before}action == Dekopon::Action::\"gh.pull-request.diff\"{after}");
@@ -743,11 +737,7 @@ mod proposals;
 mod labels;
 
 async fn label_broker(base: &str, permitted: &str) -> Broker<InMemoryAuditLog> {
-    let (_, section) = include_str!("../README.md")
-        .split_once("## Pull request labels\n")
-        .unwrap();
-    let (_, policy) = section.split_once("```cedar\n").unwrap();
-    let (fences, _) = policy.split_once("```").unwrap();
+    let fences = include_str!("../examples/fences/labels-by-name.cedar");
     let (agent, _) = include_str!("../examples/content-write/policies.cedar")
         .split_once("@id(\"run-file-write\")")
         .unwrap();
@@ -777,7 +767,7 @@ when {{ context.via == "content-write-gateway" && context.agent == "content-writ
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_readme_label_policy_limits_each_grant_to_its_direction_repository_and_names() {
+async fn the_label_policy_limits_each_grant_to_its_direction_repository_and_names() {
     use labels::*;
     for (id, opposite, steps) in [
         (

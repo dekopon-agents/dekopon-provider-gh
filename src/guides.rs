@@ -10,11 +10,11 @@ use crate::error::ProviderError;
 use crate::{ACCEPT_JSON, graphql, invalid_response};
 
 const NAMES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "REVIEW.md"];
-// Each name is nine bytes long, and a link's blob holds the name it points to.
+// Nine bytes is the length of each name, and a link's blob holds the name it points to.
 const LINK_BYTES: u64 = 9;
 const MAX_FOLDERS: usize = 80;
-// The documented grant is 65536 bytes a request, and a larger request ends the whole call. The
-// rest is for the headers and the fixed part of the query.
+// The documented grant is 65536 bytes a request, and a larger one ends the whole call. The rest is
+// for the headers and the fixed part of the query.
 const MAX_SELECTION_BYTES: usize = 60 * 1024;
 
 #[derive(Debug, Serialize)]

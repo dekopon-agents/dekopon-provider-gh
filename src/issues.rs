@@ -1,5 +1,3 @@
-//! Issue capabilities: read, list, comment listing, and the one issue write.
-
 use crate::error::ProviderError;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{HttpError, Request, Response, method};

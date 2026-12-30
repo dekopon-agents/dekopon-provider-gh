@@ -1,5 +1,3 @@
-//! Read-side pull-request capabilities: list, read, files, diff, reviews, and status.
-
 use crate::error::ProviderError;
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{HttpError, Request, Response};
@@ -15,10 +13,6 @@ use crate::{
     validate_page, validate_repo,
 };
 
-// ---------------------------------------------------------------------------
-// Shared raw shapes (also consumed by the write capabilities' pre-read)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawRef {
     #[serde(rename = "ref")]
@@ -26,7 +20,6 @@ pub(crate) struct RawRef {
     pub(crate) sha: String,
 }
 
-/// One pull request as GitHub returns it; list items omit the single-read counters.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawPull {
     pub(crate) number: u32,
@@ -55,7 +48,6 @@ pub(crate) struct RawPull {
 }
 
 impl RawPull {
-    /// Binds a decoded pull to the request that asked for it.
     pub(crate) fn validate(&self, requested: u32) -> Result<(), ProviderError> {
         if self.number != requested || !is_sha(&self.head.sha) || !is_sha(&self.base.sha) {
             return Err(invalid_response());
@@ -64,7 +56,6 @@ impl RawPull {
     }
 }
 
-/// Fetches one pull request and validates the number echo and SHA shapes.
 pub(crate) fn fetch_pull(
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
     base: &Base,
@@ -108,10 +99,6 @@ pub(crate) fn fetch_pull_with_raw(
     });
     Ok((pull, raw, classic))
 }
-
-// ---------------------------------------------------------------------------
-// gh.pull-request.read
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -387,10 +374,6 @@ pub(crate) fn cli_pull(pull: &RawPull, raw: &Value) -> Result<Value, ProviderErr
     }))
 }
 
-// ---------------------------------------------------------------------------
-// gh.pull-request.list
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum StateFilter {
@@ -564,10 +547,6 @@ pub(crate) fn list(
         },
     ))
 }
-
-// ---------------------------------------------------------------------------
-// gh.pull-request.diff
-// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
@@ -855,10 +834,6 @@ fn diff_output(
         diff: cut.diff,
     })
 }
-
-// ---------------------------------------------------------------------------
-// gh.pull-request.status
-// ---------------------------------------------------------------------------
 
 const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 

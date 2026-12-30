@@ -11,5 +11,7 @@ agents:
   content-writer:
     credentials:
       gh:
+        # An agent that also reads GitHub keeps its reader in this list, before this one. The broker uses
+        # the login whose secret-map binding names the command, so bind each to its own commands only.
         default:
           - drn:secret:prod/github/proposals
