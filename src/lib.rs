@@ -1064,7 +1064,9 @@ fn view_comments(
     }
     report.value["comments"] = Value::Array(items.into_iter().map(|comment| json!({
         "author": comment["user"]["login"].as_str().map(|login| json!({"login": login})),
-        "body": comment["body"], "createdAt": comment["created_at"]
+        "authorAssociation": comment["author_association"],
+        "body": comment["body"], "createdAt": comment["created_at"],
+        "id": comment["node_id"], "url": comment["html_url"]
     })).collect());
     Ok(())
 }
