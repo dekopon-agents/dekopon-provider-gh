@@ -15,7 +15,7 @@ transports:
     botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
 
 models:
-  - name: local-reasoning
+  local-reasoning:
     kind: openaiCompatible
     endpoint: http://127.0.0.1:11434/v1
     model: qwen3
@@ -24,8 +24,7 @@ models:
     classes: [reasoning]
 
 routes:
-  - transport: workspace-slack
-    conversation: { kind: [directMessage] }
+  /slack/workspace-slack/dm:
     agent: pr-summarizer-linter
     limits:
       maxSteps: 8
