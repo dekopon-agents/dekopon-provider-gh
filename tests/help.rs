@@ -711,6 +711,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             &["pr", "view", "--help"],
             &[
                 "These --json fields need gh.pull-request.read-linked, and one of them makes the whole read need it:\n  statusCheckRollup (or use gh pr checks NUMBER -R OWNER/REPO), commits, closingIssuesReferences, projectCards, projectItems\n",
+                "--json files warns on stderr if the number listed differs from the reported count.",
                 "--json reviewRequests reports how many requested reviewers it left out.",
                 "--comments shows issue comments only. Use --json reviews for reviews.",
             ],
