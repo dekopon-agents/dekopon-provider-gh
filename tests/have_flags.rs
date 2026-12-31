@@ -2977,7 +2977,7 @@ fn graphql_steps(last: &Value) -> Vec<Value> {
     ]
 }
 
-async fn slurp_pages(last: &Value, silent: bool) -> (u8, String, Vec<u8>) {
+async fn slurp_pages(steps: Vec<Value>, silent: bool) -> (u8, String, Vec<u8>) {
     let mut args =
         Vec::from(["api", "graphql", "-F", "query=@-", "--paginate", "--slurp"].map(str::to_owned));
     if silent {
@@ -2994,8 +2994,6 @@ async fn slurp_pages(last: &Value, silent: bool) -> (u8, String, Vec<u8>) {
         panic!("expected a GraphQL execution proposal")
     };
     assert_eq!(capability.as_str(), "gh.graphql.execute");
-    let mut steps = graphql_steps(last);
-    steps[1]["response"]["headers"]["Retry-After"] = json!("9");
     invoke_with_stdin(
         capability.as_str(),
         input,
@@ -3028,7 +3026,7 @@ async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_en
     assert_eq!(stderr, PAGINATION_HINT);
     assert_eq!(stdout, b"true\n");
 
-    let (status, stderr, stdout) = slurp_pages(&graphql_page(false), false).await;
+    let (status, stderr, stdout) = slurp_pages(graphql_steps(&graphql_page(false)), false).await;
     assert_eq!((status, stderr.as_str()), (0, ""));
     assert_eq!(
         serde_json::from_slice::<Value>(&stdout).unwrap(),
@@ -3037,9 +3035,68 @@ async fn graphql_paginate_advances_the_cursor_for_a_piped_document_and_slurps_en
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn slurp_closes_only_an_open_array_on_http_refusal() {
+    for (http, exit, message) in [
+        (
+            429,
+            75,
+            "HTTP 429: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it.\n",
+        ),
+        (
+            502,
+            3,
+            "HTTP 502: GitHub failed, not your request; running it again may work; GitHub says: upstream failed\n",
+        ),
+    ] {
+        let mut steps = graphql_steps(&json!({"message":"upstream failed"}));
+        steps[1]["response"]["status"] = json!(http);
+        if http == 429 {
+            steps[1]["response"]["headers"]["Retry-After"] = json!("9");
+        }
+        let mut first = steps[0].clone();
+        first["response"] = steps[1]["response"].clone();
+        for (script, silent) in [(vec![first], false), (steps.clone(), true)] {
+            let (status, stderr, stdout) = slurp_pages(script, silent).await;
+            assert_eq!((status, stderr.as_str()), (exit, message));
+            assert!(stdout.is_empty());
+        }
+        let (status, stderr, stdout) = slurp_pages(steps, false).await;
+        assert_eq!((status, stderr.as_str()), (exit, message));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stdout).unwrap(),
+            json!([graphql_page(true)])
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slurp_keeps_both_pages_in_order_when_the_third_connection_drops() {
+    let mut second = graphql_page(true);
+    second["data"]["viewer"]["repositories"]["pageInfo"]["endCursor"] = json!("next");
+    let mut steps = graphql_steps(&second);
+    let mut third = exchange(
+        "/graphql",
+        "POST",
+        json!({"query":PAGE_QUERY,"variables":{"endCursor":"next"}}),
+        Value::Null,
+    );
+    third["response"]["status"] = json!(0);
+    steps.push(third);
+    let (status, stderr, stdout) = slurp_pages(steps, false).await;
+    assert_eq!(
+        (status, stderr.as_str()),
+        (3, "the connection to GitHub failed (protocol)\n")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!([graphql_page(true), second])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn slurp_keeps_ordinary_graphql_errors_but_closes_the_array_before_a_limited_page() {
     let denied = json!({"data":null,"errors":[{"type":"FORBIDDEN","message":"denied"}]});
-    let (status, stderr, stdout) = slurp_pages(&denied, false).await;
+    let (status, stderr, stdout) = slurp_pages(graphql_steps(&denied), false).await;
     assert_eq!(
         (status, stderr.as_str()),
         (3, "GitHub GraphQL: FORBIDDEN: denied\n")
@@ -3054,7 +3111,9 @@ async fn slurp_keeps_ordinary_graphql_errors_but_closes_the_array_before_a_limit
             {"message":"first"},{"type":kind,"message":"limit for sample-login"}
         ]});
         for silent in [false, true] {
-            let (status, stderr, stdout) = slurp_pages(&limited, silent).await;
+            let mut steps = graphql_steps(&limited);
+            steps[1]["response"]["headers"]["Retry-After"] = json!("9");
+            let (status, stderr, stdout) = slurp_pages(steps, silent).await;
             assert_eq!(status, 75);
             assert_eq!(
                 stderr,

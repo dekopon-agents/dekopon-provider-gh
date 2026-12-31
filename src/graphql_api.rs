@@ -275,6 +275,18 @@ fn next_cursor<'a>(
     Ok(Some(cursor))
 }
 
+impl GraphqlRequest {
+    fn request(&self, base: &Base) -> Result<Request, ProviderError> {
+        let body = serde_json::to_value(self).map_err(|_| invalid_input())?;
+        let request =
+            crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
+        if request.body.len() > MAX_BODY {
+            return Err(usage("request exceeds 64 KiB"));
+        }
+        Ok(request)
+    }
+}
+
 pub(crate) fn execute(
     input: Value,
     base: &Base,
@@ -297,41 +309,21 @@ pub(crate) fn execute(
     }
     let mut array_open = false;
     loop {
-        let body = serde_json::to_value(&payload).map_err(|_| invalid_input())?;
-        let request =
-            crate::github_json_request(method::POST, crate::url(base, "/graphql")?, &body)?;
-        if request.body.len() > MAX_BODY {
-            return Err(usage("request exceeds 64 KiB"));
-        }
-        let cursor = crate::graphql::post(&payload.query, request, send, |response| {
+        let read = |response: &Response| {
             let envelope: Value = crate::decode(&response.body)?;
             let reported = envelope["errors"].as_array().map_or(&[][..], Vec::as_slice);
             let errors = envelope
                 .get("errors")
                 .is_some_and(|e| !e.as_array().is_some_and(Vec::is_empty));
-            let page = crate::graphql::check_rate_limit(response, reported).and_then(|()| {
-                if errors {
-                    return Ok(None);
-                }
-                if !envelope["data"].is_object() {
-                    return Err(invalid_response());
-                }
-                if options.paginate {
-                    next_cursor(&envelope["data"], &mut seen)
-                } else {
-                    Ok(None)
-                }
-            });
-            let cursor = match page {
-                Ok(cursor) => cursor,
-                Err(error) => {
-                    if array_open && let Err(cause) = out.write_all(b"]\n") {
-                        return Err(
-                            error.with_context(format!("could not close page array: {cause}"))
-                        );
-                    }
-                    return Err(error);
-                }
+            crate::graphql::check_rate_limit(response, reported)?;
+            let cursor = if errors {
+                None
+            } else if !envelope["data"].is_object() {
+                return Err(invalid_response());
+            } else if options.paginate {
+                next_cursor(&envelope["data"], &mut seen)?
+            } else {
+                None
             };
             let failure = errors.then(|| crate::graphql::reported(reported));
             if let Some(filter) = filter.as_ref().filter(|_| failure.is_none()) {
@@ -348,16 +340,28 @@ pub(crate) fn execute(
                 }
                 out.write_all(&response.body)
                     .map_err(|_| invalid_response())?;
-                if array_open && cursor.is_none() {
-                    out.write_all(b"]").map_err(|_| invalid_response())?;
+                if !array_open || cursor.is_some() {
+                    out.write_all(b"\n").map_err(|_| invalid_response())?;
                 }
-                out.write_all(b"\n").map_err(|_| invalid_response())?;
             }
             if let Some(error) = failure {
                 return Err(error);
             }
+            if array_open && cursor.is_none() {
+                array_open = false;
+                out.write_all(b"]\n").map_err(|_| invalid_response())?;
+            }
             Ok(cursor.map(str::to_owned))
-        })?;
+        };
+        let cursor = payload
+            .request(base)
+            .and_then(|request| crate::graphql::post(&payload.query, request, send, read))
+            .map_err(|error| {
+                if array_open && let Err(cause) = out.write_all(b"]\n") {
+                    return error.with_context(format!("could not close page array: {cause}"));
+                }
+                error
+            })?;
         let Some(cursor) = cursor else { return Ok(()) };
         payload.variables.insert("endCursor".into(), json!(cursor));
     }
@@ -368,6 +372,41 @@ mod tests {
     use super::*;
     use crate::testutil::json_response;
     use dekopon_provider_sdk::provider::Failure;
+
+    #[test]
+    fn native_slurp_streams_before_the_next_request_and_keeps_the_limit_if_the_pipe_breaks() {
+        let base = Base::parse("https://example.invalid/api").unwrap();
+        let page = json!({"data":{"pageInfo":{"hasNextPage":true,"endCursor":"next"}}});
+        let (mut out, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut calls = 0;
+        let error = execute(
+            json!({"query":"{ pageInfo { hasNextPage endCursor } }","paginate":true,"slurp":true}),
+            &base,
+            &mut |request| {
+                calls += 1;
+                crate::testutil::assert_standard_headers(&request);
+                assert_eq!(request.uri, "https://example.invalid/api/graphql");
+                assert_eq!(request.method, "POST");
+                if calls == 1 {
+                    return json_response(200, &page);
+                }
+                let expected = format!("[{page}\n");
+                let mut bytes = vec![0; expected.len()];
+                reader.read_exact(&mut bytes).unwrap();
+                assert_eq!(bytes, expected.as_bytes());
+                reader.shutdown(std::net::Shutdown::Both).unwrap();
+                crate::testutil::response_with_headers(429, &[("Retry-After", "9")], &Value::Null)
+            },
+            &mut out,
+        )
+        .expect_err("rate limit");
+        assert_eq!(calls, 2);
+        assert_eq!(Failure::code(&error).status().get(), 75);
+        assert!(error.message().starts_with(
+            "HTTP 429: GitHub is throttling this login. Wait 9 s before the next request. Every agent on this login shares it. (could not close page array: "
+        ), "{error}");
+    }
 
     #[test]
     fn errors_that_are_not_a_list_of_messages_keep_the_fixed_sentence() {
