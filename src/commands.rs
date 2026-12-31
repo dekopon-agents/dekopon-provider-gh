@@ -809,7 +809,7 @@ const PULL_REQUESTS: &[Leaf] = &[
                 .arg(repo_arg(true))
                 .args(json_args())
                 .after_help(format!(
-                    "{}\n--json reviewRequests reports how many requested reviewers it left out.\n--comments shows issue comments only. Use --json reviews for reviews.\nTry gh pr view 7 -R o/r --comments. Two GETs read up to 100 comments.\n--json commits,latestReviews reads up to 100 of each in one POST after the metadata GET. Check stderr for more.",
+                    "{}\n--json files warns on stderr if the number listed differs from the reported count. One metadata GET and up to 30 file GETs.\n--json reviewRequests reports how many requested reviewers it left out.\n--comments shows issue comments only. Use --json reviews for reviews.\nTry gh pr view 7 -R o/r --comments. Two GETs read up to 100 comments.\n--json commits,latestReviews reads up to 100 of each in one POST after the metadata GET. Check stderr for more.",
                     crate::pr_view::linked_help()
                 ))
         },

@@ -175,12 +175,21 @@ fn read_view(
                     )
                 })
                 .transpose()?;
-            report.value["files"] = json!(file_items(
+            let files = file_items(
                 send,
                 base,
                 &format!("{path}pulls/{}/files?per_page=100", input.number),
-                canonical.as_deref()
-            )?);
+                canonical.as_deref(),
+            )?;
+            if let Some(reported) = pull.changed_files
+                && reported != files.len() as u64
+            {
+                report.add(&format!(
+                    "Listed {}, but the pull request reported {reported}. The list may have changed or be incomplete. Check the current head and list files again with gh pr view {} -R {}/{} --json headRefOid,changedFiles,files. If the counts still differ, report the gap.",
+                    files_phrase(files.len()), input.number, input.owner, input.repo
+                ));
+            }
+            report.value["files"] = Value::Array(files);
         }
         if !fields.is_empty() {
             crate::pr_view::expand(
@@ -1205,11 +1214,55 @@ mod tests {
             } else {
                 let value = result.expect("all reads complete");
                 assert_eq!(value["files"][0]["path"], "src/lib.rs");
+                assert_eq!(
+                    value["note"],
+                    "Listed 1 file, but the pull request reported 3. The list may have changed or be incomplete. Check the current head and list files again with gh pr view 7 -R octo/hello --json headRefOid,changedFiles,files. If the counts still differ, report the gap."
+                );
                 assert_eq!(value["reviews"].as_array().expect("reviews").len(), 2);
                 assert_eq!(value["latestReviews"][0]["state"], "COMMENTED");
                 assert_eq!(value["comments"][0]["author"]["login"], "reviewer");
             }
         }
+    }
+
+    #[test]
+    fn native_view_compares_the_reported_count_with_all_file_pages_together() {
+        let pull = format!("{}/repos/octo/hello/pulls/7", crate::GITHUB_API.as_str());
+        let files = format!("{pull}/files?per_page=100");
+        let next = format!("{files}&page=2");
+        let page =
+            |path| json!([{"filename":path,"status":"modified","additions":1,"deletions":0}]);
+        let mut detail = pull_body(7, "open", false, false);
+        detail["changed_files"] = json!(2);
+        let mut steps = [
+            (pull.as_str(), json_response(200, &detail)),
+            (
+                files.as_str(),
+                response_with_headers(
+                    200,
+                    &[("link", &format!(r#"<{next}>; rel="next""#))],
+                    &page("z"),
+                ),
+            ),
+            (next.as_str(), json_response(200, &page("a"))),
+        ]
+        .into_iter();
+        let result = invoke_with(
+            &capability("gh.pull-request.read"),
+            json!({"owner":"octo","repo":"hello","number":7,"_cli":"files"}),
+            |request| {
+                let (uri, reply) = steps.next().expect("unexpected request");
+                crate::testutil::assert_standard_headers(&request);
+                assert_eq!(request.method, "GET");
+                assert_eq!(request.uri, uri);
+                reply
+            },
+        )
+        .expect("both pages complete");
+        assert_eq!(steps.len(), 0);
+        assert_eq!(result["files"][0]["path"], "z");
+        assert_eq!(result["files"][1]["path"], "a");
+        assert!(result.get("note").is_none());
     }
 
     #[test]

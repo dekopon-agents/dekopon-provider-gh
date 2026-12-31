@@ -4404,6 +4404,83 @@ fn pull_data(mut fields: Value) -> Value {
 const PROJECT_ITEMS: &str = r#"projectItems(first:100,after:$cursor){nodes{project{title} status:fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId name}}} pageInfo{endCursor hasNextPage}}"#;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pull_file_count_warnings_leave_json_and_jq_output_alone() {
+    let mut detail = list_item(7);
+    detail["changed_files"] = json!(3);
+    let get = list_page("/repos/o/r/pulls/7", detail, false);
+    let files = |rows| list_page("/repos/o/r/pulls/7/files?per_page=100", rows, false);
+    let row = json!({"filename":"src/lib.rs","status":"modified","additions":2,"deletions":1});
+    let selected = json!({"files":[{"path":"src/lib.rs","changeType":"MODIFIED","additions":2,"deletions":1}]});
+    let mut args = vec!["pr", "view", "7", "-R", "o/r", "--json", "files"];
+    let steps = vec![get.clone(), files(json!([row]))];
+    let warning = "Listed 1 file, but the pull request reported 3. The list may have changed or be incomplete. Check the current head and list files again with gh pr view 7 -R o/r --json headRefOid,changedFiles,files. If the counts still differ, report the gap.\n";
+    assert_read(&args, steps.clone(), selected.clone(), warning).await;
+    assert_read(
+        &args,
+        vec![
+            list_page("/repos/o/r/pulls/7", list_item(7), false),
+            files(json!([row])),
+        ],
+        selected,
+        "",
+    )
+    .await;
+    let mut empty = list_item(7);
+    empty["changed_files"] = json!(0);
+    assert_read(
+        &args,
+        vec![
+            list_page("/repos/o/r/pulls/7", empty, false),
+            files(json!([])),
+        ],
+        json!({"files":[]}),
+        "",
+    )
+    .await;
+    assert_read(
+        &["pr", "view", "7", "-R", "o/r", "--json", "changedFiles"],
+        vec![get],
+        json!({"changedFiles":3}),
+        "",
+    )
+    .await;
+    args.extend(["--jq", ".files | length"]);
+    assert_read(&args, steps, json!("1\n"), warning).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_files_outnumbering_the_reported_count_keep_the_commits_note() {
+    let mut detail = list_item(7);
+    detail["changed_files"] = json!(1);
+    let steps = vec![
+        list_page("/repos/o/r/pulls/7", detail, false),
+        list_page(
+            "/repos/o/r/pulls/7/files?per_page=100",
+            json!([
+                {"filename":"z","status":"added","additions":1,"deletions":0},
+                {"filename":"a","status":"removed","additions":0,"deletions":2}
+            ]),
+            false,
+        ),
+        pull_query(
+            "commits(first:100){nodes{commit{oid messageBody messageHeadline committedDate authoredDate authors(first:100){nodes{name email user{id login}}}}} pageInfo{hasNextPage}}",
+            pull_data(
+                json!({"commits":{"nodes":[{"commit":{"oid":"a".repeat(40),"authors":{"nodes":[]}}}],"pageInfo":{"hasNextPage":true}}}),
+            ),
+        ),
+    ];
+    assert_read(
+        &["pr", "view", "7", "-R", "o/r", "--json", "files,commits"],
+        steps,
+        json!({"files":[
+            {"path":"z","changeType":"ADDED","additions":1,"deletions":0},
+            {"path":"a","changeType":"DELETED","additions":0,"deletions":2}
+        ],"commits":[{"oid":"a".repeat(40),"authors":[]}]}),
+        "Listed 2 files, but the pull request reported 1. The list may have changed or be incomplete. Check the current head and list files again with gh pr view 7 -R o/r --json headRefOid,changedFiles,files. If the counts still differ, report the gap.\nshowing the first 1 commits; there are more\n",
+    ).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pull_comments_warn_only_when_json_shows_comments_without_reviews() {
     let comments = "comments(first:100,after:$cursor){nodes{id author{login} authorAssociation body createdAt includesCreatedEdit isMinimized minimizedReason reactionGroups{content users{totalCount}} url viewerDidAuthor} pageInfo{endCursor hasNextPage}}";
     let reviews = "reviews(first:100,after:$cursor){nodes{id author{login} authorAssociation submittedAt body state commit{oid} reactionGroups{content users{totalCount}}} pageInfo{endCursor hasNextPage}}";
