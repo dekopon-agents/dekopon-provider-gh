@@ -496,7 +496,11 @@ fn result_key(id: &str, item: &Value) -> Option<String> {
             ])
             .to_string(),
         ),
-        crate::ids::SEARCH_COMMITS => text(&item["sha"]).map(str::to_owned),
+        crate::ids::SEARCH_COMMITS => {
+            let repo = text(&item["repository"]["full_name"])?;
+            let sha = text(&item["sha"])?;
+            Some(json!([repo, sha]).to_string())
+        }
         _ => None,
     }
 }
@@ -532,7 +536,7 @@ fn bounded(value: Value, depth: usize) -> Value {
 mod tests {
     use crate::testutil::{json_response, response_with_headers, scripted, step};
     use crate::{GITHUB_API, ids};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn native_search_keeps_rows_when_the_index_count_exceeds_the_reply() {
@@ -746,6 +750,122 @@ mod tests {
                 json!({"name":"hello","nameWithOwner":"octo/hello"})
             );
         }
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn commit_hit(repo: &str) -> Value {
+        json!({
+            "repository": {"full_name": repo}, "sha": SHA, "commit": {"message": "fix"},
+            "html_url": format!("https://example.test/{repo}/commit/{SHA}")
+        })
+    }
+
+    fn commit_search(
+        limit: usize,
+        mut input: Value,
+        pages: &[(Value, bool)],
+        note: &str,
+    ) -> String {
+        let base = "https://example.test/gh";
+        let settings = serde_json::from_value(json!({"baseUrl":base})).unwrap();
+        input["owner"] = json!("moss");
+        input["query"] = json!(SHA);
+        input["_cliLimit"] = json!(limit);
+        let uri = |page| {
+            format!("{base}/search/commits?q=user%3Amoss%20{SHA}&page={page}&per_page={limit}")
+        };
+        let mut steps = Vec::new();
+        for (index, (items, next)) in pages.iter().enumerate() {
+            let expected = uri(index + 1);
+            let body = json!({"total_count":2,"incomplete_results":false,"items":items});
+            let reply = if *next {
+                let link = format!("<{}>; rel=\"next\"", uri(index + 2));
+                response_with_headers(200, &[("link", &link)], &body)
+            } else {
+                json_response(200, &body)
+            };
+            steps.push(step(move |req| assert_eq!(req.uri, expected), reply));
+        }
+        let mut stdout = Vec::new();
+        let mut send = scripted(steps);
+        let mut calls = 0;
+        crate::report::STDERR.with_borrow_mut(String::clear);
+        crate::typed::SearchCommits::run_with(
+            serde_json::from_value(input).unwrap(),
+            &settings,
+            &mut |req| {
+                calls += 1;
+                send(req)
+            },
+            &mut stdout,
+        )
+        .expect("commit search");
+        assert_eq!(calls, pages.len());
+        crate::report::STDERR.with_borrow(|stderr| assert_eq!(stderr, note));
+        String::from_utf8(stdout).unwrap()
+    }
+
+    #[test]
+    fn native_commit_search_shows_each_repository_for_a_shared_sha() {
+        let stone = commit_hit("moss/stone");
+        let pebble = commit_hit("moss/pebble");
+        let pages = [(json!([stone, pebble]), false)];
+        let run = |input| commit_search(30, input, &pages, "");
+        assert_eq!(
+            run(json!({"_cliOutput":""})),
+            format!("{SHA}\tfix\tmoss/stone\n{SHA}\tfix\tmoss/pebble\n")
+        );
+        let output = run(json!({"_cliOutput":"repository,sha,url"}));
+        let rows: Vec<Value> = serde_json::from_str(&output).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, hit) in rows.iter().zip([stone, pebble]) {
+            assert_eq!(
+                row["repository"]["fullName"],
+                hit["repository"]["full_name"]
+            );
+            assert_eq!(row["sha"], SHA);
+            assert_eq!(row["url"], hit["html_url"]);
+        }
+        assert_eq!(
+            run(json!({"_cliOutput":"repository","_cliJq":".[].repository.fullName"})),
+            "moss/stone\nmoss/pebble\n"
+        );
+    }
+
+    #[test]
+    fn native_commit_search_counts_distinct_pairs_across_pages_before_selecting_fields() {
+        let stone = commit_hit("moss/stone");
+        let pebble = commit_hit("moss/pebble");
+        let mut duplicate = stone.clone();
+        duplicate["html_url"] = json!("https://example.test/duplicate");
+        let pages = [
+            (json!([stone, duplicate]), true),
+            (json!([duplicate, pebble]), false),
+        ];
+        let run = |fields| {
+            let output = commit_search(2, json!({"_cliOutput":fields}), &pages, "");
+            serde_json::from_str::<Value>(&output).unwrap()
+        };
+        assert_eq!(
+            run("url"),
+            json!([{"url":stone["html_url"]},{"url":pebble["html_url"]}])
+        );
+        assert_eq!(run("sha"), json!([{"sha":SHA},{"sha":SHA}]));
+    }
+
+    #[test]
+    fn native_commit_search_stops_at_one_and_reports_the_limit() {
+        let output = commit_search(
+            1,
+            json!({"_cliOutput":"sha"}),
+            &[(json!([commit_hit("moss/stone")]), true)],
+            "showing 1 of 2; -L goes to 100\n",
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap(),
+            json!([{"sha":SHA}])
+        );
     }
 
     #[test]
