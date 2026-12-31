@@ -392,12 +392,53 @@ fn next_cursor<'a>(field: &str, v: &'a Value) -> Result<Option<&'a str>, Provide
     ))
 }
 
+fn ghost() -> Value {
+    json!({"login":"ghost","is_bot":false})
+}
+
+fn bot(login: &str) -> Value {
+    json!({"is_bot":true,"login":format!("app/{login}")})
+}
+
+fn user(v: &Value, id: &Value) -> Value {
+    json!({"is_bot":false,"id":id,"login":v["login"],"name":text(&v["name"])})
+}
+
 fn actor(v: &Value) -> Value {
     if v["id"].is_null() {
-        json!({"is_bot":true,"login":format!("app/{}",text(&v["login"]))})
+        bot(text(&v["login"]))
     } else {
-        json!({"is_bot":false,"id":v["id"],"login":v["login"],"name":text(&v["name"])})
+        user(v, &v["id"])
     }
+}
+
+pub(crate) fn rest_author(v: &Value, fields: &str) -> Value {
+    if !fields.split(',').any(|field| field == "author") {
+        return v["login"]
+            .as_str()
+            .map(|login| json!({"login":login}))
+            .unwrap_or_default();
+    }
+    if v.is_null() {
+        return ghost();
+    }
+    if v["type"] == "Bot" {
+        let login = text(&v["login"]);
+        return bot(login.strip_suffix("[bot]").unwrap_or(login));
+    }
+    user(v, &v["node_id"])
+}
+
+pub(crate) fn rest_labels(v: &Value, fields: &str) -> Vec<Value> {
+    let mut labels = v.as_array().cloned().unwrap_or_default();
+    if fields.split(',').any(|field| field == "labels") {
+        for label in &mut labels {
+            if let Some(id) = label.get("node_id") {
+                label["id"] = id.clone();
+            }
+        }
+    }
+    labels
 }
 
 fn reactions(v: &Value) -> Value {
@@ -412,7 +453,7 @@ fn reactions(v: &Value) -> Value {
 
 fn export(field: &str, v: &Value, report: &mut Report) -> Result<Value, ProviderError> {
     match field {
-        "author" if v.is_null() => return Ok(json!({"login":"ghost","is_bot":false})),
+        "author" if v.is_null() => return Ok(ghost()),
         "author" => return Ok(actor(v)),
         "mergedBy" => return Ok(if v.is_null() { Value::Null } else { actor(v) }),
         "autoMergeRequest" => {

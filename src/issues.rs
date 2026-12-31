@@ -121,7 +121,8 @@ pub(crate) fn read(
         return Err(invalid_response());
     }
     if input.comments || fields.is_some() {
-        let mut report = crate::Report::bounded_row(cli_issue(&issue, &raw)?, fields);
+        let mut report =
+            crate::Report::bounded_row(cli_issue(&issue, &raw, fields.unwrap_or(""))?, fields);
         if fields == Some("") && issue.pull_request.is_some() {
             report.value["isDraft"] = raw["draft"].clone();
         }
@@ -166,7 +167,11 @@ pub(crate) fn is_merged(raw: &Value) -> bool {
     !raw["pull_request"]["merged_at"].is_null()
 }
 
-pub(crate) fn cli_issue(issue: &RawIssue, raw: &Value) -> Result<Value, ProviderError> {
+pub(crate) fn cli_issue(
+    issue: &RawIssue,
+    raw: &Value,
+    fields: &str,
+) -> Result<Value, ProviderError> {
     let title = marked_text(&issue.title, MAX_TITLE_OUT_BYTES);
     let body = marked_optional(issue.body.as_deref(), MAX_PR_BODY_OUT_BYTES);
     let state = if is_merged(raw) {
@@ -179,11 +184,11 @@ pub(crate) fn cli_issue(issue: &RawIssue, raw: &Value) -> Result<Value, Provider
     Ok(json!({
         "number": issue.number, "title": title, "body": body,
         "state": state,
-        "author": raw["user"]["login"].as_str().map(|login| json!({"login": login})),
+        "author": crate::pr_view::rest_author(&raw["user"], fields),
         "assignees": raw["assignees"].as_array().map(|users| users.iter()
             .filter_map(|user| user["login"].as_str().map(|login| json!({"login": login})))
             .collect::<Vec<_>>()).unwrap_or_default(),
-        "labels": raw["labels"].as_array().cloned().unwrap_or_default(),
+        "labels": crate::pr_view::rest_labels(&raw["labels"], fields),
         "closedAt": raw["closed_at"], "createdAt": timestamp(&issue.created_at)?,
         "updatedAt": timestamp(&issue.updated_at)?, "url": raw["html_url"],
     }))
@@ -222,7 +227,7 @@ pub(crate) fn list(
             |raw| {
                 let issue = serde_json::from_value::<RawIssue>(raw.clone())
                     .map_err(|_| invalid_response())?;
-                cli_issue(&issue, &raw)
+                cli_issue(&issue, &raw, fields)
             },
         )?;
         return Ok(items.repository(

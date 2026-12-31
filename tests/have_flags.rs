@@ -4911,7 +4911,10 @@ async fn direct_pull_reads_with_comments_keep_all_labels() {
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_filtered_pull_lists_keep_the_matching_label_beyond_twenty() {
     let mut row = list_item(7);
-    row["labels"] = json!(pull_labels());
+    row["user"] = json!({"type":"Bot","login":"builder[bot]","id":11});
+    let mut labels = pull_labels();
+    labels[0] = json!({"name":"ready","id":42,"node_id":"L9"});
+    row["labels"] = json!(labels);
     let page = list_page(
         "/repos/o/r/pulls?state=open&page=1&per_page=20",
         json!([row]),
@@ -4925,7 +4928,11 @@ async fn direct_filtered_pull_lists_keep_the_matching_label_beyond_twenty() {
     .await;
     assert_eq!((exit, stderr.as_str()), (0, ""));
     let result: Value = serde_json::from_slice(&stdout).unwrap();
-    assert_eq!(result["pullRequests"][0]["labels"], json!(pull_labels()));
+    assert_eq!(
+        result["pullRequests"][0]["author"],
+        json!({"login":"builder[bot]"})
+    );
+    assert_eq!(result["pullRequests"][0]["labels"], json!(labels));
     assert!(result.get("note").is_none());
 }
 

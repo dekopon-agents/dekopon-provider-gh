@@ -158,7 +158,7 @@ fn read_view(
     let (pull, raw, classic) =
         fetch_pull_with_raw(send, base, &input.owner, &input.repo, input.number)?;
     if input.comments || input.cli.is_some() {
-        let mut report = crate::Report::from(cli_pull(&pull, &raw)?);
+        let mut report = crate::Report::from(cli_pull(&pull, &raw, "")?);
         let path = format!(
             "/repos/{}/{}/",
             percent_encode(&input.owner),
@@ -350,7 +350,7 @@ fn next_file_page(
     Ok(next)
 }
 
-pub(crate) fn cli_pull(pull: &RawPull, raw: &Value) -> Result<Value, ProviderError> {
+pub(crate) fn cli_pull(pull: &RawPull, raw: &Value, fields: &str) -> Result<Value, ProviderError> {
     let title = marked_text(&pull.title, MAX_TITLE_OUT_BYTES);
     let body = marked_optional(pull.body.as_deref(), MAX_PR_BODY_OUT_BYTES);
     let state = if pull.merged.unwrap_or(false) || !raw["merged_at"].is_null() {
@@ -373,8 +373,9 @@ pub(crate) fn cli_pull(pull: &RawPull, raw: &Value) -> Result<Value, ProviderErr
     };
     Ok(json!({
         "number": pull.number, "title": title, "body": body, "state": state,
-        "author": raw["user"]["login"].as_str().map(|login| json!({"login": login})),
-        "assignees": users("assignees"), "labels": raw["labels"].as_array().cloned().unwrap_or_default(),
+        "author": crate::pr_view::rest_author(&raw["user"], fields),
+        "assignees": users("assignees"),
+        "labels": crate::pr_view::rest_labels(&raw["labels"], fields),
         "baseRefName": pull.base.name, "baseRefOid": pull.base.sha,
         "headRefName": pull.head.name, "headRefOid": pull.head.sha,
         "isDraft": pull.draft, "closedAt": raw["closed_at"], "mergedAt": raw["merged_at"],
@@ -473,7 +474,7 @@ pub(crate) fn list(
                 if !is_sha(&pull.head.sha) || !is_sha(&pull.base.sha) {
                     return Err(invalid_response());
                 }
-                cli_pull(&pull, &raw)
+                cli_pull(&pull, &raw, fields)
             },
         )?;
         return Ok(items.repository(
