@@ -703,6 +703,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
             &[
                 "--json has no reviewRequests, reviews or reviewDecision; the review query in gh api --help has them.",
                 "With --search or --app, --json cannot return headRefName, headRefOid, baseRefName, baseRefOid. Use gh pr view 7 -R o/r --json headRefName (one GET).",
+                "-S is:merged",
                 "At most 100; 30 if omitted",
                 "Filter the JSON with a jq expression",
             ],
@@ -753,7 +754,7 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         ),
         (
             &["issue", "list", "--help"],
-            &["At most 100; 30 if omitted"],
+            &["At most 100; 30 if omitted", "-S is:closed"],
         ),
         (&["repo", "list", "--help"], &["At most 100; 30 if omitted"]),
         (

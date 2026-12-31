@@ -4311,6 +4311,91 @@ async fn only_search_backed_pull_lists_refuse_branch_fields_before_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pull_list_search_keeps_merged_terms_without_adding_open() {
+    let mut item = list_item(7);
+    item["state"] = json!("closed");
+    item["pull_request"] = json!({"merged_at":"2026-01-02T00:00:00Z"});
+    let words = "x".repeat(512 - " state:merged".len());
+    for (query, encoded, flags) in [
+        ("is:merged", "is%3Amerged", &[][..]),
+        (
+            &format!("{words} state:merged"),
+            &format!("{words}%20state%3Amerged"),
+            &["-s", "open"],
+        ),
+        ("merged:>=2026-01-01", "merged%3A%3E%3D2026-01-01", &[]),
+        ("fix", "fix", &["--state", "all"]),
+    ] {
+        let mut args = vec![
+            "pr",
+            "list",
+            "-R",
+            "o/r",
+            "--search",
+            query,
+            "--json",
+            "number,state",
+        ];
+        args.extend_from_slice(flags);
+        let page = list_page(
+            &format!("/search/issues?q={encoded}%20repo%3Ao%2Fr%20is%3Apr&page=1&per_page=30"),
+            json!({"total_count":1,"incomplete_results":false,"items":[item]}),
+            false,
+        );
+        assert_read(
+            &args,
+            vec![page],
+            json!([{"number":7,"state":"MERGED"}]),
+            "",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_list_search_distinguishes_closed_terms_from_quoted_text() {
+    for (query, encoded, state, suffix) in [
+        ("bug is:closed", "bug%20is%3Aclosed", "closed", ""),
+        ("state:closed", "state%3Aclosed", "closed", ""),
+        ("closed:2026-01-02", "closed%3A2026-01-02", "closed", ""),
+        (
+            r#""how it is:closed today""#,
+            "%22how%20it%20is%3Aclosed%20today%22",
+            "open",
+            "%20is%3Aopen",
+        ),
+    ] {
+        let mut item = list_item(8);
+        item["state"] = json!(state);
+        let page = list_page(
+            &format!(
+                "/search/issues?q={encoded}%20repo%3Ao%2Fr%20is%3Aissue{suffix}&page=1&per_page=30"
+            ),
+            json!({"total_count":1,"incomplete_results":false,"items":[item]}),
+            false,
+        );
+        assert_read(
+            &[
+                "issue",
+                "list",
+                "-R",
+                "o/r",
+                "-S",
+                query,
+                "--json",
+                "number",
+                "--jq",
+                ".[].number",
+            ],
+            vec![page],
+            json!("8\n"),
+            "",
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pull_lists_distinguish_a_merge_time_from_null_and_an_omission_in_one_search() {
     let time = "2026-01-02T00:00:00Z";
     for (state, pull, expected, note) in [
