@@ -47,6 +47,7 @@ pub(crate) enum ActionError {
     NotFoundOrNotAccessible,
     Incomplete,
     RunFailed,
+    JobFailed(JobId),
 }
 impl From<ActionError> for ProviderError {
     fn from(value: ActionError) -> Self {
@@ -59,6 +60,9 @@ impl From<ActionError> for ProviderError {
                 "Actions results are incomplete; inspect coverage",
             ),
             ActionError::RunFailed => ("run-failed", "the selected run attempt did not succeed"),
+            ActionError::JobFailed(job) => {
+                return Self::new("run-failed", format!("job {job} did not succeed"));
+            }
         };
         Self::new(code, message)
     }
@@ -67,7 +71,7 @@ impl From<ActionError> for ProviderError {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct RunId(pub(crate) u64);
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(transparent)]
 pub(crate) struct JobId(pub(crate) u64);
 #[derive(Clone, Copy, Deserialize)]
@@ -1139,6 +1143,28 @@ fn annotations(
     Ok((result, coverage))
 }
 
+fn view_failure(run: &Value, job: Option<JobId>, output: Option<&str>) -> Option<ActionError> {
+    let (target, failure) = match (output, job) {
+        (Some(""), Some(id)) => (&run["jobs"][0], ActionError::JobFailed(id)),
+        (Some(""), None) => (run, ActionError::RunFailed),
+        (Some(_), _) => return None,
+        (None, _) => {
+            return (run["status"] == "completed"
+                && !matches!(
+                    run["conclusion"].as_str(),
+                    Some("success" | "neutral" | "skipped")
+                ))
+            .then_some(ActionError::RunFailed);
+        }
+    };
+    (target["status"] == "completed"
+        && matches!(
+            target["conclusion"].as_str(),
+            Some("failure" | "timed_out" | "startup_failure" | "action_required")
+        ))
+    .then_some(failure)
+}
+
 pub(crate) fn execute(
     id: &str,
     input: Value,
@@ -1152,6 +1178,7 @@ pub(crate) fn execute(
         .map(str::to_owned);
     let verbose = input["verbose"] == true;
     let exit = input["exitStatus"] == true;
+    let job = input["job"].as_u64().map(JobId);
     let report = if id == crate::ids::RUN_LIST {
         list(input, base, send)?
     } else {
@@ -1167,16 +1194,16 @@ pub(crate) fn execute(
         ),
         None => None,
     };
-    let incomplete = value["coverage"]["incomplete"] == true;
-    let failed = exit
-        && value["status"] == "completed"
-        && ![json!("success"), json!("neutral"), json!("skipped")].contains(&value["conclusion"]);
+    let failure = if value["coverage"]["incomplete"] == true {
+        Some(ActionError::Incomplete)
+    } else if exit {
+        view_failure(value, job, selection.as_deref())
+    } else {
+        None
+    };
     report.write(id, out, rendered.as_deref())?;
-    if incomplete {
-        return Err(ActionError::Incomplete.into());
-    }
-    if failed {
-        return Err(ActionError::RunFailed.into());
+    if let Some(error) = failure {
+        return Err(error.into());
     }
     Ok(())
 }
@@ -1389,7 +1416,7 @@ pub(crate) fn view_args(command: Command) -> Command {
         .arg(boolean("log-failed", None).help("Print plain log lines for unsuccessful jobs only").conflicts_with_all(["json", "verbose", "exit-status"]))
         .arg(Arg::new("log-cursor").long("log-cursor").value_name("CURSOR").help("Read earlier lines for one job with the same log flag and the cursor from stderr"))
         .arg(boolean("verbose", Some('v')))
-        .arg(boolean("exit-status", None))
+        .arg(boolean("exit-status", None).help("In text, exit 1 if the selected job (--job) or otherwise the run attempt failed, timed out, failed to start, or requires action. Successful JSON and jq reads exit 0."))
         .args(crate::commands::json_args())
 }
 pub(crate) fn dispatch(
@@ -1522,6 +1549,7 @@ mod tests {
             ),
             (ActionError::Incomplete, "incomplete-results", 3),
             (ActionError::RunFailed, "run-failed", 1),
+            (ActionError::JobFailed(JobId(11)), "run-failed", 1),
         ] {
             let error: ProviderError = variant.into();
             assert_eq!(error.code(), code);
