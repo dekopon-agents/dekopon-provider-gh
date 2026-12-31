@@ -1135,7 +1135,7 @@ fn component_list_json_is_an_array_with_nested_logins_and_nulls()
     assert_eq!(output.status, 0, "{}", output.stderr);
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout)?,
-        json!([{"author":{"login":"octo"},"number":7,"closedAt":null}])
+        json!([{"author":{"login":"octo","is_bot":false,"id":null,"name":""},"number":7,"closedAt":null}])
     );
     let words = ["pr", "list", "-R", "octo/hello"];
     let CommandRunOutcome::Proposed { input, .. } =
@@ -1181,7 +1181,7 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             "gh.pull-request.list",
             "/repos/octo/hello/pulls?state=open&page=1&per_page=30",
             json!([pr]),
-            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo"},"baseRefOid":"b".repeat(40),"body":null,"closedAt":null,"headRefName":"topic","isDraft":true,"labels":[{"name":"ready"}],"state":"OPEN","url":"https://web.example/octo/hello/pull/7"}]),
+            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo","is_bot":false,"id":null,"name":""},"baseRefOid":"b".repeat(40),"body":null,"closedAt":null,"headRefName":"topic","isDraft":true,"labels":[{"name":"ready"}],"state":"OPEN","url":"https://web.example/octo/hello/pull/7"}]),
         ),
         (
             &[
@@ -1196,7 +1196,7 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             "gh.issue.read",
             "/repos/octo/hello/issues/9",
             issue.clone(),
-            json!({"assignees":[{"login":"dev"}],"author":{"login":"octo"},"body":"details","closedAt":"2026-01-02T00:00:00Z","labels":[{"name":"bug"}],"state":"CLOSED","url":"https://web.example/octo/hello/issues/9"}),
+            json!({"assignees":[{"login":"dev"}],"author":{"login":"octo","is_bot":false,"id":null,"name":""},"body":"details","closedAt":"2026-01-02T00:00:00Z","labels":[{"name":"bug"}],"state":"CLOSED","url":"https://web.example/octo/hello/issues/9"}),
         ),
         (
             &["pr", "view", "7", "-R", "octo/hello"],
@@ -1237,7 +1237,7 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             "gh.issue.list",
             "/repos/octo/hello/issues?state=open&page=1&per_page=100",
             json!([issue.clone()]),
-            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo"},"body":"details","closedAt":"2026-01-02T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","labels":[{"name":"bug"}],"number":9,"state":"CLOSED","title":"Fix","updatedAt":"2026-01-02T00:00:00Z","url":"https://web.example/octo/hello/issues/9"}]),
+            json!([{"assignees":[{"login":"dev"}],"author":{"login":"octo","is_bot":false,"id":null,"name":""},"body":"details","closedAt":"2026-01-02T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","labels":[{"name":"bug"}],"number":9,"state":"CLOSED","title":"Fix","updatedAt":"2026-01-02T00:00:00Z","url":"https://web.example/octo/hello/issues/9"}]),
         ),
         (
             &["issue", "list", "-R", "octo/hello"],
@@ -1248,31 +1248,7 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
         ),
     ];
     for (words, id, path, response, expected) in cases {
-        let CommandRunOutcome::Proposed {
-            capability, input, ..
-        } = provider::command::<Gh>(
-            &words
-                .iter()
-                .map(|word| (*word).to_owned())
-                .collect::<Vec<_>>(),
-            false,
-        )
-        else {
-            panic!("must propose {words:?}")
-        };
-        assert_eq!(capability.as_str(), *id);
-        let output = scripted_component_get(
-            Response {
-                status: 200,
-                headers: vec![],
-                body: response.to_string().into_bytes(),
-            },
-            id,
-            input,
-            path,
-        )?;
-        assert_eq!(output.status, 0, "{words:?}: {}", output.stderr);
-        assert_eq!(output.stderr, "", "{words:?}");
+        let output = command_get(words, id, path, response)?;
         if expected.is_string() {
             assert_eq!(output.stdout, expected.as_str().expect("text").as_bytes());
         } else {
@@ -1283,6 +1259,159 @@ fn component_pr_and_issue_fields_render_command_shapes() -> Result<(), Box<dyn s
             );
         }
     }
+    Ok(())
+}
+
+fn command_get(
+    words: &[&str],
+    id: &str,
+    path: &str,
+    response: &Value,
+) -> Result<dekopon_provider_sdk_testkit::ComponentOutput, Box<dyn std::error::Error>> {
+    let CommandRunOutcome::Proposed {
+        capability, input, ..
+    } = provider::command::<Gh>(
+        &words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>(),
+        false,
+    )
+    else {
+        panic!("must propose {words:?}")
+    };
+    assert_eq!(capability.as_str(), id);
+    let output = scripted_component_get(
+        Response {
+            status: 200,
+            headers: vec![],
+            body: response.to_string().into_bytes(),
+        },
+        id,
+        input,
+        path,
+    )?;
+    assert_eq!(output.status, 0, "{words:?}: {}", output.stderr);
+    assert_eq!(output.stderr, "", "{words:?}");
+    Ok(output)
+}
+
+fn identity_rows() -> Value {
+    let row = |number: u32, user: Value| {
+        json!({
+            "number":number,"id":number,"title":"Fix","state":"open","user":user,
+            "labels":[{"id":42,"node_id":"L9","name":"ready"}],
+            "head":{"ref":"topic","sha":"a".repeat(40)},"base":{"ref":"main","sha":"b".repeat(40)},
+            "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"
+        })
+    };
+    json!([
+        row(
+            7,
+            json!({"type":"Bot","login":"builder[bot]","id":11,"node_id":"B1"})
+        ),
+        row(
+            8,
+            json!({"type":"User","login":"dev","id":12,"node_id":"U7"})
+        ),
+        row(9, Value::Null)
+    ])
+}
+
+#[test]
+fn component_lists_and_issue_view_keep_author_and_label_identities()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rows = identity_rows();
+    let authors = [
+        json!({"login":"app/builder","is_bot":true}),
+        json!({"login":"dev","is_bot":false,"id":"U7","name":""}),
+        json!({"login":"ghost","is_bot":false}),
+    ];
+    let view = command_get(
+        &["pr", "view", "7", "-R", "o/r", "--json", "labels"],
+        "gh.pull-request.read",
+        "/repos/o/r/pulls/7",
+        &rows[0],
+    )?;
+    let view: Value = serde_json::from_slice(&view.stdout)?;
+    let label_id = &view["labels"][0]["id"];
+    assert_eq!(label_id, "L9");
+    let check = |row: &Value, author: &Value| {
+        assert_eq!(&row["labels"][0]["id"], label_id);
+        assert_eq!(row["labels"][0]["name"], "ready");
+        assert_eq!(&row["author"], author);
+    };
+    for (row, author) in rows.as_array().unwrap().iter().zip(&authors) {
+        let number = row["number"].to_string();
+        let output = command_get(
+            &[
+                "issue",
+                "view",
+                &number,
+                "-R",
+                "o/r",
+                "--json",
+                "author,labels",
+            ],
+            "gh.issue.read",
+            &format!("/repos/o/r/issues/{number}"),
+            row,
+        )?;
+        check(&serde_json::from_slice(&output.stdout)?, author);
+    }
+    let search = json!({"total_count":3,"incomplete_results":false,"items":rows});
+    for (area, id, plain, labeled, searched) in [
+        (
+            "pr",
+            "gh.pull-request.list",
+            "/repos/o/r/pulls?state=open&page=1&per_page=30",
+            "/repos/o/r/pulls?state=open&page=1&per_page=100",
+            "/search/issues?q=fix%20repo%3Ao%2Fr%20is%3Apr%20is%3Aopen&page=1&per_page=30",
+        ),
+        (
+            "issue",
+            "gh.issue.list",
+            "/repos/o/r/issues?state=open&page=1&per_page=100",
+            "/repos/o/r/issues?state=open&labels=ready&page=1&per_page=100",
+            "/search/issues?q=fix%20repo%3Ao%2Fr%20is%3Aissue%20is%3Aopen&page=1&per_page=30",
+        ),
+    ] {
+        for (filters, path, reply) in [
+            (vec![], plain, &rows),
+            (vec!["--label", "ready"], labeled, &rows),
+            (vec!["--search", "fix"], searched, &search),
+        ] {
+            let mut words = vec![area, "list", "-R", "o/r", "--json", "author,labels"];
+            words.extend(filters);
+            let output = command_get(&words, id, path, reply)?;
+            let result: Vec<Value> = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(result.len(), authors.len());
+            for (row, author) in result.iter().zip(&authors) {
+                check(row, author);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn component_jq_selects_only_the_bot_pull_request() -> Result<(), Box<dyn std::error::Error>> {
+    let output = command_get(
+        &[
+            "pr",
+            "list",
+            "-R",
+            "o/r",
+            "--json",
+            "number,author",
+            "-q",
+            ".[] | select(.author.is_bot) | .number",
+        ],
+        "gh.pull-request.list",
+        "/repos/o/r/pulls?state=open&page=1&per_page=30",
+        &identity_rows(),
+    )?;
+    assert_eq!(output.stdout, b"7\n");
     Ok(())
 }
 

@@ -252,11 +252,11 @@ pub(crate) fn run(
         if let crate::RepositoryList::PullRequests = kind {
             let pull = serde_json::from_value::<crate::pulls::RawPull>(raw.clone())
                 .map_err(|_| invalid_response())?;
-            return crate::pulls::cli_pull(&pull, &raw);
+            return crate::pulls::cli_pull(&pull, &raw, fields);
         }
         let issue = serde_json::from_value::<crate::issues::RawIssue>(raw.clone())
             .map_err(|_| invalid_response())?;
-        let mut row = crate::issues::cli_issue(&issue, &raw)?;
+        let mut row = crate::issues::cli_issue(&issue, &raw, fields)?;
         if pr {
             row["isDraft"] = raw["draft"].clone();
             let merged_at = raw["pull_request"].get("merged_at");
