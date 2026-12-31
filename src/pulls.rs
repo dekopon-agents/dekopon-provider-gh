@@ -1071,7 +1071,8 @@ pub(crate) fn status(
             let row = json!({"name":name,"state":state,"bucket":bucket,"description":"",
             "workflow":workflow_name,"event":event,"link":check_detail(&run["details_url"]),
             "startedAt":started,"completedAt":completed});
-            let key = format!("run:{name}:{workflow_name}:{event}");
+            let app_id = run["app"]["id"].as_u64();
+            let key = format!("run:{app_id:?}:{name}:{workflow_name}:{event}");
             keep_latest(&mut unique, key, row);
         }
         for status in status_rows {
@@ -1630,10 +1631,6 @@ mod tests {
 
     #[test]
     fn native_checks_return_the_verdict_only_for_text_even_when_jq_selects_a_failing_check() {
-        use dekopon_provider_sdk::{
-            CommandRunOutcome,
-            provider::{self, Failure},
-        };
         let head = "a".repeat(40);
         for flags in [
             &[][..],
@@ -1645,23 +1642,7 @@ mod tests {
                 ("in_progress", "", "pending", 8),
                 ("completed", "success", "pass", 0),
             ] {
-                let mut argv = vec!["pr", "checks", "7", "-R", "octo/hello"];
-                argv.extend_from_slice(flags);
-                let CommandRunOutcome::Proposed {
-                    capability, input, ..
-                } = provider::command::<crate::Gh>(
-                    &argv.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-                    false,
-                )
-                else {
-                    panic!("checks argv must propose");
-                };
-                assert_eq!(capability.as_str(), "gh.pull-request.status");
-                let typed = serde_json::from_value::<crate::typed::PrStatusInput>(input)
-                    .expect("proposed input must pass typed validation");
-                let mut stdout = Vec::new();
-                let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-                let mut send = counted_script(
+                let (exit, _, stdout) = check_output(
                     checks_steps(
                         json!({"total_count":1,"check_runs":[{
                         "id":1,"name":"external-ci","status":status,
@@ -1670,20 +1651,9 @@ mod tests {
                         json!({"sha":head,"total_count":0,"statuses":[]}),
                         json!({"total_count":0,"workflow_runs":[]}),
                     ),
-                    calls.clone(),
+                    4,
+                    flags,
                 );
-                let result = crate::typed::PrStatus::run_with(
-                    typed,
-                    &serde_json::from_value(json!({})).expect("default settings"),
-                    &mut send,
-                    &mut stdout,
-                );
-                let exit = result
-                    .err()
-                    .map(|error| Failure::code(&error).status().get())
-                    .unwrap_or(0);
-                let stdout = String::from_utf8(stdout).expect("UTF-8 output");
-                assert_eq!(calls.get(), 4);
                 if flags.contains(&"-q") {
                     assert_eq!(exit, 0);
                     assert_eq!(stdout, format!("{bucket}\n"));
@@ -1702,6 +1672,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_checks_keep_the_latest_build_per_app() {
+        let steps = |second_app, reverse| {
+            let mut runs = [
+                json!({"id":11,"name":"build","status":"completed","conclusion":"failure",
+                    "app":{"id":21},"check_suite":{"id":31},
+                    "started_at":"2026-08-10T00:00:00Z","completed_at":"2026-08-10T00:03:00Z",
+                    "details_url":"https://ci.example.invalid/11"}),
+                json!({"id":12,"name":"build","status":"completed","conclusion":"success",
+                    "app":{"id":second_app},"check_suite":{"id":32},
+                    "started_at":"2026-08-10T00:01:00Z","completed_at":"2026-08-10T00:04:00Z",
+                    "details_url":"https://ci.example.invalid/12"}),
+            ];
+            if reverse {
+                runs.reverse();
+            }
+            checks_steps(
+                json!({"total_count":2,"check_runs":runs}),
+                json!({"sha":"a".repeat(40),"total_count":0,"statuses":[]}),
+                json!({"total_count":0,"workflow_runs":[]}),
+            )
+        };
+        let fail = "build\tfail\t3m0s\thttps://ci.example.invalid/11\t\n";
+        let pass = "build\tpass\t3m0s\thttps://ci.example.invalid/12\t\n";
+        for reverse in [false, true] {
+            let (exit, _, stdout) = check_output(steps(21, reverse), 4, &[]);
+            assert_eq!(stdout, pass);
+            assert_eq!(exit, 0);
+
+            let (exit, _, stdout) = check_output(steps(22, reverse), 4, &[]);
+            assert_eq!(stdout, format!("{fail}{pass}"));
+            assert_eq!(exit, 1);
+        }
+
+        let fields = "name,bucket,link";
+        let (exit, _, stdout) = check_output(steps(22, false), 4, &["--json", fields]);
+        assert_eq!(exit, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+            json!([
+                {"name":"build","bucket":"fail","link":"https://ci.example.invalid/11"},
+                {"name":"build","bucket":"pass","link":"https://ci.example.invalid/12"}
+            ])
+        );
+        let filter = r#".[] | select(.bucket == "fail") | .link"#;
+        let (exit, _, stdout) =
+            check_output(steps(22, false), 4, &["--json", fields, "--jq", filter]);
+        assert_eq!(exit, 0);
+        assert_eq!(stdout, "https://ci.example.invalid/11\n");
+
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let output = invoke_with(
+            &capability("gh.pull-request.status"),
+            checks_input(),
+            counted_script(steps(22, false), calls.clone()),
+        )
+        .expect("checks collection succeeds");
+        assert_eq!(calls.get(), 4);
+        let rows = output["checks"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["state"], "FAILURE");
+        assert_eq!(rows[0]["link"], "https://ci.example.invalid/11");
+        assert_eq!(rows[1]["state"], "SUCCESS");
+        assert_eq!(rows[1]["link"], "https://ci.example.invalid/12");
     }
 
     #[test]
@@ -1867,12 +1903,25 @@ mod tests {
     fn check_output(
         steps: Vec<crate::testutil::Step>,
         calls: usize,
-        fields: &str,
+        flags: &[&str],
     ) -> (u8, String, String) {
-        use dekopon_provider_sdk::provider::Failure;
+        use dekopon_provider_sdk::{
+            CommandRunOutcome,
+            provider::{self, Failure},
+        };
 
-        let mut input = checks_input();
-        input["_cliOutput"] = json!(fields);
+        let mut argv = vec!["pr", "checks", "7", "-R", "octo/hello"];
+        argv.extend_from_slice(flags);
+        let CommandRunOutcome::Proposed {
+            capability, input, ..
+        } = provider::command::<crate::Gh>(
+            &argv.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            false,
+        )
+        else {
+            panic!("checks argv must propose");
+        };
+        assert_eq!(capability.as_str(), "gh.pull-request.status");
         let mut stdout = Vec::new();
         let seen = std::rc::Rc::new(std::cell::Cell::new(0));
         let result = crate::typed::PrStatus::run_with(
@@ -1916,7 +1965,7 @@ mod tests {
                 json_response(200, &second),
             ),
         );
-        let (exit, message, stdout) = check_output(steps, 3, "");
+        let (exit, message, stdout) = check_output(steps, 3, &[]);
         assert_eq!(exit, 75);
         assert_eq!(
             message,
@@ -2011,7 +2060,7 @@ mod tests {
             json!({"sha":"c".repeat(40),"total_count":0,"statuses":[]}),
             json!({"total_count":0,"workflow_runs":[]}),
         );
-        let (exit, message, stdout) = check_output(steps, 3, "name");
+        let (exit, message, stdout) = check_output(steps, 3, &["--json", "name"]);
         assert_eq!(exit, 3);
         assert_eq!(message, "endpoint returned an invalid resource");
         assert!(stdout.is_empty());
@@ -2031,7 +2080,7 @@ mod tests {
                 steps[2].reply =
                     response_with_headers(200, &[("link", "<next>; rel=\"next\"")], &statuses);
             }
-            let (exit, message, stdout) = check_output(steps, 3, "");
+            let (exit, message, stdout) = check_output(steps, 3, &[]);
             assert_eq!(exit, 3);
             assert_eq!(
                 message,
@@ -2051,7 +2100,7 @@ mod tests {
             json!({"sha":"a".repeat(40),"total_count":1,"statuses":[{"state":"success","context":"ci","target_url":long,"description":long}]}),
             json!({"total_count":0,"workflow_runs":[]}),
         );
-        let (exit, message, stdout) = check_output(steps, 4, "name,description,link");
+        let (exit, message, stdout) = check_output(steps, 4, &["--json", "name,description,link"]);
         assert_eq!((exit, message.as_str()), (0, ""));
         assert_eq!(
             serde_json::from_str::<Value>(&stdout).unwrap(),
