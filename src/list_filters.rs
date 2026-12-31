@@ -128,7 +128,7 @@ pub(crate) fn run(
             input.repo,
             if pr { "pr" } else { "issue" }
         ));
-        if state != "all" {
+        if crate::qualifiers::include_state(state, input.search.as_deref()) {
             q.push_str(&format!(" is:{state}"));
         }
         if pr && let Some(author) = &input.author {

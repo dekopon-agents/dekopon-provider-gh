@@ -23,6 +23,7 @@ jaq-std = { version = "=3.0.4", default-features = false, features = ["format", 
 schemars = "=1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
+shlex = "2.0.1"
 time = { version = "=0.3.55", features = ["parsing"] }
 regex = "1.12.3"
 

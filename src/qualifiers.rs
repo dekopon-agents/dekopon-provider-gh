@@ -1025,7 +1025,13 @@ pub(crate) fn args(command: &str) -> Vec<Arg> {
                 | Kind::Project
                 | Kind::Reviewer
                 | Kind::App => arg,
-                Kind::Search => arg.help(query_help()),
+                Kind::Search => {
+                    let example = if command == "pr list" { "is:merged" } else { "is:closed" };
+                    arg.help(format!(
+                        "{}. A search like -S {example} overrides the open default even with -s open.",
+                        query_help()
+                    ))
+                }
             };
             if field.repeat {
                 arg = arg.action(ArgAction::Append).value_delimiter(',');
@@ -1233,6 +1239,22 @@ fn token(value: &str, kind: Kind) -> bool {
     }
 }
 
+pub(crate) fn include_state(state: &str, search: Option<&str>) -> bool {
+    match state {
+        "all" => false,
+        "open" => !search.and_then(shlex::split).is_some_and(|terms| {
+            terms.iter().any(|term| {
+                matches!(
+                    term.as_str(),
+                    "is:closed" | "is:merged" | "state:closed" | "state:merged"
+                ) || term.starts_with("closed:")
+                    || term.starts_with("merged:")
+            })
+        }),
+        _ => true,
+    }
+}
+
 fn validate(command: &str, input: &Value) -> Result<(), ValidationError> {
     if command == "search prs" && input["locked"] == false {
         return Err(ValidationError::UnlockedPulls);
@@ -1333,7 +1355,9 @@ fn validate(command: &str, input: &Value) -> Result<(), ValidationError> {
         return Ok(());
     }
     if list_search || !terms.is_empty() {
-        if let Some(state) = input["state"].as_str().filter(|state| *state != "all") {
+        if let Some(state) = input["state"].as_str()
+            && include_state(state, input["search"].as_str())
+        {
             let prefix = if list { "is" } else { "state" };
             bytes += prefix.len() + 1 + state.len() + usize::from(bytes != 0);
         }
