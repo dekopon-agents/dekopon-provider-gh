@@ -1130,44 +1130,155 @@ async fn view_flags_and_all_aliases_propose_and_execute_without_extra_authority(
         assert_eq!(v["runs"][0]["attempt"], 2);
         assert_eq!(v["coverage"]["incomplete"], false);
     }
-    for flags in [
-        vec![
-            "--attempt",
-            "1",
-            "--job",
-            "11",
-            "--verbose",
-            "--exit-status",
-        ],
-        vec!["-a", "1", "-j", "11", "-v", "--exit-status"],
+    for (attempt, flags) in [
+        (1, &["--attempt", "1", "--job", "11", "--verbose"][..]),
+        (1, &["-a", "1", "-j", "11", "-v"]),
+        (2, &["--job", "11", "--verbose"]),
+        (2, &["-j", "11", "-v"]),
     ] {
-        let args = [vec!["run", "view", "7", "-R", "octo/hello"], flags]
-            .concat()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let CommandRunOutcome::Proposed {
-            capability, input, ..
-        } = registry()
-            .await
-            .run_command("gh", &args, false)
-            .await
-            .unwrap()
-        else {
-            panic!("view proposal")
-        };
-        assert_eq!(capability.as_str(), "gh.run.read");
-        assert_eq!(input["attempt"], 1);
+        let (id, input) = proposal(&[flags, &["--exit-status"]].concat()).await;
+        assert_eq!(id, "gh.run.read");
+        assert_eq!(input.get("attempt"), (attempt == 1).then_some(&json!(1)));
         assert_eq!(input["job"], 11);
         assert_eq!(input["verbose"], true);
         assert_eq!(input["exitStatus"], true);
-        let (status, error, out) =
-            invoke(capability.as_str(), input, view_steps(1, true, false)).await;
-        assert_eq!(status, 1);
-        assert_eq!(error, "the selected run attempt did not succeed\n");
-        assert!(String::from_utf8(out).unwrap().contains("Step 1"));
+        let (status, error, out) = invoke(&id, input, view_steps(attempt, true, false)).await;
+        assert_eq!(status, 0, "{error}");
+        assert!(error.is_empty());
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Step 1\tsuccess\ttest")
+        );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_status_uses_only_the_selected_attempts_failure_conclusions() {
+    let (id, input) = proposal(&["--exit-status"]).await;
+    let (status, error, _) = invoke(&id, input, view_steps(2, false, false)).await;
+    assert_eq!(status, 1, "{error}");
+
+    for (conclusion, expected) in [
+        ("failure", 1),
+        ("timed_out", 1),
+        ("startup_failure", 1),
+        ("action_required", 1),
+        ("cancelled", 0),
+        ("stale", 0),
+        ("skipped", 0),
+        ("neutral", 0),
+        ("success", 0),
+    ] {
+        let mut steps = view_steps(1, false, false);
+        steps[2]["response"]["body"]["json"]["conclusion"] = json!(conclusion);
+        let (id, input) = proposal(&["-a", "1", "--exit-status"]).await;
+        let (status, error, out) = invoke(&id, input, steps).await;
+        assert_eq!(status, expected, "{conclusion}: {error}");
+        if expected == 1 {
+            assert_eq!(error, "the selected run attempt did not succeed\n");
+        } else {
+            assert!(error.is_empty());
+        }
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains(&format!("completed\t{conclusion}\t"))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_status_distinguishes_action_required_from_cancelled_and_unfinished_jobs() {
+    for (state, conclusion, expected) in [
+        ("completed", json!("action_required"), 1),
+        ("completed", json!("cancelled"), 0),
+        ("in_progress", Value::Null, 0),
+    ] {
+        let mut steps = view_steps(2, true, false);
+        let job = &mut steps[2]["response"]["body"]["json"];
+        job["status"] = json!(state);
+        job["conclusion"] = conclusion;
+        if state == "in_progress" {
+            job["completed_at"] = Value::Null;
+        }
+        let (id, input) = proposal(&["--job", "11", "--exit-status"]).await;
+        let (status, error, _) = invoke(&id, input, steps).await;
+        assert_eq!(status, expected, "{error}");
+        assert_eq!(error.is_empty(), expected == 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_status_reports_a_failed_job_while_the_run_is_in_progress() {
+    for (flags, selected, expected) in [
+        (&["-j", "11", "--exit-status"][..], true, 1),
+        (&["--exit-status"], false, 0),
+        (&["-j", "11"], true, 0),
+        (&[], false, 0),
+    ] {
+        let mut steps = view_steps(2, selected, true);
+        let run = &mut steps[1]["response"]["body"]["json"];
+        run["status"] = json!("in_progress");
+        run["conclusion"] = Value::Null;
+        if selected {
+            let mut sibling = job_body(2, false);
+            sibling["id"] = json!(12);
+            steps[3]["response"]["body"]["json"]["jobs"] = json!([sibling]);
+        }
+        let (id, input) = proposal(flags).await;
+        let (status, error, out) = invoke(&id, input, steps).await;
+        assert_eq!(status, expected, "{flags:?}: {error}");
+        if expected == 1 {
+            assert_eq!(error, "job 11 did not succeed\n");
+        } else {
+            assert!(error.is_empty());
+        }
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Job 11\trun 7"));
+        assert!(text.contains("Step 1\tfailure\ttest"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_status_preserves_json_and_jq_results_on_a_failed_run() {
+    let mut flags = vec!["--json", "conclusion"];
+    let (id, input) = proposal(&flags).await;
+    let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+    assert_eq!(status, 0, "{error}");
+    let usual: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(usual["conclusion"], "failure");
+    assert_eq!(usual["coverage"]["incomplete"], false);
+
+    flags.push("--exit-status");
+    let (id, input) = proposal(&flags).await;
+    let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+    assert_eq!(status, 0, "{error}");
+    assert!(error.is_empty());
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), usual);
+
+    flags.extend(["-q", ".conclusion"]);
+    let (id, input) = proposal(&flags).await;
+    let (status, error, out) = invoke(&id, input.clone(), view_steps(2, false, true)).await;
+    assert_eq!(status, 0, "{error}");
+    assert!(error.is_empty());
+    assert_eq!(out, b"failure\n");
+
+    let (status, error, out) = invoke(&id, input, refused_view_steps(3)).await;
+    assert_eq!(status, 3);
+    assert!(error.contains("Checks access denied"));
+    let partial: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(partial["coverage"]["incomplete"], true);
+
+    flags.pop();
+    flags.push("[] | .a");
+    let (id, input) = proposal(&flags).await;
+    let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+    assert_eq!(status, 3);
+    assert!(error.contains("cannot index [] with \"a\""));
+    assert!(out.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn later_run_attempt_and_job_404s_use_the_same_ambiguous_outcome() {
     for position in [1, 2, 3] {
@@ -1234,7 +1345,7 @@ async fn annotation_successors_at_the_metadata_count_are_incomplete_in_text_and_
             }
             let (status, error, out) = invoke(
                 "gh.run.read",
-                json!({"owner":"octo","repo":"hello","runId":7,"_cliOutput":output}),
+                json!({"owner":"octo","repo":"hello","runId":7,"exitStatus":true,"_cliOutput":output}),
                 steps,
             )
             .await;
@@ -2053,7 +2164,7 @@ async fn proposal(argv: &[&str]) -> (String, Value) {
         .await
         .unwrap()
     else {
-        panic!("typed log proposal for {argv:?}")
+        panic!("run view proposal for {argv:?}")
     };
     (capability.as_str().to_owned(), input)
 }
@@ -2925,6 +3036,22 @@ async fn tampered_cursors_send_nothing_and_changed_size_commit_or_attempt_stops_
         assert_eq!((status, error.as_str()), (75, changed_log));
         assert!(out.is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_view_help_explains_exit_status_for_text_and_json() {
+    let args = ["run", "view", "--help"].map(str::to_owned);
+    let CommandRunOutcome::Rendered { stdout, status, .. } = registry()
+        .await
+        .run_command("gh", &args, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected run view help")
+    };
+    assert_eq!(status, 0);
+    let help = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("--exit-status In text, exit 1 if the selected job (--job) or otherwise the run attempt failed, timed out, failed to start, or requires action. Successful JSON and jq reads exit 0."), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
