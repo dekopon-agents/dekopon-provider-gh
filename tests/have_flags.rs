@@ -4804,34 +4804,62 @@ async fn comment_views_keep_one_hundred_and_report_only_a_next_link() {
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_json_reads_comments_only_when_selected_and_keeps_the_page_notice() {
     let issue = list_page("/repos/o/r/issues/7", list_item(7), false);
-    let comments = list_page(
-        "/repos/o/r/issues/7/comments?per_page=100",
-        json!([
-            {"user":{"login":"dev"},"body":"Ready","created_at":"2026-01-01T00:00:00Z"},
-            {"user":{"login":"bot"},"body":"Done","created_at":"2026-01-02T00:00:00Z"}
-        ]),
-        true,
-    );
-    for flag in [None, Some("--comments")] {
-        let mut args = vec!["issue", "view", "7", "-R", "o/r"];
-        args.extend(flag);
-        args.extend(["--json", "title,comments"]);
-        let (exit, stderr, stdout) =
-            filtered(&args, vec![issue.clone(), comments.clone()], None).await;
-        assert_eq!(
-            (exit, stderr.as_str()),
-            (0, "showing the first 2 comments; there are more\n")
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&stdout).unwrap(),
-            json!({"title":"Fix","comments":[
-                {"author":{"login":"dev"},"body":"Ready","createdAt":"2026-01-01T00:00:00Z"},
-                {"author":{"login":"bot"},"body":"Done","createdAt":"2026-01-02T00:00:00Z"}
-            ]})
-        );
+    let path = "/repos/o/r/issues/7/comments?per_page=100";
+    let first = "https://example.test/o/r/issues/7#issuecomment-31";
+    let reply = "https://example.test/o/r/issues/7#issuecomment-42";
+    let mut comments = json!([
+        {"user":{"login":"dev"},"body":"Ready","created_at":"2026-01-01T00:00:00Z",
+         "id":31,"node_id":"IC_first","author_association":"MEMBER",
+         "html_url":first,"url":"https://api.example.test/repos/o/r/issues/comments/31"},
+        {"user":{"login":"bot"},"body":"Done","created_at":"2026-01-02T00:00:00Z",
+         "id":42,"node_id":"IC_reply","author_association":"CONTRIBUTOR",
+         "html_url":reply,"url":"https://api.example.test/repos/o/r/issues/comments/42"}
+    ]);
+    let mut expected = json!({"title":"Fix","comments":[
+        {"author":{"login":"dev"},"body":"Ready","createdAt":"2026-01-01T00:00:00Z",
+         "id":"IC_first","authorAssociation":"MEMBER","url":first},
+        {"author":{"login":"bot"},"body":"Done","createdAt":"2026-01-02T00:00:00Z",
+         "id":"IC_reply","authorAssociation":"CONTRIBUTOR","url":reply}
+    ]});
+    for (next, note) in [
+        (false, ""),
+        (true, "showing the first 2 comments; there are more\n"),
+    ] {
+        let steps = vec![issue.clone(), list_page(path, comments.clone(), next)];
+        for flag in [None, Some("--comments")] {
+            let mut args = vec!["issue", "view", "7", "-R", "o/r"];
+            args.extend(flag);
+            args.push("--json");
+            let mut query = args.clone();
+            query.extend([
+                "comments",
+                "-q",
+                r#".comments[] | select(.authorAssociation=="CONTRIBUTOR") | .url"#,
+            ]);
+            assert_read(&query, steps.clone(), json!(format!("{reply}\n")), note).await;
+            args.push("title,comments");
+            assert_read(&args, steps.clone(), expected.clone(), note).await;
+        }
     }
 
-    let (exit, stderr, stdout) = filtered(
+    comments[0].as_object_mut().unwrap().remove("html_url");
+    expected["comments"][0]["url"] = Value::Null;
+    assert_read(
+        &[
+            "issue",
+            "view",
+            "7",
+            "-R",
+            "o/r",
+            "--json",
+            "title,comments",
+        ],
+        vec![issue.clone(), list_page(path, comments, false)],
+        expected,
+        "",
+    )
+    .await;
+    assert_read(
         &[
             "issue",
             "view",
@@ -4843,14 +4871,10 @@ async fn issue_json_reads_comments_only_when_selected_and_keeps_the_page_notice(
             "title",
         ],
         vec![issue],
-        None,
+        json!({"title":"Fix"}),
+        "",
     )
     .await;
-    assert_eq!((exit, stderr.as_str()), (0, ""));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&stdout).unwrap(),
-        json!({"title":"Fix"})
-    );
 }
 
 fn pull_labels() -> Vec<Value> {
