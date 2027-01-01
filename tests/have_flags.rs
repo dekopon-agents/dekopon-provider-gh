@@ -4818,31 +4818,138 @@ async fn reading_only_file_metadata_does_not_claim_to_have_printed_base64() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_check_prints_cancelled_and_still_exits_zero() {
+const PR_CHECKS: [&str; 5] = ["pr", "checks", "7", "-R", "o/r"];
+
+fn check_pages(runs: Vec<Value>, statuses: Vec<Value>, workflows: Vec<Value>) -> Vec<Value> {
     let sha = "a".repeat(40);
-    let steps = vec![
+    vec![
         list_page("/repos/o/r/pulls/7", list_item(7), false),
         list_page(
             &format!("/repos/o/r/commits/{sha}/check-runs?filter=all&page=1&per_page=100"),
-            json!({"total_count":1,"check_runs":[{"id":1,"name":"build","status":"completed","conclusion":"cancelled"}]}),
+            json!({"total_count":runs.len(),"check_runs":runs}),
             false,
         ),
         list_page(
             &format!("/repos/o/r/commits/{sha}/status?page=1&per_page=100"),
-            json!({"sha":sha,"total_count":0,"statuses":[]}),
+            json!({"sha":sha,"total_count":statuses.len(),"statuses":statuses}),
             false,
         ),
         list_page(
             &format!("/repos/o/r/actions/runs?head_sha={sha}&page=1&per_page=100"),
-            json!({"total_count":0,"workflow_runs":[]}),
+            json!({"total_count":workflows.len(),"workflow_runs":workflows}),
             false,
         ),
-    ];
-    let mut args = vec!["pr", "checks", "7", "-R", "o/r"];
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_check_prints_cancelled_and_still_exits_zero() {
+    let steps = check_pages(
+        vec![json!({"id":1,"name":"build","status":"completed","conclusion":"cancelled"})],
+        vec![],
+        vec![],
+    );
+    let mut args = PR_CHECKS.to_vec();
     assert_read(&args, steps.clone(), json!("build\tcancelled\t0\t\t\n"), "").await;
     args.extend(["--json", "bucket"]);
     assert_read(&args, steps, json!([{"bucket":"cancel"}]), "").await;
+}
+
+fn workflow(attempt: u32, status: &str) -> Value {
+    json!({"id":10,"head_sha":"a".repeat(40),"name":"CI","event":"push","check_suite_id":11,
+        "run_attempt":attempt,"status":status,"run_started_at":"2026-01-01T01:00:00Z"})
+}
+
+fn finished_check(id: u32, name: &str, conclusion: &str, completed: &str) -> Value {
+    json!({"id":id,"name":name,"check_suite":{"id":11},"status":"completed","conclusion":conclusion,
+        "started_at":"2026-01-01T00:00:00Z","completed_at":completed,
+        "details_url":format!("https://example.test/jobs/{id}")})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_checks_queue_old_failures_only_during_a_retry() {
+    let old = "2026-01-01T00:01:00Z";
+    let runs = vec![
+        finished_check(1, "build", "failure", old),
+        finished_check(2, "linux", "failure", old),
+        finished_check(3, "mac", "failure", old),
+        finished_check(4, "lint", "success", old),
+        json!({"id":5,"name":"build","check_suite":{"id":11},"status":"in_progress",
+            "started_at":"2026-01-01T01:00:00Z","details_url":"https://example.test/jobs/5"}),
+    ];
+    let steps = check_pages(runs.clone(), vec![], vec![workflow(2, "in_progress")]);
+    let (exit, stderr, stdout) = filtered(&PR_CHECKS, steps.clone(), None).await;
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        concat!(
+            "lint\tpass\t1m0s\thttps://example.test/jobs/4\t\n",
+            "build\tpending\t0\thttps://example.test/jobs/5\t\n",
+            "linux\tpending\t0\thttps://example.test/jobs/2\t\n",
+            "mac\tpending\t0\thttps://example.test/jobs/3\t\n"
+        )
+    );
+    assert_eq!(exit, 8, "{stderr}");
+    assert_read(
+        &[&PR_CHECKS[..], &["--json", "name,state,completedAt"]].concat(),
+        steps,
+        json!([
+            {"name":"lint","state":"SUCCESS","completedAt":old},
+            {"name":"build","state":"IN_PROGRESS","completedAt":"0001-01-01T00:00:00Z"},
+            {"name":"linux","state":"QUEUED","completedAt":"0001-01-01T00:00:00Z"},
+            {"name":"mac","state":"QUEUED","completedAt":"0001-01-01T00:00:00Z"}
+        ]),
+        "",
+    )
+    .await;
+
+    for action in [workflow(2, "completed"), workflow(1, "in_progress")] {
+        let steps = check_pages(runs.clone(), vec![], vec![action]);
+        let (exit, stderr, stdout) = filtered(&PR_CHECKS, steps, None).await;
+        assert_eq!(exit, 1, "{stderr}");
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            concat!(
+                "linux\tfail\t1m0s\thttps://example.test/jobs/2\t\n",
+                "mac\tfail\t1m0s\thttps://example.test/jobs/3\t\n",
+                "lint\tpass\t1m0s\thttps://example.test/jobs/4\t\n",
+                "build\tpending\t0\thttps://example.test/jobs/5\t\n"
+            )
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_checks_queue_old_cancellations_but_keep_current_and_unrelated_failures() {
+    let old = "2026-01-01T00:01:00Z";
+    let mut external = finished_check(1, "external", "failure", old);
+    external["check_suite"]["id"] = json!(12);
+    let steps = check_pages(
+        vec![
+            external,
+            finished_check(2, "deploy", "cancelled", old),
+            finished_check(3, "docs", "skipped", old),
+            finished_check(4, "test", "failure", "2026-01-01T01:01:00Z"),
+            finished_check(5, "build", "failure", "2026-01-01T01:00:00Z"),
+        ],
+        vec![json!({"context":"status","state":"failure","created_at":old})],
+        vec![workflow(2, "in_progress")],
+    );
+    assert_read(
+        &[&PR_CHECKS[..], &["--json", "name,state,bucket"]].concat(),
+        steps.clone(),
+        json!([
+            {"name":"build","state":"FAILURE","bucket":"fail"},
+            {"name":"external","state":"FAILURE","bucket":"fail"},
+            {"name":"status","state":"FAILURE","bucket":"fail"},
+            {"name":"test","state":"FAILURE","bucket":"fail"},
+            {"name":"deploy","state":"QUEUED","bucket":"pending"},
+            {"name":"docs","state":"SKIPPED","bucket":"skipping"}
+        ]),
+        "",
+    )
+    .await;
+    let (exit, stderr, _) = filtered(&PR_CHECKS, steps, None).await;
+    assert_eq!(exit, 1, "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
