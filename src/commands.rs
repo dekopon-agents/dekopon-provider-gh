@@ -42,7 +42,7 @@ Open pull requests and their reviews:
   gh api graphql --paginate -F owner=OWNER -F name=REPO -f query='query($owner:String!,$name:String!,$endCursor:String){repository(owner:$owner,name:$name){pullRequests(first:50,states:OPEN,after:$endCursor){nodes{number isDraft reviewDecision reviewRequests(first:100){totalCount nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug}}}} reviews(first:100){totalCount nodes{state author{__typename login}}}} pageInfo{hasNextPage endCursor}}}}'
 reviewRequests is who has been asked; a null requestedReviewer is a team this credential can't see. Reviews by a User are the human ones. reviewDecision is whether the branch's rules still require an approval.");
 
-const DIFF_HELP: &str = r"Prints the diff as text. A diff over 192 KiB is cut at a file boundary (a first file alone over that is shown in part), and stderr says what is missing and how to read it.
+const DIFF_HELP: &str = r"Prints the full filtered diff GitHub returned. Save it with gh pr diff 7 -R acme/widgets | fs put pr.diff to reread the same hunks after a push.
 When the repository has an AGENTS.md, CLAUDE.md or REVIEW.md in its root or in a folder above a changed file, stderr names each one with its size at the base commit and the command to read it: read them before judging the change. The lookup makes it three requests; if it fails, the diff still prints and stderr says why.
 Examples:
   gh pr diff 12 -R o/r | head -n 200
@@ -831,7 +831,7 @@ const PULL_REQUESTS: &[Leaf] = &[
     },
     Leaf {
         name: "diff",
-        about: "Read one pull request's unified diff, cut at 192 KiB with a notice",
+        about: "Read the full filtered diff for one pull request",
         grammar: |command| {
             command
                 .arg(

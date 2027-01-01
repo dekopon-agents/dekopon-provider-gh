@@ -380,7 +380,7 @@ capability!(
     PrDiffInput,
     "gh.pull-request.diff",
     "pull-request.diff",
-    "Reads one pull request's unified diff, cut at 192 KiB with a notice",
+    "Reads one pull request's diff. JSON limits the diff to 192 KiB and includes a notice if cut.",
     crate::pulls::diff,
     EffectKind::ReadOnly,
     RiskLevel::Low

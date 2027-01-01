@@ -745,7 +745,8 @@ fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
         (
             &["pr", "diff", "--help"],
             &[
-                r"Prints the diff as text. A diff over 192 KiB is cut at a file boundary (a first file alone over that is shown in part), and stderr says what is missing and how to read it.",
+                r"Read the full filtered diff for one pull request",
+                r"Prints the full filtered diff GitHub returned. Save it with gh pr diff 7 -R acme/widgets | fs put pr.diff to reread the same hunks after a push.",
                 r"When the repository has an AGENTS.md, CLAUDE.md or REVIEW.md in its root or in a folder above a changed file, stderr names each one with its size at the base commit and the command to read it: read them before judging the change. The lookup makes it three requests; if it fails, the diff still prints and stderr says why.",
                 r"gh pr diff 12 -R o/r | head -n 200",
                 r"gh pr diff 12 -R o/r | rg '^\+.*TODO'",

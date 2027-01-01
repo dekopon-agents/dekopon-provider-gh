@@ -1677,10 +1677,14 @@ fn diff_file(path: &str, lines: usize) -> String {
     )
 }
 
-fn many_file_diff() -> String {
-    (0..52)
+const LAST_HUNK: &str = "@@ -80,0 +145 @@\n+keep_the_original_revision();\n";
+
+fn many_file_diff() -> Vec<String> {
+    let mut files = (0..52)
         .map(|index| diff_file(&format!("src/f{index}.rs"), 64))
-        .collect()
+        .collect::<Vec<_>>();
+    files[51].push_str(LAST_HUNK);
+    files
 }
 
 fn example_grant() -> ExecutionConstraints {
@@ -1882,17 +1886,15 @@ async fn a_guide_lookup_github_refuses_leaves_the_diff_at_status_zero_and_says_w
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_diff_names_the_guides_of_the_files_it_leaves_out_after_its_own_notice() {
-    let body = [many_file_diff(), diff_file("zoo/z.rs", 1)].concat();
+async fn guides_for_late_files_go_to_stderr_or_follow_the_json_cut_notice() {
+    let body = [many_file_diff().concat(), diff_file("zoo/z.rs", 1)].concat();
     let folders = ["", "src", "zoo"];
     let guides = [("zoo/AGENTS.md", 40)];
     let (status, stderr, stdout) = typed_diff(&[], &body, true, &folders, &guides).await;
     assert_eq!(status, 0, "{stderr}");
-    assert!(!stdout.contains("zoo/z.rs"));
-    let (notice, rest) = stderr.split_once('\n').expect("lines");
-    assert!(notice.starts_with("[dekopon: this diff is incomplete: "));
+    assert_eq!(stdout, body);
     assert_eq!(
-        rest,
+        stderr,
         format!("guides: zoo/AGENTS.md (40 bytes)\n{}\n", read_line())
     );
     let (_, _, stdout) = diff(
@@ -1947,77 +1949,94 @@ fn the_grant_a_pr_diff_had_before_guides_loses_the_diff() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_typed_pr_diff_exits_zero_with_one_note_line_on_stderr_and_only_whole_files_on_stdout()
- {
-    let body = many_file_diff();
-    let (status, stderr, stdout) = typed_diff(&[], &body, true, &["", "src"], &[]).await;
+async fn a_saved_typed_diff_keeps_the_last_hunk_after_the_head_moves() {
+    let mut head = many_file_diff().concat();
+    let (status, stderr, stdout) = typed_diff(&[], &head, true, &["", "src"], &[]).await;
     assert_eq!(status, 0, "{stderr}");
-    assert!(body.starts_with(&stdout));
-    assert!(body[stdout.len()..].starts_with("diff --git "));
-    let whole = stdout.matches("diff --git ").count();
-    let grouped = |bytes: usize| format!("{},{:03}", bytes / 1000, bytes % 1000);
-    assert_eq!(
-        stderr,
-        format!(
-            "[dekopon: this diff is incomplete: {whole} of 52 files shown whole ({} of {} bytes). gh pr diff 7 -R octo/hello --name-only lists every file in the same order; the ones after the last file shown are missing. Get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then read each file with gh repo read-file PATH -R octo/hello --ref SHA at each commit. baseRefOid can be newer than the commit the branch began from; work merged in between then shows as removed, and is not this pull request's. If you can't read them, say in your answer which files you did not read.]\n",
-            grouped(stdout.len()),
-            grouped(body.len()),
+    let directory = tempfile::tempdir().expect("workspace");
+    let path = directory.path().join("pr.diff");
+    std::fs::write(&path, stdout).expect("save stdout");
+
+    let original = std::mem::replace(&mut head, diff_file("src/revised.rs", 1));
+    assert!(!head.contains(LAST_HUNK));
+    let saved = std::fs::read_to_string(path).expect("reopen saved patch");
+    assert_eq!(saved.len(), original.len());
+    assert!(saved.ends_with(LAST_HUNK));
+    assert_eq!(saved, original);
+    assert_eq!(stderr, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_large_diff_in_json_keeps_its_prefix_and_accounts_for_every_file() {
+    let files = many_file_diff();
+    let body = files.concat();
+    let (status, stderr, stdout) = diff(
+        json!({"owner":"octo","repo":"hello","number":7}),
+        diff_steps("diff", &body, &["", "src"], &[]),
+        true,
+    )
+    .await;
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    let value: Value = serde_json::from_str(&stdout).expect("JSON diff");
+    assert_eq!(value["diffTruncated"], true);
+    assert_eq!(value["diffBytes"], body.len());
+    assert_eq!(value["diff"], files[..36].concat());
+    let expected = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            json!({
+                "path": format!("src/f{index}.rs"),
+                "bytes": file.len(),
+                "shown": if index < 36 { "whole" } else { "omitted" },
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(value["files"], json!(expected));
+    assert!(
+        value["notice"].as_str().expect("notice").starts_with(
+            "[dekopon: this diff is incomplete: 36 of 52 files shown whole (193,136 of "
         )
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_typed_pr_diff_notes_a_first_file_in_part_and_the_way_on_for_each_flag() {
-    let huge = [diff_file("src/huge.rs", 3000), diff_file("src/one.rs", 1)].concat();
-    let names = (0..3000)
-        .map(|index| diff_file(&format!("src/{}/{index}.rs", "d".repeat(80)), 1))
-        .collect::<String>();
+async fn typed_diff_writes_a_large_file_and_every_selected_section_or_name() {
+    let huge = diff_file("src/huge.rs", 3000);
     let many = many_file_diff();
     let deep = format!("src/{}", "d".repeat(80));
+    let paths = (0..3000)
+        .map(|index| format!("{deep}/{index}.rs"))
+        .collect::<Vec<_>>();
+    let names = paths
+        .iter()
+        .map(|path| diff_file(path, 1))
+        .collect::<String>();
     let src = &["", "src"][..];
-    let deep = &["", "src", deep.as_str()][..];
-    for (flags, body, folders, facts) in [
-        (
-            &[][..],
-            &huge,
-            src,
-            &[
-                "incomplete: 0 of 2 files shown whole (196,608 of ",
-                " bytes); the first file is shown in part. gh pr diff 7 ",
-            ][..],
-        ),
+    for (flags, body, folders, expected) in [
+        (&[][..], &huge, src, huge.as_str()),
         (
             &["--exclude", "src/f0.rs"],
-            &many,
+            &many.concat(),
             src,
-            &[
-                " of 51 files shown whole (",
-                " --name-only (repeat your --exclude) lists every file in the same order;",
-            ],
+            &many[1..].concat(),
         ),
         (
             &["--name-only"],
             &names,
-            deep,
-            &[" bytes). gh pr view 7 -R octo/hello --json files lists the changed files. Get "],
+            &["", "src", &deep],
+            &format!("{}\n", paths.join("\n")),
         ),
     ] {
-        let (status, note, stdout) = typed_diff(flags, body, true, folders, &[]).await;
-        assert_eq!(status, 0, "{flags:?}: {note}");
-        for fact in facts {
-            assert!(note.contains(fact), "{flags:?}: {fact} missing from {note}");
-        }
-        assert!(note.ends_with("]\n"), "{flags:?}: {note}");
-        assert_eq!(note.lines().count(), 1, "{flags:?}: {note}");
-        assert!(
-            !stdout.is_empty() && !stdout.contains("[dekopon:"),
-            "{flags:?}"
-        );
+        assert!(expected.len() > 192 * 1024);
+        let (status, stderr, stdout) = typed_diff(flags, body, true, folders, &[]).await;
+        assert_eq!((status, stderr.as_str()), (0, ""), "{flags:?}");
+        assert_eq!(stdout, expected, "{flags:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_patch_warns_that_name_only_can_miss_files_touched_only_in_intermediate_commits() {
+async fn a_large_typed_patch_keeps_mail_headers_and_intermediate_changes() {
     let net = diff_file("src/huge.rs", 3000);
     let patch = format!(
         "From 1 Mon Sep 17 00:00:00 2001\nSubject: [PATCH 1/3] expand\n\n{net}\
@@ -2029,41 +2048,47 @@ async fn a_cut_patch_warns_that_name_only_can_miss_files_touched_only_in_interme
     let names = typed_diff(&["--name-only"], &net, true, &["", "src"], &[]).await;
     assert_eq!(names, (0, String::new(), "src/huge.rs\n".to_owned()));
 
-    for (flags, repeat, guides, after) in [
-        (&["--patch"][..], "", &[][..], String::new()),
-        (
-            &["--patch", "--exclude", "*.md"],
-            " (repeat your --exclude)",
-            &[("tmp/AGENTS.md", 40)],
-            format!("guides: tmp/AGENTS.md (40 bytes)\n{}\n", read_line()),
-        ),
-    ] {
-        let (status, stderr, stdout) =
-            typed_diff(flags, &patch, true, &["", "src", "tmp"], guides).await;
-        assert_eq!(status, 0, "{stderr}");
-        assert_eq!(stdout, &patch[..192 * 1024]);
-        assert_eq!(
-            stderr,
-            format!(
-                "[dekopon: this diff is incomplete: 0 of 3 files shown whole (196,608 of {},{:03} bytes); the first file is shown in part. gh pr diff 7 -R octo/hello --name-only{repeat} shows net changes only, so it may miss files touched only in intermediate commits. Get the two commits with gh pr view 7 -R octo/hello --json baseRefOid,headRefOid, then read each file with gh repo read-file PATH -R octo/hello --ref SHA at each commit. baseRefOid can be newer than the commit the branch began from; work merged in between then shows as removed, and is not this pull request's. If you can't read them, say in your answer which files you did not read.]\n{after}",
-                patch.len() / 1000,
-                patch.len() % 1000,
-            )
-        );
-    }
+    let (status, stderr, stdout) = typed_diff(
+        &["--patch"],
+        &patch,
+        true,
+        &["", "src", "tmp"],
+        &[("tmp/AGENTS.md", 40)],
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(
+        stderr,
+        format!("guides: tmp/AGENTS.md (40 bytes)\n{}\n", read_line())
+    );
+    assert_eq!(stdout, patch);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reader_gone_before_the_diff_is_written_still_gets_the_note_that_it_was_cut() {
-    let body = many_file_diff();
-    let (status, stderr, stdout) = typed_diff(&[], &body, false, &["", "src"], &[]).await;
+async fn a_406_on_a_typed_diff_exits_without_output_or_guide_lookups() {
+    let mut steps = diff_steps("diff", "", &[], &[]);
+    steps[0]["response"] =
+        json!({"status":406,"headers":{},"body":{"json":{"message":"Too many files"}}});
+    let (status, stderr, stdout) = diff(typed_diff_input(&[]), steps, true).await;
+    assert_eq!(status, 3, "{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "HTTP 406: GitHub will not render this diff (over 300 files or 20,000 lines); list files with gh pr view 7 -R octo/hello --json files; GitHub says: Too many files\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_diff_reader_fails_after_the_guides_are_reported() {
+    let body = many_file_diff().concat();
+    let (status, stderr, stdout) =
+        typed_diff(&[], &body, false, &["", "src"], &[("src/AGENTS.md", 40)]).await;
     assert_eq!(status, 141, "{stderr}");
     assert_eq!(stdout, "");
-    assert!(
-        stderr.starts_with("[dekopon: this diff is incomplete: "),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        format!("guides: src/AGENTS.md (40 bytes)\n{}\n", read_line())
     );
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

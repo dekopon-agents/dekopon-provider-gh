@@ -647,55 +647,6 @@ fn diff_notice(
     notice
 }
 
-fn diff_note(
-    input: &crate::diff::Input,
-    files: &[crate::diff::File],
-    shown_bytes: usize,
-    total_bytes: usize,
-) -> String {
-    use crate::diff::Shown;
-    let whole = files
-        .iter()
-        .filter(|file| file.shown == Shown::Whole)
-        .count();
-    let crate::diff::Input {
-        owner,
-        repo,
-        number,
-        ..
-    } = input;
-    let part = if files.iter().any(|file| file.shown == Shown::Cut) {
-        "; the first file is shown in part"
-    } else {
-        ""
-    };
-    let command = format!("gh pr diff {number} -R {owner}/{repo} --name-only");
-    let repeat = if input.exclude.is_empty() {
-        ""
-    } else {
-        " (repeat your --exclude)"
-    };
-    let list = if input.name_only {
-        format!("gh pr view {number} -R {owner}/{repo} --json files lists the changed files.")
-    } else if input.patch {
-        format!(
-            "{command}{repeat} shows net changes only, so it may miss files touched only in intermediate commits."
-        )
-    } else {
-        format!(
-            "{command}{repeat} lists every file in the same order; the ones after the last file shown are missing."
-        )
-    };
-    format!(
-        "[dekopon: this diff is incomplete: {whole} of {} shown whole ({} of {} bytes){part}. {list} Get the two commits with {}, then read each file with {} at each commit. {NEWER_BASE} If you can't read them, say in your answer which files you did not read.]\n",
-        files_phrase(files.len()),
-        grouped(shown_bytes),
-        grouped(total_bytes),
-        view_command(*number, owner, repo),
-        read_command("PATH", owner, repo, "SHA"),
-    )
-}
-
 fn diff_input(input: Value) -> Result<crate::diff::Input, ProviderError> {
     serde_json::from_value(input).map_err(|_| invalid_input())
 }
@@ -705,7 +656,7 @@ pub(crate) fn diff(
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Value, ProviderError> {
-    serde_json::to_value(diff_output(&diff_input(input)?, base, send)?)
+    serde_json::to_value(json_diff(&diff_input(input)?, base, send)?)
         .map_err(|_| invalid_response())
 }
 
@@ -720,42 +671,33 @@ pub(crate) fn execute_diff(
         .and_then(|object| object.remove("_cliOutput"))
         .is_some();
     let input = diff_input(input)?;
-    let output = diff_output(&input, base, send)?;
     let unwritten = |cause: String| {
         ProviderError::new(
             "invalid-response",
             format!("could not write output: {cause}"),
         )
     };
-    if !typed {
-        serde_json::to_writer(&mut *out, &output).map_err(|error| unwritten(error.to_string()))?;
-        return out
-            .write_all(b"\n")
-            .map_err(|error| unwritten(error.to_string()));
-    }
-    let (diff, note) = match output {
-        DiffOutput::Whole { diff, guides, .. } => (diff, guides.text()),
-        DiffOutput::Cut {
-            diff,
-            guides,
-            files,
-            diff_bytes,
-            ..
-        } => {
-            let note = diff_note(&input, &files, diff.len(), diff_bytes);
-            (diff, note + &guides.text())
+    if typed {
+        let (sections, guides) = fetch_diff(&input, base, send)?;
+        crate::report::stderr(&guides.text());
+        for section in sections {
+            out.write_all(section.text.as_bytes())
+                .map_err(|error| unwritten(error.to_string()))?;
         }
-    };
-    crate::report::stderr(&note);
-    out.write_all(diff.as_bytes())
+        return Ok(());
+    }
+
+    let output = json_diff(&input, base, send)?;
+    serde_json::to_writer(&mut *out, &output).map_err(|error| unwritten(error.to_string()))?;
+    out.write_all(b"\n")
         .map_err(|error| unwritten(error.to_string()))
 }
 
-fn diff_output(
+fn fetch_diff(
     input: &crate::diff::Input,
     base: &Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<DiffOutput, ProviderError> {
+) -> Result<(Vec<crate::diff::Section>, Guides), ProviderError> {
     validate_login(&input.owner)?;
     validate_repo(&input.repo)?;
     validate_number(input.number)?;
@@ -814,6 +756,15 @@ fn diff_output(
         base,
         send,
     );
+    Ok((sections, guides))
+}
+
+fn json_diff(
+    input: &crate::diff::Input,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<DiffOutput, ProviderError> {
+    let (sections, guides) = fetch_diff(input, base, send)?;
     let diff_bytes = sections
         .iter()
         .map(|section| section.text.len())
