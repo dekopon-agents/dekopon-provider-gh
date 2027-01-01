@@ -9,6 +9,7 @@ use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, PlaintextHosts, Streams,
     asset::AssetInputs,
 };
+use dekopon_brokerd_proposals::BrokerdConfig;
 use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, InvocationOutcome, InvocationResult,
 };
@@ -44,6 +45,32 @@ fn step(status: u16) -> Value {
     json!({"request":{"method":"PUT","path":"/repos/octo/config/contents/config/mutable/agent.yaml","headers":{"accept":"application/vnd.github+json"},"body":{"json":{"branch":"runs/content-123","message":"update","content":""}}},"response":response(status)})
 }
 
+fn example_request_limit(capability: &str, method: &str) -> u32 {
+    let config: BrokerdConfig = serde_yaml_ng::from_str(concat!(
+        "apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: broker.sock
+agents:
+  content-writer:
+    credentials:
+      gh:
+        default: [drn:secret:example/github/writer]
+",
+        include_str!("../examples/content-write/constraints.yaml")
+    ))
+    .expect("content-write broker configuration");
+    let gh = &config.capabilities[&"gh".parse().expect("provider")];
+    let command = &gh.capabilities[&capability.parse().expect("capability")];
+    let http = command.constraints.http.as_ref().expect("HTTP constraints");
+    assert_eq!(http.allowed_methods.as_deref().expect("methods"), [method]);
+    http.max_requests.expect("request limit")
+}
+
+#[test]
+fn content_write_example_allows_one_put_and_two_gets() {
+    assert_eq!(example_request_limit("gh.content.write", "PUT"), 1);
+    assert_eq!(example_request_limit("gh.content.read", "GET"), 2);
+}
+
 async fn broker(path: &Path, base: &str) -> Broker<InMemoryAuditLog> {
     let policy = include_str!("../examples/content-write/policies.cedar")
         .split("@id(\"run-file-read\")")
@@ -55,7 +82,7 @@ async fn broker(path: &Path, base: &str) -> Broker<InMemoryAuditLog> {
         "gh.content.write",
         &["PUT"],
         (EffectKind::ExternalWrite, RiskLevel::Medium),
-        1,
+        example_request_limit("gh.content.write", "PUT"),
         policy,
     )
     .await
@@ -456,13 +483,7 @@ async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_an
         .split_once("@id(\"run-file-read\")")
         .expect("read grants");
     let policy = format!("{agent}@id(\"run-file-read\"){reads}");
-    let constraints: Value =
-        serde_yaml_ng::from_str(include_str!("../examples/content-write/constraints.yaml"))
-            .expect("constraints");
-    let granted = constraints
-        .pointer("/capabilities/gh/capabilities/gh.content.read/constraints/http/maxRequests")
-        .and_then(Value::as_u64)
-        .expect("read request bound");
+    let granted = example_request_limit("gh.content.read", "GET");
     let read = |status: u16| {
         json!({"request":{"method":"GET","path":"/repos/octo/config/contents/config/mutable/agent.yaml","query":"ref=runs%2Fcontent-123","headers":{"accept":"application/vnd.github+json"}},
         "response":{"status":status,"headers":{"content-type":"application/json"},"body":{"json":{"message":"Not Found"}}}})
@@ -471,7 +492,7 @@ async fn real_broker_lets_the_example_read_ask_for_its_repository_after_a_404_an
         "response":{"status":200,"headers":{"content-type":"application/json"},"body":{"json":{"name":"config","default_branch":"main"}}}});
     for (max_requests, steps, message) in [
         (
-            u32::try_from(granted).expect("bound"),
+            granted,
             vec![read(404), lookup],
             Some(
                 "HTTP 404: octo/config is visible to this credential, but path config/mutable/agent.yaml is not at ref runs/content-123 (default branch main): check the path and the ref\n",
