@@ -363,24 +363,105 @@ fn view_steps(attempt: u32, selected: bool, failed: bool) -> Vec<Value> {
     }
     steps
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_fields_cover_only_the_requested_attempt_without_reading_jobs() {
+    for (attempt, conclusion) in [(2, "failure"), (1, "success")] {
+        let mut flags = vec!["--json", "status,conclusion,name,number"];
+        let mut steps = start();
+        if attempt == 1 {
+            flags.extend(["--attempt", "1"]);
+            let mut earlier = run_body(1);
+            earlier["conclusion"] = json!("success");
+            steps.push(get(&format!("{ROOT}/actions/runs/7/attempts/1"), earlier));
+        }
+        let (id, input) = proposal(&flags).await;
+        assert_eq!(id, "gh.run.read");
+        let (status, error, out) = invoke(&id, input, steps).await;
+        assert_eq!(status, 0, "{error}");
+        let row: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(row["databaseId"], 7);
+        assert_eq!(row["headSha"], "a".repeat(40));
+        assert_eq!(row["status"], "completed");
+        assert_eq!(row["conclusion"], conclusion);
+        assert_eq!(row["name"], "CI");
+        assert_eq!(row["number"], 42);
+        assert_eq!(row["attempt"], attempt);
+        assert_eq!(row["run_attempt"], attempt);
+        assert_eq!(row["latestAttempt"], 2);
+        assert_eq!(row["existingAttempts"], json!({"first":1,"last":2}));
+        assert_eq!(row["requestsUsed"], if attempt == 1 { 3 } else { 2 });
+        assert_eq!(
+            row["coverage"],
+            json!({"scope":"run","returnedCount":1,"total_count":1,"incomplete":false,
+                "reasons":[],"notes":[],"pageError":null})
+        );
+        assert!(row.get("jobDurationCoverage").is_none());
+    }
+
+    let (status, error, out) = invoke(
+        "gh.run.read",
+        json!({"owner":"octo","repo":"hello","runId":7,
+            "_cliOutput":"wallClockSeconds,latestAttempt,existingAttempts",
+            "_cliJq":"[.wallClockSeconds,.latestAttempt,.existingAttempts.first]"}),
+        start(),
+    )
+    .await;
+    assert_eq!(status, 0, "{error}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).unwrap(),
+        json!([120, 2, 1])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_fields_preserve_run_errors_and_reject_unavailable_or_mismatched_attempts() {
+    let mut mismatch = view_steps(1, false, false);
+    mismatch.truncate(3);
+    mismatch[2]["response"]["body"]["json"]["head_sha"] = json!("b".repeat(40));
+    for (attempt, steps, reason) in [
+        (1, refused_view_steps(1), "Checks access denied"),
+        (3, start(), "not found or not accessible"),
+        (1, mismatch, "endpoint returned an invalid resource"),
+    ] {
+        let (status, error, out) = invoke(
+            "gh.run.read",
+            json!({"owner":"octo","repo":"hello","runId":7,"attempt":attempt,"_cliOutput":"status"}),
+            steps,
+        )
+        .await;
+        assert_eq!(status, 3);
+        assert!(error.contains(reason), "{error}");
+        assert!(out.is_empty());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn jq_sees_only_selected_run_fields_and_job_urls_also_print_without_a_filter() {
-    for (fields, expr, expected) in [
+    for (fields, expr, expected, steps) in [
         (
             "jobs",
             r#".jobs[] | select(.conclusion=="failure") | .url"#,
             "https://example.test/jobs/11\n",
+            view_steps(2, false, true),
         ),
-        ("name,number", ".", "{\"name\":\"CI\",\"number\":42}\n"),
+        (
+            "name,number",
+            ".",
+            "{\"name\":\"CI\",\"number\":42}\n",
+            start(),
+        ),
     ] {
         let mut args = vec!["run", "view", "7", "-R", "octo/hello", "--json", fields];
         let (id, input) = b4b_proposal(&args, false).await;
-        let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+        let (status, error, out) = invoke(&id, input, steps.clone()).await;
         assert_eq!(status, 0, "{error}");
         let row: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(row["databaseId"], 7);
         if fields == "jobs" {
             assert_eq!(row["jobs"][0]["url"], "https://example.test/jobs/11");
+            assert_eq!(row["coverage"]["scope"], "attempt-jobs");
+            assert_eq!(row["requestsUsed"], 5);
             assert!(row.get("name").is_none() && row.get("number").is_none());
         } else {
             assert_eq!(row["name"], "CI");
@@ -388,9 +469,45 @@ async fn jq_sees_only_selected_run_fields_and_job_urls_also_print_without_a_filt
         }
         args.extend(["--jq", expr]);
         let (id, input) = b4b_proposal(&args, false).await;
-        let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+        let (status, error, out) = invoke(&id, input, steps).await;
         assert_eq!(status, 0, "{error}");
         assert_eq!(out, expected.as_bytes());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duration_and_job_selection_still_read_jobs_and_annotations() {
+    for (flags, selected, scope, total) in [
+        (
+            &["--json", "completedJobDurationSeconds"][..],
+            false,
+            "attempt-jobs",
+            1,
+        ),
+        (
+            &["--job", "11", "--json", "status"],
+            true,
+            "selected-job",
+            8,
+        ),
+    ] {
+        let (id, input) = proposal(flags).await;
+        let (status, error, out) = invoke(&id, input, view_steps(2, selected, true)).await;
+        assert_eq!(status, 0, "{error}");
+        let row: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(row["coverage"]["scope"], scope);
+        assert_eq!(row["coverage"]["incomplete"], false);
+        assert_eq!(row["requestsUsed"], if selected { 6 } else { 5 });
+        assert_eq!(
+            row["jobDurationCoverage"],
+            json!({"completedJobs":1,"jobsRead":1,"totalJobs":total,"partial":selected})
+        );
+        assert!(row.get("jobs").is_none());
+        if selected {
+            assert_eq!(row["status"], "completed");
+        } else {
+            assert_eq!(row["completedJobDurationSeconds"], 60);
+        }
     }
 }
 
@@ -1244,7 +1361,7 @@ async fn exit_status_reports_a_failed_job_while_the_run_is_in_progress() {
 async fn exit_status_preserves_json_and_jq_results_on_a_failed_run() {
     let mut flags = vec!["--json", "conclusion"];
     let (id, input) = proposal(&flags).await;
-    let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+    let (status, error, out) = invoke(&id, input, start()).await;
     assert_eq!(status, 0, "{error}");
     let usual: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(usual["conclusion"], "failure");
@@ -1252,28 +1369,40 @@ async fn exit_status_preserves_json_and_jq_results_on_a_failed_run() {
 
     flags.push("--exit-status");
     let (id, input) = proposal(&flags).await;
-    let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+    let (status, error, out) = invoke(&id, input, start()).await;
     assert_eq!(status, 0, "{error}");
     assert!(error.is_empty());
     assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), usual);
 
     flags.extend(["-q", ".conclusion"]);
     let (id, input) = proposal(&flags).await;
-    let (status, error, out) = invoke(&id, input.clone(), view_steps(2, false, true)).await;
+    let (status, error, out) = invoke(&id, input, start()).await;
     assert_eq!(status, 0, "{error}");
     assert!(error.is_empty());
     assert_eq!(out, b"failure\n");
 
+    let (id, input) = proposal(&[
+        "--json",
+        "conclusion,jobs",
+        "--exit-status",
+        "-q",
+        ".conclusion",
+    ])
+    .await;
     let (status, error, out) = invoke(&id, input, refused_view_steps(3)).await;
     assert_eq!(status, 3);
     assert!(error.contains("Checks access denied"));
     let partial: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(partial["coverage"]["incomplete"], true);
+    assert_eq!(
+        partial["jobs"][0]["annotationCoverage"]["pageError"],
+        "forbidden"
+    );
 
     flags.pop();
     flags.push("[] | .a");
     let (id, input) = proposal(&flags).await;
-    let (status, error, out) = invoke(&id, input, view_steps(2, false, true)).await;
+    let (status, error, out) = invoke(&id, input, start()).await;
     assert_eq!(status, 3);
     assert!(error.contains("cannot index [] with \"a\""));
     assert!(out.is_empty());
@@ -3039,7 +3168,7 @@ async fn tampered_cursors_send_nothing_and_changed_size_commit_or_attempt_stops_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn run_view_help_explains_exit_status_for_text_and_json() {
+async fn run_view_help_explains_exit_status_and_run_only_coverage() {
     let args = ["run", "view", "--help"].map(str::to_owned);
     let CommandRunOutcome::Rendered { stdout, status, .. } = registry()
         .await
@@ -3051,6 +3180,16 @@ async fn run_view_help_explains_exit_status_for_text_and_json() {
     };
     assert_eq!(status, 0);
     let help = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        "gh run view 7 -R octo/hello --json status,conclusion",
+        "2 GETs, or 3 with --attempt",
+        "coverage.scope is run",
+        "omits jobDurationCoverage",
+        "jobs, completedJobDurationSeconds or --job",
+        "Omit -q to see requestsUsed",
+    ] {
+        assert!(help.contains(text), "{stdout}");
+    }
     assert!(help.contains("--exit-status In text, exit 1 if the selected job (--job) or otherwise the run attempt failed, timed out, failed to start, or requires action. Successful JSON and jq reads exit 0."), "{stdout}");
 }
 
