@@ -787,6 +787,26 @@ pub(crate) fn read(
         (latest_row, latest)
     };
     selected_fields(&mut run, &raw, input.output.as_deref())?;
+    run["latestAttempt"] = json!(latest_attempt);
+    run["existingAttempts"] = json!({"first":1,"last":latest_attempt});
+    if input.job.is_none()
+        && let Some(fields) = input.output.as_deref()
+        && !fields.is_empty()
+        && !fields
+            .split(',')
+            .any(|field| matches!(field, "jobs" | "completedJobDurationSeconds"))
+    {
+        run["coverage"] = Coverage {
+            returned: 1,
+            total: Some(1),
+            ..Default::default()
+        }
+        .json();
+        run["coverage"]["scope"] = json!("run");
+        run["requestsUsed"] = json!(reads.used);
+        return Ok(run.into());
+    }
+
     let jobs_path = format!(
         "{root}/actions/runs/{}/attempts/{attempt}/jobs?",
         input.run_id
@@ -863,8 +883,6 @@ pub(crate) fn read(
         jobs.push(job);
     }
     let partial = coverage.total != Some(completed as u64);
-    run["latestAttempt"] = json!(latest_attempt);
-    run["existingAttempts"] = json!({"first":1,"last":latest_attempt});
     run["jobs"] = json!(jobs);
     run["completedJobDurationSeconds"] = json!(sum);
     run["jobDurationCoverage"] = json!({"completedJobs":completed,"jobsRead":coverage.returned,"totalJobs":coverage.total,"partial":partial});
@@ -1406,7 +1424,14 @@ pub(crate) fn view_args(command: Command) -> Command {
                 .short('j')
                 .value_parser(clap::value_parser!(u64).range(1..)),
         )
-        .after_help("Try gh run view 7 -R o/r. Up to 29 GETs. If Checks access is refused, inspect the jobs and annotationCoverage on exit 3.\nSearch failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\nLogs share 32 requests. Check stderr for earlier lines and unread jobs.")
+        .after_help(concat!(
+            "gh run view 7 -R octo/hello --json status,conclusion uses 2 GETs, or 3 with --attempt. ",
+            "For run fields alone, coverage.scope is run and the result omits jobDurationCoverage. Omit -q to see requestsUsed.\n",
+            "Text output or selecting jobs, completedJobDurationSeconds or --job reads job details (up to 29 GETs). ",
+            "If Checks access is refused, inspect the jobs and annotationCoverage on exit 3.\n",
+            "Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\n",
+            "Logs share 32 requests. Check stderr for earlier lines and unread jobs."
+        ))
         .arg(boolean("log", None).help("Print job names and plain log lines, starting with the last 64 KiB per job").conflicts_with_all([
             "log-failed",
             "json",
