@@ -924,7 +924,7 @@ fn the_rerun_help_and_red_check_skill_say_how_to_judge_a_failed_check_and_allow_
         .map(str::trim)
         .filter(|text| text.starts_with("gh "))
         .collect();
-    assert_eq!(commands.len(), 5, "{commands:?}");
+    assert_eq!(commands.len(), 7, "{commands:?}");
     for command in commands {
         let argv: Vec<_> = command
             .replace("\"TEST NAME\"", "TEST")

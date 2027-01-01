@@ -17,8 +17,19 @@ Name the first test or step that failed and its own message. A job that only col
 
 ## 2. Decide
 
+Compare the run's `headSha` with the pull request's `headRefOid` before using the diff.
+
+```sh
+gh run view RUN -R OWNER/REPO --json headSha,attempt
+gh pr view N -R OWNER/REPO --json headRefOid
+```
+
+If they match, check the changed files with `gh pr diff N -R OWNER/REPO --name-only`.
+Otherwise, use the failed run's log and any code you can see at the tested commit. If that's inconclusive, say what's unknown and stop.
+A later push can add a fix or remove the change, so the newer diff alone can't implicate the change or justify a rerun.
+
 - **Broken on the default branch.** `gh run list -R OWNER/REPO --branch main --workflow ci.yml -L 10`, then the failed log of a red one. The same test fails there every time: it isn't this pull request, and a rerun won't help.
-- **Real.** The failing test or the code it covers is in `gh pr diff N -R OWNER/REPO --name-only`, or the message names something the change did. Say what to fix. No rerun.
+- **Real.** The change touched the failing test or the code it covers, or the message names something the change did. Explain the failure and suggest only fixes still needed. No rerun.
 - **The machine.** The runner was lost, a download timed out, a service answered 5xx. No test failed.
 - **Maybe flaky.** Nothing links the failure to the change. The same test red now and then on other branches makes it likelier.
 
