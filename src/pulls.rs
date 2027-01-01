@@ -877,11 +877,16 @@ fn check_state(state: &str) -> Result<(String, &'static str), ProviderError> {
     Ok((state, bucket))
 }
 
-fn check_time(value: Option<&str>) -> Result<&str, ProviderError> {
-    let value = value.map_or(Ok(ZERO_TIME), timestamp)?;
-    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
-        .map_err(|_| invalid_response())?;
-    Ok(value)
+fn check_time(value: Option<&str>) -> Result<(&str, Option<time::OffsetDateTime>), ProviderError> {
+    let Some(value) = value else {
+        return Ok((ZERO_TIME, None));
+    };
+    let instant = time::OffsetDateTime::parse(
+        timestamp(value)?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| invalid_response())?;
+    Ok((value, Some(instant)))
 }
 
 fn keep_latest(rows: &mut std::collections::HashMap<String, Value>, key: String, row: Value) {
@@ -1050,11 +1055,19 @@ pub(crate) fn status(
                 action["name"].as_str(),
                 action["event"].as_str(),
             ) {
+                let retry_start = if action["run_attempt"].as_u64().is_some_and(|n| n > 1)
+                    && action["status"].as_str().is_some_and(|s| s != "completed")
+                {
+                    check_time(action["run_started_at"].as_str())?.1
+                } else {
+                    None
+                };
                 workflow.insert(
                     suite,
                     (
                         check_text(Some(name))?.to_owned(),
                         check_text(Some(event))?.to_owned(),
+                        retry_start,
                     ),
                 );
             }
@@ -1071,13 +1084,22 @@ pub(crate) fn status(
             } else {
                 status
             };
-            let (state, bucket) = check_state(raw_state)?;
+            let (mut state, mut bucket) = check_state(raw_state)?;
             let suite = run["check_suite"]["id"].as_u64();
-            let (workflow_name, event) = suite
+            let (workflow_name, event, retry_start) = suite
                 .and_then(|id| workflow.get(&id))
-                .map_or(("", ""), |(name, event)| (name.as_str(), event.as_str()));
-            let started = check_time(run["started_at"].as_str())?;
-            let completed = check_time(run["completed_at"].as_str())?;
+                .map_or(("", "", None), |(name, event, retry_start)| {
+                    (name.as_str(), event.as_str(), *retry_start)
+                });
+            let (started, _) = check_time(run["started_at"].as_str())?;
+            let (mut completed, finish) = check_time(run["completed_at"].as_str())?;
+            if matches!(bucket, "fail" | "cancel")
+                && let (Some(end), Some(start)) = (finish, retry_start)
+                && end < start
+            {
+                (state, bucket) = check_state("queued")?;
+                completed = ZERO_TIME;
+            }
             let row = json!({"name":name,"state":state,"bucket":bucket,"description":"",
             "workflow":workflow_name,"event":event,"link":check_detail(&run["details_url"]),
             "startedAt":started,"completedAt":completed});
@@ -1092,7 +1114,7 @@ pub(crate) fn status(
             }
             let (state, bucket) =
                 check_state(status["state"].as_str().ok_or_else(invalid_response)?)?;
-            let created = check_time(status["created_at"].as_str())?;
+            let (created, _) = check_time(status["created_at"].as_str())?;
             let row = json!({"name":name,"state":state,"bucket":bucket,
             "description":check_detail(&status["description"]),
             "workflow":"","event":"","link":check_detail(&status["target_url"]),
