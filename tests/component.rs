@@ -15,7 +15,7 @@ fn component() -> std::path::PathBuf {
 #[test]
 fn manifest_keeps_read_and_write_grants_independent() {
     let manifest = provider::manifest::<Gh>().expect("closed manifest");
-    assert_eq!(manifest.capabilities.len(), 50);
+    assert_eq!(manifest.capabilities.len(), 51);
     assert!(
         manifest
             .capabilities
@@ -58,6 +58,7 @@ fn manifest_keeps_read_and_write_grants_independent() {
         "gh.pull-request.request-changes",
         "gh.pull-request.merge",
         "gh.graphql.execute",
+        "gh.issue.create",
         "gh.issue.comment",
         "gh.issue.comment-edit",
         "gh.issue.comment-delete",
@@ -114,6 +115,7 @@ fn manifest_keeps_read_and_write_grants_independent() {
         if [
             "gh.content.write",
             "gh.pull-request.create",
+            "gh.issue.create",
             "gh.issue.comment",
             "gh.issue.comment-edit",
             "gh.issue.comment-edit-or-create",
@@ -1774,6 +1776,70 @@ fn native_invalid_cli_selection_never_sends_http() {
     );
     assert_eq!(result.status, 2);
     assert!(native.requests().is_empty());
+}
+
+#[test]
+fn issue_create_posts_the_full_literal_or_piped_body_once_and_prints_only_the_url() {
+    let text = format!("{}\nβ\n", "é".repeat(2046));
+    assert_eq!(text.len(), 4096);
+    for (piped, args) in [
+        (
+            false,
+            "issue create --repo octo/hello --title T --label bug --label 'needs work' --assignee alice --assignee bob --body",
+        ),
+        (
+            true,
+            "issue new -R octo/hello -t T -l bug -l 'needs work' -a alice -a bob -F -",
+        ),
+    ] {
+        let mut words = shlex::split(args).unwrap();
+        if !piped {
+            words.push(text.clone());
+        }
+        let CommandRunOutcome::Proposed {
+            capability, input, ..
+        } = provider::command::<Gh>(&words, piped)
+        else {
+            panic!("expected an issue proposal")
+        };
+        assert_eq!(capability.as_str(), "gh.issue.create");
+        assert_eq!(input.get("_stdinBody"), piped.then_some(&Value::Bool(true)));
+        let reply = json!({"html_url":"https://github.com/octo/hello/issues/42",
+            "labels":[{"name":"needs work"},{"name":"Bug"}],
+            "assignees":[{"login":"bob"},{"login":"Alice"}]});
+        let mut native = Native::<Gh>::new().http(HttpScript::new(
+            "api.github.com",
+            "POST",
+            Response {
+                status: 201,
+                headers: vec![],
+                body: reply.to_string().into_bytes(),
+            },
+        ));
+        if piped {
+            assert_ne!(input["body"], text);
+            native = native.stdin(text.as_bytes().to_vec());
+        }
+        let output = native.call(capability.as_str(), &input.to_string());
+        let requests = native.requests();
+        assert_eq!(requests.len(), 1, "{}", output.stderr);
+        let sent = &requests[0];
+        assert_eq!(sent.method, "POST");
+        assert_eq!(sent.uri, "https://api.github.com/repos/octo/hello/issues");
+        assert!(
+            !sent
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("authorization"))
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent.body).unwrap(),
+            json!({"title":"T","body":text,"labels":["bug","needs work"],"assignees":["alice","bob"]})
+        );
+        assert_eq!(output.status, 0, "{}", output.stderr);
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, b"https://github.com/octo/hello/issues/42\n");
+    }
 }
 
 #[test]

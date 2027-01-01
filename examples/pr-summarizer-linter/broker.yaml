@@ -141,7 +141,7 @@ capabilities:
 #     Above 32, raise hostLimits too, or ask for fewer fields at a time
 #   GET and POST, 2: gh.pull-request.request-changes
 #   GET and PUT, 2: gh.pull-request.merge
-#   POST, 1: gh.issue.comment
+#   POST, 1: gh.issue.create, gh.issue.comment
 #   POST to /graphql, 2: gh.pull-request.approve
 #   POST to /graphql, 11: gh.issue.comment-edit, gh.issue.comment-delete, gh.issue.comment-edit-or-create
 #   GET and POST, one more than the labels: gh.pull-request.label-add

@@ -24,12 +24,16 @@ struct Input {
     labels: Vec<String>,
 }
 
+pub(crate) fn names_property() -> Value {
+    json!({"type":"array", "minItems":1, "maxItems":MAX_LABELS,
+        "items":{"type":"string", "minLength":1, "maxLength":MAX_NAME}})
+}
+
 pub(crate) fn schema() -> Value {
     crate::repo_schema(
         json!({
             "number": crate::number_property(),
-            "labels": {"type":"array", "minItems":1, "maxItems":MAX_LABELS,
-                "items":{"type":"string", "minLength":1, "maxLength":MAX_NAME}}
+            "labels": names_property()
         }),
         &["number", "labels"],
     )

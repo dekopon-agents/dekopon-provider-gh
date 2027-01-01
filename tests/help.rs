@@ -330,6 +330,59 @@ fn invalid_repo_reads_name_the_path_and_the_rule_before_proposing_a_request() {
 }
 
 #[test]
+fn issue_create_explains_piping_and_refuses_bad_arguments_before_proposal() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    let group = page(&runtime, &registry, &["issue", "--help"]);
+    assert!(
+        group
+            .lines()
+            .any(|line| line.trim_start().starts_with("create ")),
+        "{group}"
+    );
+    let help = page(&runtime, &registry, &["issue", "create", "--help"]);
+    let pipe = "fs cat body.md | gh issue create -R octo/hello -t T -F -";
+    for phrase in [pipe, "one POST", "4096 bytes", "--assignee", "--label"] {
+        assert!(help.contains(phrase), "{help}");
+    }
+    assert_eq!(
+        refused(&runtime, &registry, &["issue", "new", "--editor"]),
+        "gh issue create --editor: not available in this environment (needs an interactive terminal)"
+    );
+    for (args, reason) in [
+        ("-t T --body-file body.md", pipe),
+        ("-t T -F -", "nothing was piped"),
+        ("-t T -b B -F -", "cannot be used with"),
+        ("-b B", "supply --title"),
+        ("-t T", "supply --body"),
+        ("", "supply --title TEXT, --body TEXT or --body-file -"),
+        ("-t T -b B --typo", "--typo"),
+    ] {
+        let words = ["issue", "create", "-R", "octo/hello"]
+            .into_iter()
+            .chain(args.split_whitespace())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let outcome = runtime
+            .block_on(registry.run_command("gh", &words, false))
+            .unwrap();
+        let message = match outcome {
+            CommandRunOutcome::Failed { error } => {
+                assert_eq!(error.code, "usage");
+                error.message
+            }
+            CommandRunOutcome::Rendered {
+                status: 2,
+                stdout,
+                stderr,
+            } if stdout.is_empty() => stderr,
+            other => panic!("{args}: {other:?}"),
+        };
+        assert!(message.contains(reason), "{args}: {message}");
+    }
+}
+
+#[test]
 fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
@@ -380,7 +433,6 @@ fn a_command_that_is_absent_answers_with_one_line_and_no_usage_page() {
             "pr -R octo/hello ready 7",
             "gh pr ready: not available here.",
         ),
-        ("issue new --editor", "gh issue create: not available here."),
         ("repo fork --clone", "gh repo fork: not available here."),
         ("repo help fork", "gh repo fork: not available here."),
         (

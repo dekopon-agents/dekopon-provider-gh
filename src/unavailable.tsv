@@ -55,6 +55,11 @@ flag	auth status	X7	template:value
 flag	api	X1	hostname:value method/X:value header/H:value preview/p:value include/i:bool template/t:value cache:value verbose:bool allow-escape-sequences:bool
 flag	issue comment	W2	editor/e:bool
 flag	issue comment	W5	web/w:bool
+flag	issue create	W2	editor/e:bool		new
+flag	issue create	W5	web/w:bool
+flag	issue create	W8	recover:value
+flag	issue create	W8-upload	attach:value
+flag	issue create	B1	milestone/m:value project/p:value template/T:value
 flag	issue list	W5	web/w:bool		ls
 flag	issue list	X7	template/t:value
 flag	issue view	W5	web/w:bool
@@ -142,7 +147,6 @@ absent	status	-
 absent	variable	-
 absent	issue artifact	-
 absent	issue close	-
-absent	issue create	-			new
 absent	issue delete	-
 absent	issue develop	-
 absent	issue edit	-

@@ -67,7 +67,7 @@ which commands may use it.
 | Pull requests: read | reading, listing and diffing pull requests, and their checks; labels, unless you gave Contents: read; editing or deleting a comment on one |
 | Pull requests: write | opening and reviewing pull requests |
 | Issues: read | issues |
-| Issues: write | editing or deleting issue comments; [posting comments](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) and changing labels unless you gave Pull requests: write |
+| Issues: write | [opening issues](https://docs.github.com/en/rest/issues/issues#create-an-issue), editing or deleting issue comments; [posting comments](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) and changing labels unless you gave Pull requests: write |
 | Actions: read | runs, workflows, caches and job logs; a pull request's checks |
 | Actions: write | rerunning, cancelling and deleting runs; starting, enabling and disabling workflows; deleting caches |
 | Commit statuses: read | a pull request's checks |

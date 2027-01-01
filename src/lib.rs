@@ -159,6 +159,7 @@ pub(crate) mod ids {
     pub(crate) const USER_SELF_READ: &str = "gh.user-self.read";
     pub(crate) const ISSUE_READ: &str = "gh.issue.read";
     pub(crate) const ISSUE_LIST: &str = "gh.issue.list";
+    pub(crate) const ISSUE_CREATE: &str = "gh.issue.create";
     pub(crate) const ISSUE_COMMENT_EDIT: &str = "gh.issue.comment-edit";
     pub(crate) const ISSUE_COMMENT_DELETE: &str = "gh.issue.comment-delete";
     pub(crate) const ISSUE_COMMENT_EDIT_OR_CREATE: &str = "gh.issue.comment-edit-or-create";
@@ -215,6 +216,7 @@ impl Provider for Gh {
         typed::CommitRead,
         typed::IssueRead,
         typed::IssueList,
+        typed::IssueCreate,
         typed::IssueComment,
         typed::IssueCommentEdit,
         typed::IssueCommentDelete,
@@ -293,6 +295,7 @@ where
         ids::AUTH_STATUS => auth::status(input, base, send),
         ids::ISSUE_READ => issues::read(input, base, send).and_then(Report::complete),
         ids::ISSUE_LIST => issues::list(input, base, send).and_then(Report::complete),
+        ids::ISSUE_CREATE => issues::create(input, base, send).and_then(Report::complete),
         ids::ISSUE_COMMENT_EDIT => issue_comments::edit(input, base, send),
         ids::ISSUE_COMMENT_DELETE => issue_comments::delete(input, base, send),
         ids::ISSUE_COMMENT_EDIT_OR_CREATE => issue_comments::edit_or_create(input, base, send),
@@ -603,6 +606,21 @@ fn capabilities() -> Result<Vec<ProviderCapability>, CapabilityIdError> {
                     "perPage": per_page_property(20),
                 }),
                 &[],
+            ),
+        ),
+        write(
+            ids::ISSUE_CREATE,
+            <typed::IssueCreate as dekopon_provider_sdk::provider::Capability>::DESCRIPTION,
+            RiskLevel::Medium,
+            repo_schema(
+                json!({
+                    "title": body_property("Issue title."),
+                    "body": body_property("Issue body."),
+                    "labels": labels::names_property(),
+                    "assignees": {"type":"array","maxItems":MAX_LIST_ITEMS,
+                        "items":{"type":"string","minLength":1,"maxLength":MAX_OWNER_BYTES}},
+                }),
+                &["title", "body"],
             ),
         ),
         write(
@@ -2100,7 +2118,7 @@ mod tests {
     fn manifest_covers_the_full_designed_surface() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
         assert_eq!(manifest.id.as_str(), "gh");
-        assert_eq!(manifest.capabilities.len(), 50);
+        assert_eq!(manifest.capabilities.len(), 51);
 
         let external_writes = manifest
             .capabilities
@@ -2128,6 +2146,7 @@ mod tests {
                 "gh.pull-request.approve",
                 "gh.pull-request.comment",
                 "gh.pull-request.request-changes",
+                "gh.issue.create",
                 "gh.issue.comment",
                 "gh.issue.comment-edit",
                 "gh.issue.comment-delete",
@@ -2288,7 +2307,7 @@ mod tests {
     #[test]
     fn no_capability_schema_names_an_origin() {
         let manifest = provider::manifest::<Gh>().expect("manifest");
-        assert_eq!(manifest.capabilities.len(), 50);
+        assert_eq!(manifest.capabilities.len(), 51);
         for capability in &manifest.capabilities {
             let properties = capability.input_schema["properties"]
                 .as_object()
