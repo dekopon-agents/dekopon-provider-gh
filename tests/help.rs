@@ -654,6 +654,31 @@ fn jq_help_covers_every_json_output_command_and_explains_bare_lists() {
 }
 
 #[test]
+fn run_help_lists_its_json_fields_and_says_workflow_path_is_not_in_real_gh() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registry = registry(&runtime);
+    for (verb, last) in [
+        ("list", "wallClockSeconds"),
+        ("view", "completedJobDurationSeconds"),
+    ] {
+        let help = page(&runtime, &registry, &["run", verb, "--help"])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fields = help
+            .split_once("JSON fields: ")
+            .unwrap_or_else(|| panic!("run {verb} lists no fields: {help}"))
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(fields.split(',').any(|field| field == "workflowPath"));
+        assert!(fields.split(',').any(|field| field == last), "{fields}");
+        assert!(help.contains("GitHub's own gh has no such field"), "{help}");
+    }
+}
+
+#[test]
 fn each_help_page_states_where_this_gh_differs_from_the_real_one() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let registry = registry(&runtime);
@@ -924,7 +949,7 @@ fn the_rerun_help_and_red_check_skill_say_how_to_judge_a_failed_check_and_allow_
         .map(str::trim)
         .filter(|text| text.starts_with("gh "))
         .collect();
-    assert_eq!(commands.len(), 7, "{commands:?}");
+    assert_eq!(commands.len(), 8, "{commands:?}");
     for command in commands {
         let argv: Vec<_> = command
             .replace("\"TEST NAME\"", "TEST")

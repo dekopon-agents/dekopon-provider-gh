@@ -11,8 +11,9 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub(crate) const LIST_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds";
-pub(crate) const READ_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds,jobs,latestAttempt,existingAttempts,completedJobDurationSeconds";
+pub(crate) const LIST_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,workflowPath,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds";
+pub(crate) const READ_FIELDS: &str = "databaseId,name,number,attempt,headSha,headBranch,event,status,conclusion,workflowName,workflowPath,displayTitle,createdAt,startedAt,updatedAt,url,workflowDatabaseId,wallClockSeconds,jobs,latestAttempt,existingAttempts,completedJobDurationSeconds";
+const WORKFLOW_PATH_HELP: &str = "--json workflowPath is the workflow file's path, without any @ref. GitHub's own gh has no such field.";
 const STATUSES: &[&str] = &[
     "queued",
     "in_progress",
@@ -693,6 +694,13 @@ pub(crate) fn run_row(
         json!({"databaseId":id,"attempt":attempt,"run_attempt":attempt,"headSha":string(run,"head_sha")?,"headBranch":branch,"event":text(run,"event",64)?,"status":status,"conclusion":conclusion,"workflowName":text(run,"name",256)?,"displayTitle":text(run,"display_title",256)?,"workflowDatabaseId":positive(run,"workflow_id")?,"createdAt":stamp(run,"created_at")?,"startedAt":start,"updatedAt":updated,"wallClockSeconds":wall,"url":text(run,"html_url",2048)?}),
     )
 }
+fn without_ref(path: &str) -> &str {
+    [".yml@", ".yaml@"]
+        .iter()
+        .filter_map(|mark| path.find(mark).map(|at| at + mark.len() - 1))
+        .min()
+        .map_or(path, |end| &path[..end])
+}
 fn selected_fields(
     row: &mut Value,
     run: &Value,
@@ -702,6 +710,9 @@ fn selected_fields(
         match field {
             "name" => row["name"] = row["workflowName"].clone(),
             "number" => row["number"] = json!(positive(run, "run_number")?),
+            "workflowPath" => {
+                row["workflowPath"] = json!(clean(without_ref(string(run, "path")?), 1024));
+            }
             _ => {}
         }
     }
@@ -1383,7 +1394,7 @@ pub(crate) fn list_args(command: Command) -> Command {
                 .help(format!("Select {}", Workflow::FORMS)),
         )
         .after_help(format!(
-            "Try gh run list -R octo/hello -w .github/workflows/ci.yml (up to {} GETs).\n{}",
+            "Try gh run list -R octo/hello -w .github/workflows/ci.yml (up to {} GETs).\n{}\n{WORKFLOW_PATH_HELP}\nJSON fields: {LIST_FIELDS}",
             ListInput::MAX_REQUESTS,
             crate::commands::LIST_JQ_HELP
         ));
@@ -1424,13 +1435,17 @@ pub(crate) fn view_args(command: Command) -> Command {
                 .short('j')
                 .value_parser(clap::value_parser!(u64).range(1..)),
         )
-        .after_help(concat!(
+        .after_help(format!(
+            concat!(
             "gh run view 7 -R octo/hello --json status,conclusion uses 2 GETs, or 3 with --attempt. ",
             "For run fields alone, coverage.scope is run and the result omits jobDurationCoverage. Omit -q to see requestsUsed.\n",
             "Text output or selecting jobs, completedJobDurationSeconds or --job reads job details (up to 29 GETs). ",
             "If Checks access is refused, inspect the jobs and annotationCoverage on exit 3.\n",
             "Search failed jobs: gh run view 7 -R octo/hello --log-failed | grep FAILED\n",
-            "Logs share 32 requests. Check stderr for earlier lines and unread jobs."
+            "Logs share 32 requests. Check stderr for earlier lines and unread jobs.\n",
+            "{}\nJSON fields: {}"
+            ),
+            WORKFLOW_PATH_HELP, READ_FIELDS
         ))
         .arg(boolean("log", None).help("Print job names and plain log lines, starting with the last 64 KiB per job").conflicts_with_all([
             "log-failed",
