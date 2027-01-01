@@ -61,13 +61,28 @@ const API_HELP: &str = "gh api supports opt-in GraphQL queries and mutations and
 env, now, $ENV, input, inputs, IN, INDEX and tostream are unavailable.
   gh pr view 7 -R octo/hello --json title --jq .title";
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static INITIAL_TREE: std::cell::Cell<Option<Command>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(target_arch = "wasm32", not(gh_foundation_fixture)))]
+#[unsafe(export_name = "wizer-initialize")]
+extern "C" fn initialize() {
+    INITIAL_TREE.set(Some(tree()));
+}
+
 pub struct GhArgs(ArgMatches, Option<Usage>);
 impl CommandFactory for GhArgs {
     fn command() -> Command {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(command) = INITIAL_TREE.take() {
+            return command;
+        }
         tree()
     }
     fn command_for_update() -> Command {
-        tree()
+        Self::command()
     }
 }
 impl FromArgMatches for GhArgs {
