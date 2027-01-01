@@ -49,6 +49,29 @@ async fn filtered(
     invoke_with_stdin(capability.as_str(), input, steps, stdin).await
 }
 
+#[tokio::test]
+async fn fresh_instances_parse_only_the_current_arguments_and_stdin_state() {
+    let registry = registry().await;
+    for (command, piped) in [
+        (
+            "pr view 13 -R north/river --secret drn:secret:example/github/reader",
+            false,
+        ),
+        ("pr view 77 -R south/hill", false),
+        ("pr view 13 -R north/river", false),
+        ("pr create -R acme/widgets", false),
+        ("api graphql --input -", true),
+        ("api graphql --input -", false),
+    ] {
+        let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+        let outcome = registry
+            .run_command("gh", &argv, piped)
+            .await
+            .expect("parse");
+        assert_eq!(outcome, provider::command::<Gh>(&argv, piped), "{command}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn release_list_and_ls_show_one_short_page_in_service_order_using_publication_times() {
     let rows = json!([

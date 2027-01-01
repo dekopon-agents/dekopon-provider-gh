@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
+use dekopon_gh_provider::Gh;
+use dekopon_provider_sdk::provider;
 
 const CEILING: i64 = 20_000_000;
 const NOT_REPORTED: i64 = -1;
@@ -83,6 +85,7 @@ fn reading_one_command_in_the_real_component_stays_under_twenty_million_fuel() {
         let outcome = runtime
             .block_on(registry.run_command("gh", &argv, false))
             .expect("import-free command");
+        assert_eq!(outcome, provider::command::<Gh>(&argv, false), "{command}");
         if command.contains("-q ") || command.contains("--jq ") {
             let dekopon_provider_sdk::CommandRunOutcome::Proposed { input, .. } = outcome else {
                 panic!("{command}: {outcome:?}");
