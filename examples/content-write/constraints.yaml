@@ -2,7 +2,6 @@ capabilities:
   gh:
     capabilities:
       gh.content.write:
-        credential: github-app
         constraints:
           timeoutMs: 10000
           http:
@@ -13,7 +12,6 @@ capabilities:
             maxResponseBytes: 16384
             allowPlaintextLoopback: false
       gh.content.read:
-        credential: github-app
         constraints:
           timeoutMs: 10000
           http:
