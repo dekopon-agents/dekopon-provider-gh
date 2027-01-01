@@ -42,6 +42,19 @@ struct ListInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateInput {
+    owner: String,
+    repo: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    assignees: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CommentInput {
     owner: String,
@@ -290,6 +303,99 @@ pub(crate) fn list(
     ))
 }
 
+fn post<T>(
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    uri: String,
+    body: &Value,
+    confirm: impl FnOnce(&[u8]) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
+    let response = send(github_json_request(method::POST, uri, body)?)
+        .map_err(|error| crate::write_failed(error.code))?;
+    if response.status != 201 {
+        return Err(status_error(&response, crate::Access::Write, None));
+    }
+    crate::Access::Write.reply(|| confirm(&response.body))
+}
+
+pub(crate) fn create(
+    input: Value,
+    base: &Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<crate::Report, ProviderError> {
+    let input: CreateInput = serde_json::from_value(input)
+        .map_err(|error| ProviderError::new("invalid-input", format!("invalid issue: {error}")))?;
+    validate_login(&input.owner)?;
+    validate_repo(&input.repo)?;
+    if input.title.trim().is_empty() || input.title.len() > crate::MAX_BODY_IN_BYTES {
+        return Err(ProviderError::new(
+            "invalid-input",
+            format!(
+                "supply a nonblank --title of up to {} bytes",
+                crate::MAX_BODY_IN_BYTES
+            ),
+        ));
+    }
+    if input.body.trim().is_empty() {
+        return Err(ProviderError::new(
+            "invalid-input",
+            "supply nonempty text with --body or --body-file -",
+        ));
+    }
+    crate::validate_body_size(&input.body)?;
+    let mut body = json!({"title": input.title, "body": input.body});
+    if !input.labels.is_empty() {
+        crate::labels::validate_names(&input.labels)?;
+        body["labels"] = json!(input.labels);
+    }
+    if !input.assignees.is_empty() {
+        if input.assignees.len() > MAX_LIST_ITEMS {
+            return Err(ProviderError::new(
+                "invalid-input",
+                format!("supply at most {MAX_LIST_ITEMS} assignees"),
+            ));
+        }
+        for login in &input.assignees {
+            validate_login(login)
+                .map_err(|error| error.with_context(format!("invalid --assignee {login:?}")))?;
+        }
+        body["assignees"] = json!(input.assignees);
+    }
+    let repo = format!(
+        "{}/{}",
+        percent_encode(&input.owner),
+        percent_encode(&input.repo)
+    );
+    let uri = url(base, &format!("/repos/{repo}/issues"))?;
+    post(send, uri, &body, |bytes| {
+        let issue = decode::<Value>(bytes)?;
+        let link = issue["html_url"].as_str().filter(|url| {
+            url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        }).ok_or_else(invalid_response)?;
+        let mut report = crate::Report::from(json!({"url":link}));
+        for (requested, field, key, kind) in [
+            (input.labels, "labels", "name", "label"),
+            (input.assignees, "assignees", "login", "assignee"),
+        ] {
+            let present = issue[field].as_array().into_iter().flatten()
+                .filter_map(|item| item[key].as_str().map(str::to_lowercase))
+                .collect::<std::collections::BTreeSet<_>>();
+            for name in requested {
+                if !present.contains(&name.to_lowercase()) {
+                    report.add(&format!("GitHub omitted {kind} {name:?}"));
+                }
+            }
+        }
+        Ok(report)
+    })
+    .map_err(|error| {
+        if error.outcome_unknown() {
+            error.with_context(format!("the issue may already exist. Check gh issue list -R {repo} --state all before trying again"))
+        } else {
+            error
+        }
+    })
+}
+
 pub(crate) fn comment(
     input: Value,
     base: &Base,
@@ -311,14 +417,8 @@ pub(crate) fn comment(
         ),
     )?;
     let body = json!({"body": &input.body});
-    let response = send(github_json_request(method::POST, uri, &body)?)
-        .map_err(|error| crate::write_failed(error.code))?;
-    if response.status != 201 {
-        return Err(status_error(&response, crate::Access::Write, None));
-    }
-
-    crate::Access::Write.reply(|| {
-        let comment = decode::<RawComment>(&response.body)?;
+    post(send, uri, &body, |bytes| {
+        let comment = decode::<RawComment>(bytes)?;
         if comment.id == 0 {
             return Err(invalid_response());
         }

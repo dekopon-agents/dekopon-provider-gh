@@ -736,6 +736,82 @@ mod proposals;
 #[path = "support/labels.rs"]
 mod labels;
 
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_create_and_comment_each_require_their_own_permit() {
+    let (agent, _) = include_str!("../examples/content-write/policies.cedar")
+        .split_once("@id(\"run-file-write\")")
+        .expect("agent grant");
+    let create = (
+        "gh.issue.create",
+        json!({"owner":"octo","repo":"hello","title":"T","body":"B"}),
+    );
+    let comment = (
+        "gh.issue.comment",
+        json!({"owner":"octo","repo":"hello","number":7,"body":"B"}),
+    );
+    for ((allowed, input), (denied, other), path, body, reply) in [
+        (
+            &create,
+            &comment,
+            "/repos/octo/hello/issues",
+            json!({"title":"T","body":"B"}),
+            json!({"html_url":"https://github.com/octo/hello/issues/42"}),
+        ),
+        (
+            &comment,
+            &create,
+            "/repos/octo/hello/issues/7/comments",
+            json!({"body":"B"}),
+            json!({"id":8,"created_at":"2026-01-01T00:00:00Z"}),
+        ),
+    ] {
+        let server = github::GitHub::start(vec![json!({
+            "request":{"method":"POST","path":path,"headers":{"accept":"application/vnd.github+json"},"body":{"json":body}},
+            "response":{"status":201,"headers":{},"body":{"json":reply}}
+        })]).await.unwrap();
+        let policy = format!(
+            r#"{agent}@id("issue-write")
+permit(principal == Dekopon::Principal::"content-writer",
+       action == Dekopon::Action::"{allowed}",
+       resource == Dekopon::Provider::"gh")
+when {{ context.via == "content-write-gateway" && context.agent == "content-writer" }};"#
+        );
+        let broker = broker_with(
+            &component(),
+            &server.base,
+            BrokerHostLimits::default(),
+            (EffectKind::ExternalWrite, RiskLevel::Medium),
+            [create.0, comment.0].map(|id| (id, http_constraints(&server.base, &["POST"], 1))),
+            &policy,
+        )
+        .await;
+        let (result, stdout) = invoke_for(
+            &broker,
+            "content-writer",
+            "content-writer",
+            denied,
+            other.clone(),
+        )
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Denied, "{result:?}");
+        assert!(stdout.is_empty());
+        assert_eq!(server.egress(), 0);
+        let (result, stdout) = invoke_for(
+            &broker,
+            "content-writer",
+            "content-writer",
+            allowed,
+            input.clone(),
+        )
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        if *allowed == create.0 {
+            assert_eq!(stdout, b"https://github.com/octo/hello/issues/42\n");
+        }
+        server.finish().await.expect("one POST");
+    }
+}
+
 async fn label_broker(base: &str, permitted: &str) -> Broker<InMemoryAuditLog> {
     let fences = include_str!("../examples/fences/labels-by-name.cedar");
     let (agent, _) = include_str!("../examples/content-write/policies.cedar")

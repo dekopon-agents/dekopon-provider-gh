@@ -968,7 +968,49 @@ One GET verifies the pull request, then at most one write per distinct label. Wr
     },
 ];
 
+const ISSUE_PIPE: &str = "fs cat body.md | gh issue create -R octo/hello -t T -F -";
+
 const ISSUES: &[Leaf] = &[
+    Leaf {
+        name: "create",
+        about: "Open an issue in one POST and print its URL (alias: new)",
+        grammar: |command| {
+            command
+                .arg(repo_arg(false))
+                .arg(
+                    Arg::new("title")
+                        .long("title")
+                        .short('t')
+                        .value_name("TEXT")
+                        .help(format!("Issue title, up to {} bytes", crate::MAX_BODY_IN_BYTES)),
+                )
+                .args(limited_body())
+                .mut_arg("body-file", |arg| {
+                    arg.value_parser(|path: &str| match path {
+                        "-" => Ok(path.to_owned()),
+                        _ => Err(format!("Pipe the file instead: {ISSUE_PIPE}")),
+                    })
+                })
+                .arg(
+                    Arg::new("label")
+                        .long("label")
+                        .short('l')
+                        .action(ArgAction::Append)
+                        .value_name("NAME")
+                        .help("Label to apply (repeatable)"),
+                )
+                .arg(
+                    Arg::new("assignee")
+                        .long("assignee")
+                        .short('a')
+                        .action(ArgAction::Append)
+                        .value_name("LOGIN")
+                        .help("GitHub login to assign (repeatable)"),
+                )
+                .override_usage("gh issue create -R OWNER/REPO --title TEXT (--body TEXT | --body-file -) [OPTIONS]")
+                .after_help(format!("  gh issue create -R octo/hello -t T -b B\n  {ISSUE_PIPE}"))
+        },
+    },
     Leaf {
         name: "view",
         about: "Read one issue with a bounded body",
@@ -1426,6 +1468,35 @@ fn dispatch(
             insert_text(&mut input, "state", matches.get_one::<String>("state"));
             ids::ISSUE_LIST
         }
+        ("issue", "create") => {
+            let mut missing = Vec::new();
+            if !matches.contains_id("repo") {
+                missing.push("--repo OWNER/REPO");
+            }
+            if !matches.contains_id("title") {
+                missing.push("--title TEXT");
+            }
+            let body = body_text(matches, stdin_piped)?;
+            if body.is_none() {
+                missing.push("--body TEXT or --body-file -");
+            }
+            if !missing.is_empty() {
+                return Err(usage(format!(
+                    "gh issue create: supply {}",
+                    missing.join(", ")
+                )));
+            }
+            insert_repo(&mut input, matches)?;
+            insert_required_text(&mut input, "title", matches)?;
+            insert_text(&mut input, "body", body.as_ref());
+            mark_piped_body(&mut input, matches);
+            for (flag, field) in [("label", "labels"), ("assignee", "assignees")] {
+                if let Some(values) = matches.get_many::<String>(flag) {
+                    input.insert(field.into(), json!(values.collect::<Vec<_>>()));
+                }
+            }
+            ids::ISSUE_CREATE
+        }
         ("issue", "comment") => {
             let edit = matches.get_flag("edit-last");
             let delete = matches.get_flag("delete-last");
@@ -1776,6 +1847,7 @@ pub(crate) const DISPATCH_TABLE: &[(&str, &str, &str)] = &[
     ("repo", "read-dir", ids::CONTENT_READ),
     ("issue", "view", ids::ISSUE_READ),
     ("issue", "list", ids::ISSUE_LIST),
+    ("issue", "create", ids::ISSUE_CREATE),
     ("issue", "comment", ids::ISSUE_COMMENT),
     ("issue", "comment", ids::ISSUE_COMMENT_EDIT),
     ("issue", "comment", ids::ISSUE_COMMENT_DELETE),

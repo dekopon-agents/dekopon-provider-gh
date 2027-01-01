@@ -245,6 +245,7 @@ fn has_piped_body(id: &str) -> bool {
         id,
         "gh.content.write"
             | crate::ids::PR_CREATE
+            | crate::ids::ISSUE_CREATE
             | "gh.issue.comment"
             | "gh.issue.comment-edit"
             | "gh.issue.comment-edit-or-create"
@@ -636,6 +637,16 @@ capability!(
     RiskLevel::Low
 );
 capability!(
+    IssueCreate,
+    IssueCreateInput,
+    crate::ids::ISSUE_CREATE,
+    "issue.create",
+    "Open an issue in one POST and print its URL",
+    crate::issues::create,
+    EffectKind::ExternalWrite,
+    RiskLevel::Medium
+);
+capability!(
     IssueComment,
     IssueCommentInput,
     "gh.issue.comment",
@@ -738,6 +749,7 @@ pub(crate) fn proposal(id: &str, input: Value) -> Proposal<Gh> {
         crate::ids::ISSUE_COMMENT_EDIT_OR_CREATE => {
             Proposal::to::<IssueCommentEditOrCreate>(IssueCommentEditOrCreateInput(input))
         }
+        crate::ids::ISSUE_CREATE => Proposal::to::<IssueCreate>(IssueCreateInput(input)),
         "gh.issue.comment" => Proposal::to::<IssueComment>(IssueCommentInput(input)),
         _ => unreachable!("the command dispatch uses only declared IDs"),
     }

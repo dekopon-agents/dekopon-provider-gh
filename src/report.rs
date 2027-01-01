@@ -99,7 +99,15 @@ impl Report {
         out: &mut dyn Write,
         rendered: Option<&str>,
     ) -> Result<(), ProviderError> {
-        let written = if let Some(text) = rendered {
+        let written = if id == ids::ISSUE_CREATE {
+            writeln!(
+                out,
+                "{}",
+                self.value["url"]
+                    .as_str()
+                    .ok_or_else(crate::invalid_response)?
+            )
+        } else if let Some(text) = rendered {
             out.write_all(text.as_bytes())
         } else {
             if !matches!(id, ids::COMMIT_READ | ids::CACHE_DELETE) && self.value.is_object() {

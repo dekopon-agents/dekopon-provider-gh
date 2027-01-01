@@ -2687,6 +2687,115 @@ async fn a_typed_command_and_a_silent_graphql_call_print_githubs_first_error_and
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn issue_create_rejects_empty_or_oversized_text_without_http() {
+    let over = format!("{}x", "é".repeat(2048));
+    for (title, flag, body, stdin, reason) in [
+        ("", "-b", "B", None, "--title"),
+        ("T", "-b", "", None, "--body"),
+        ("T", "-F", "-", Some(vec![]), "--body"),
+        ("T", "-b", over.as_str(), None, "4097 bytes"),
+        (
+            "T",
+            "-F",
+            "-",
+            Some(over.as_bytes().to_vec()),
+            "at least 4097 bytes",
+        ),
+    ] {
+        let (status, stderr, stdout) = filtered(
+            &[
+                "issue",
+                "create",
+                "-R",
+                "octo/hello",
+                "-t",
+                title,
+                flag,
+                body,
+            ],
+            vec![],
+            stdin,
+        )
+        .await;
+        assert_eq!(status, 2, "{stderr}");
+        assert!(stdout.is_empty());
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_create_names_each_omission_on_stderr_and_keeps_the_link() {
+    let body = "first line\nsecond line\n";
+    let mut step = exchange(
+        "/repos/octo/hello/issues",
+        "POST",
+        json!({"title":"T","body":body,"labels":["bug","needs work","urgent"],"assignees":["alice","bob","carol"]}),
+        json!({"html_url":"https://github.com/octo/hello/issues/42",
+            "labels":[{"name":"bug"}],"assignees":[{"login":"bob"}]}),
+    );
+    step["response"]["status"] = json!(201);
+    let args = shlex::split("issue create -R octo/hello -t T --body-file - -l bug -l 'needs work' -l urgent -a alice -a bob -a carol").unwrap();
+    let (status, stderr, stdout) = filtered(
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec![step],
+        Some(body.as_bytes().to_vec()),
+    )
+    .await;
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, b"https://github.com/octo/hello/issues/42\n");
+    assert_eq!(
+        stderr,
+        "GitHub omitted label \"needs work\"\nGitHub omitted label \"urgent\"\nGitHub omitted assignee \"alice\"\nGitHub omitted assignee \"carol\"\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_create_distinguishes_uncertain_writes_from_refusals_without_retrying() {
+    for (code, reason) in [
+        (0, "protocol"),
+        (502, "HTTP 502"),
+        (201, "invalid resource"),
+        (403, "Resource not accessible"),
+        (404, "Repository not found"),
+        (410, "Issues are disabled"),
+    ] {
+        let mut step = exchange(
+            "/repos/octo/hello/issues",
+            "POST",
+            json!({"title":"T","body":"B"}),
+            json!({"message":reason}),
+        );
+        step["response"]["status"] = json!(code);
+        let (status, stderr, stdout) = filtered(
+            &[
+                "issue",
+                "create",
+                "-R",
+                "octo/hello",
+                "--title",
+                "T",
+                "--body",
+                "B",
+            ],
+            vec![step],
+            None,
+        )
+        .await;
+        assert!(stdout.is_empty());
+        assert!(stderr.contains(reason), "{stderr}");
+        if (400..500).contains(&code) {
+            assert_eq!(status, 3, "{stderr}");
+            assert!(stderr.contains(&format!("HTTP {code}")), "{stderr}");
+            assert!(!stderr.contains("may already exist"));
+        } else {
+            assert_eq!(status, 5, "{stderr}");
+            assert!(stderr.contains("issue may already exist"), "{stderr}");
+            assert!(stderr.contains("gh issue list -R octo/hello"), "{stderr}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_comment_whose_connection_drops_after_sending_exits_five_and_says_to_read_first() {
     let mut step = exchange(
         "/repos/octo/hello/issues/7/comments",
