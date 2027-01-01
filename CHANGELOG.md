@@ -7,6 +7,158 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.58.0] - 2027-01-01
+
+- Diagnose failed checks at the commit the run tested (#140)
+
+## [0.57.0] - 2027-01-01
+
+- Show earlier failures as pending during a workflow retry in gh pr checks (#139)
+
+## [0.56.0] - 2027-01-01
+
+- Skip job and annotation requests for run-only JSON in gh run view (#138)
+
+## [0.55.0] - 2026-12-31
+
+- Judge the selected job in gh run view --exit-status and keep jq usable (#137)
+
+## [0.54.0] - 2026-12-31
+
+- Respect merged and closed searches in gh pr list and issue list (#136)
+
+## [0.53.0] - 2026-12-31
+
+- Use the current Slack DM route and model maps in the PR reviewer example (#133)
+- Keep comment links, node IDs and author associations in gh issue view JSON (#134)
+- fix: keep author and label identities consistent across PR and issue reads (#135)
+
+## [0.52.0] - 2026-12-31
+
+- Close the GraphQL page array when a later request fails (#132)
+
+## [0.51.0] - 2026-12-31
+
+- Keep one gh search commits result per repository and SHA (#131)
+
+## [0.50.0] - 2026-12-31
+
+- Keep failing PR checks visible when another app passes a check with the same name (#130)
+
+## [0.49.0] - 2026-12-31
+
+- Show all three paths for gh registry upgrades (#128)
+- Warn when gh pr view lists fewer or more files than reported (#129)
+
+## [0.48.0] - 2026-12-30
+
+- Make the README an installation guide and test the example Cedar policies directly (#127)
+
+## [0.47.0] - 2026-12-30
+
+- Allow list queries and file reads at a ref in the reviewer example (#126)
+
+## [0.46.0] - 2026-12-29
+
+- List GitHub releases with their publication times (#125)
+
+## [0.45.0] - 2026-12-29
+
+- fix: accept shell paths in gh repo read-dir and read-file (#124)
+
+## [0.44.0] - 2026-12-29
+
+- fix: accept workflow paths in gh run list and gh workflow (#123)
+
+## [0.43.0] - 2026-12-29
+
+- Start the PR reviewer read-only with a scoped GitHub App or file-backed PAT (#122)
+
+## [0.42.0] - 2026-12-29
+
+- docs(examples): use one agent login for proposal writes alongside a reader (#121)
+
+## [0.41.0] - 2026-12-29
+
+- fix: reject issue views that would hide requested comments (#120)
+
+## [0.40.0] - 2026-12-29
+
+- Fix merged PR states and explain missing GitHub data (#117)
+
+## [0.39.0] - 2026-12-29
+
+- Explain gh argument limits, search scope and job log failures (#118)
+
+## [0.38.0] - 2026-12-29
+
+- Explain gh read failures and preserve complete PR and GraphQL results (#119)
+
+## [0.37.0] - 2026-12-29
+
+- Report when gh lists are partial, empty or limited in scope (#116)
+
+## [0.36.0] - 2026-12-29
+
+- Distinguish unconfirmed GitHub writes from refusals and report partial cache deletes (#115)
+
+## [0.35.0] - 2026-12-29
+
+- Report GitHub’s refusal reason and wait time across pages (#113)
+
+## [0.34.0] - 2026-12-29
+
+- Support --jq and -q on gh JSON and API output, including @tsv and @csv (#114)
+
+## [0.33.0] - 2026-12-28
+
+- fix: edit each pull request label once so cleanup reaches the last label (#112)
+
+## [0.32.0] - 2026-12-28
+
+- feat: grant pull request label adds and removals separately (#111)
+
+## [0.31.0] - 2026-12-28
+
+- Preserve GitHub command results under the shared panic checks (#110)
+
+## [0.30.0] - 2026-12-27
+
+- Include `.github` in the fallback advice for incomplete code searches (#109)
+
+## [0.29.0] - 2026-12-26
+
+- Explain what --name-only can miss after a cut gh pr diff --patch (#108)
+
+## [0.28.0] - 2026-12-26
+
+- feat: say GitHub's reason when it refuses a pull request, branch or commit (#107)
+
+## [0.27.0] - 2026-12-26
+
+- fix: `gh search --json url` gives the web page, and the search advice works as typed (#105)
+- fix: a cut `gh pr diff` says newer work on the base can show as removed (#106)
+
+## [0.26.0] - 2026-12-26
+
+- fix: print failed jobs' logs while other jobs of the run still run (#104)
+
+## [0.25.0] - 2026-12-25
+
+- feat!: `gh pr diff` names the guides above the changed files (#103)
+
+## [0.24.0] - 2026-12-25
+
+- feat: say what to do when GitHub cannot search a repository's code (#102)
+
+## [0.23.0] - 2026-12-25
+
+- feat: describe every working gh command, and answer an absent one with one line (#97)
+- feat: say in gh pr view --help which --json fields need a second permission (#98)
+- fix: start `gh search` text with the repository, not the caller's words (#100)
+- feat!: `gh pr diff` prints the diff as text (#99)
+- Release from main, without a pull request (#101)
+
 ## [0.22.0] - 2026-12-25
 
 ### Removed
