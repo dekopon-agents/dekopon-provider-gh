@@ -415,6 +415,67 @@ async fn run_fields_cover_only_the_requested_attempt_without_reading_jobs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn run_view_and_list_return_the_workflow_path_without_its_ref_and_only_when_selected() {
+    for (raw, expected) in [
+        (".github/workflows/ci.yml", ".github/workflows/ci.yml"),
+        (".github/workflows/ci.yml@main", ".github/workflows/ci.yml"),
+        (
+            ".github/workflows/a@b.yaml@refs/heads/fix.yml@2",
+            ".github/workflows/a@b.yaml",
+        ),
+        (
+            "dynamic/github-code-scanning/codeql",
+            "dynamic/github-code-scanning/codeql",
+        ),
+    ] {
+        let mut run = run_body(2);
+        run["path"] = json!(raw);
+        for (fields, path) in [("workflowPath", Some(expected)), ("status", None)] {
+            let (id, input) = proposal(&["--json", fields]).await;
+            assert_eq!(id, "gh.run.read");
+            let (status, error, out) = invoke(
+                &id,
+                input,
+                vec![
+                    get(ROOT, json!({"id":42})),
+                    get(&format!("{ROOT}/actions/runs/7"), run.clone()),
+                ],
+            )
+            .await;
+            assert_eq!(status, 0, "{error}");
+            let row: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(row.get("workflowPath").and_then(Value::as_str), path);
+            assert_eq!(row["requestsUsed"], 2);
+
+            let (id, input) = b4b_proposal(
+                &["run", "list", "-R", "octo/hello", "--json", fields],
+                false,
+            )
+            .await;
+            assert_eq!(id, "gh.run.list");
+            let (status, error, out) = invoke(
+                &id,
+                input,
+                vec![
+                    get(ROOT, json!({"id":42})),
+                    workflows(),
+                    get(
+                        &format!("{ROOT}/actions/runs?page=1&per_page=100"),
+                        json!({"total_count":1,"workflow_runs":[run]}),
+                    ),
+                ],
+            )
+            .await;
+            assert_eq!(status, 0, "{error}");
+            let list: Value = serde_json::from_slice(&out).unwrap();
+            let row = &list["runs"][0];
+            assert_eq!(row.get("workflowPath").and_then(Value::as_str), path);
+            assert_eq!(list["requestsUsed"], 3);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn run_fields_preserve_run_errors_and_reject_unavailable_or_mismatched_attempts() {
     let mut mismatch = view_steps(1, false, false);
     mismatch.truncate(3);
